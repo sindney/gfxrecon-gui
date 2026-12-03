@@ -1,5 +1,6 @@
 #include "analysis/mesh.h"
 #include "shaders/metadata.h"
+#include "core/artifacts.h"
 #include <spirv_glsl.hpp>
 #include <fstream>
 #include <cmath>
@@ -291,5 +292,84 @@ MeshData ReadMeshData(const Capture& capture,size_t occurrence,const std::filesy
     for(size_t i=0;i<all.recordDiagnostics.size();++i)if(!all.recordDiagnostics[i].empty())all.diagnostic+="Record "+std::to_string(i)+": "+all.recordDiagnostics[i]+"\n";
     if(!initialized){all.diagnostic+="No drawable indirect records for the selected instance";all.postDiagnostic=all.diagnostic;}
     return all;
+}
+MeshData ReadGlesMeshData(const Json& pipeline,const std::filesystem::path& directory,uint32_t instance){
+    if(pipeline.value("schema",std::string{})!="gfx-gles-state/1"||!pipeline.contains("mesh"))throw std::runtime_error("The selected replay did not export GLES input geometry");
+    const auto& info=pipeline.at("mesh");const auto unavailable=info.value("unavailable",std::string{});if(!unavailable.empty())throw std::runtime_error(unavailable);
+    if(info.value("schema",std::string{})!="gfx-gles-input-mesh/1"||info.at("call")!=pipeline.at("call"))throw std::runtime_error("GLES mesh metadata belongs to another native call");
+    MeshData mesh;mesh.block=pipeline.at("call").get<uint64_t>();mesh.parameters=info;mesh.instance=instance;mesh.firstInstance=uint32_t(Number(info,"base_instance"));mesh.target="GLES device readback";
+    mesh.provenance="Pre-draw vertex/index buffers copied on the replay device at the selected native call";
+    mesh.postDiagnostic="Post-VS is separate from this input geometry; the recorded vertex executable has not been instrumented for transformed-position readback.";
+    const auto count=Number(info,"count"),instances=Number(info,"instance_count",1);if(!count||count>kMaxVertices)throw std::runtime_error("GLES mesh exceeds the supported 200,000 input-element budget");
+    if(instance>=instances)throw std::runtime_error("Selected mesh instance is outside the actual draw instance count");
+    std::map<std::string,std::vector<uint8_t>> cache;
+    Json integrity=Json::object();if(std::filesystem::is_regular_file(directory/"replay.json")){std::ifstream marker(directory/"replay.json");integrity=Json::parse(marker).value("files",Json::object());}
+    const auto bytes=[&](const std::string& name)->const std::vector<uint8_t>&{
+        if(name.rfind("buffer-",0)!=0||name.find('\0')!=std::string::npos||name.find_first_of("/\\:\r\n")!=std::string::npos||std::filesystem::u8path(name).extension()!=".bin")throw std::runtime_error("Invalid GLES mesh readback path");
+        auto found=cache.find(name);if(found!=cache.end())return found->second;
+        const auto& declared=pipeline.at("buffers");auto record=std::find_if(declared.begin(),declared.end(),[&](const auto& buffer){return buffer.value("file",std::string{})==name;});
+        if(record==declared.end())throw std::runtime_error("GLES mesh buffer is not part of this selected-call readback");
+        if(integrity.contains(name)&&integrity.at(name)!=Sha256File(directory/std::filesystem::u8path(name)))throw std::runtime_error("GLES mesh buffer changed after replay; replay the draw again");
+        auto data=Bytes(directory,Json{{"file",name}});if(data.size()!=Number(*record,"bytes"))throw std::runtime_error("GLES mesh buffer is truncated");return cache.emplace(name,std::move(data)).first->second;
+    };
+    std::vector<uint32_t> segments;uint32_t segment=0;const auto indexed=info.value("indexed",false),restart=info.value("primitive_restart",false);const auto indexType=Number(info,"index_type");
+    const unsigned indexSize=indexType==0x1401?1:indexType==0x1403?2:indexType==0x1405?4:0;
+    const std::vector<uint8_t>* indices=nullptr;if(indexed){if(!indexSize)throw std::runtime_error("Unknown GLES element index type");indices=&bytes(info.at("index_file").get<std::string>());if(indices->size()!=count*indexSize)throw std::runtime_error("GLES element range does not match its draw count");}
+    for(uint64_t i=0;i<count;++i){
+        uint64_t vertex=Number(info,"first")+i;
+        if(indices){uint32_t id=0;std::memcpy(&id,indices->data()+i*indexSize,indexSize);const auto sentinel=indexSize==4?UINT32_MAX:(uint32_t{1}<<(indexSize*8))-1;
+            if(restart&&id==sentinel){segments.push_back(segment);segment=0;continue;}
+            const auto adjusted=int64_t(id)+info.value("base_vertex",int64_t{0});if(adjusted<0||uint64_t(adjusted)>UINT32_MAX)throw std::runtime_error("GLES base vertex produces an unsupported vertex address");vertex=uint64_t(adjusted);
+        }
+        if(vertex>UINT32_MAX)throw std::runtime_error("GLES vertex ID exceeds its supported range");mesh.vertexIds.push_back(uint32_t(vertex));++segment;
+    }segments.push_back(segment);
+    const auto mode=Number(info,"mode");const uint32_t topology=mode==0?0:mode==1?1:mode==2||mode==3?2:mode==4?3:mode==5?4:mode==6?5:UINT32_MAX;
+    if(topology==UINT32_MAX)throw std::runtime_error("This GLES adjacency/patch topology needs a separate mesh path");
+    mesh.primitiveIndices=BuildMeshPrimitives(topology,segments,mesh.primitiveSize);
+    if(mode==2){uint32_t first=0;for(const auto size:segments){if(size>1){mesh.primitiveIndices.push_back(first+size-1);mesh.primitiveIndices.push_back(first);}first+=size;}}
+    const char* names[]{"GL_POINTS","GL_LINES","GL_LINE_LOOP","GL_LINE_STRIP","GL_TRIANGLES","GL_TRIANGLE_STRIP","GL_TRIANGLE_FAN"};mesh.topology=names[mode];
+    uint64_t decoded=0;
+    for(const auto& attribute:info.at("attributes"))try{
+        MeshAttribute out;out.location=uint32_t(Number(attribute,"location"));out.binding=uint32_t(Number(attribute,"binding",out.location));out.integer=Number(attribute,"integer")!=0||attribute.value("constant_integer",false);
+        const auto type=Number(attribute,"type"),components=Number(attribute,"components",4);if(components<1||components>4)throw std::runtime_error("Unknown GLES attribute component count");
+        out.signedInteger=type==0x1400||type==0x1402||type==0x1404;if(attribute.value("constant_integer",false))out.signedInteger=!attribute.value("constant_unsigned",false);if(attribute.value("constant_integer",false))out.signedInteger=!attribute.value("constant_unsigned",false);out.format=attribute.value("storage_type",std::string("GLES attribute"))+" x"+std::to_string(components);
+        const bool enabled=Number(attribute,"enabled")!=0,normalized=Number(attribute,"normalized")!=0;const auto stride=Number(attribute,"effective_stride"),base=Number(attribute,"attribute_offset"),source=Number(attribute,"source_offset"),divisor=Number(attribute,"effective_divisor");
+        const auto scalar=type==0x1400||type==0x1401?1:type==0x1402||type==0x1403||type==0x140b?2:4;const bool packed=type==0x8d9f||type==0x8368;
+        if(type!=0x1400&&type!=0x1401&&type!=0x1402&&type!=0x1403&&type!=0x1404&&type!=0x1405&&type!=0x1406&&type!=0x140b&&type!=0x140c&&!packed)throw std::runtime_error("This GLES attribute storage type is not decoded yet");
+        const auto* data=enabled?&bytes(attribute.at("file").get<std::string>()):nullptr;
+        if((decoded+=mesh.vertexIds.size())>8000000)throw std::runtime_error("Decoded GLES attributes exceed the preview budget");
+        for(const auto vertex:mesh.vertexIds){
+            MeshPosition position{0,0,0,1};std::array<uint32_t,4> rawValues{0,0,0,1};
+            if(!enabled){const auto values=attribute.value("constant_value",Json::array({0,0,0,1}));for(size_t c=0;c<4;++c){position[c]=values.at(c).get<float>();if(out.integer)rawValues[c]=uint32_t(values.at(c).get<int64_t>());}}
+            else{
+                const auto element=divisor?Number(info,"base_instance")+instance/divisor:uint64_t(vertex);const auto width=packed?4:scalar*components;
+                if(base>UINT64_MAX-width||element>(UINT64_MAX-base-width)/std::max<uint64_t>(stride,1))throw std::runtime_error("GLES attribute address overflow");
+                const auto address=base+element*stride;if(address<source||address-source>data->size()||width>data->size()-(address-source))throw std::runtime_error("GLES attribute references bytes outside its readback");
+                const auto offset=address-source;
+                for(size_t c=0;c<components;++c){
+                    uint32_t raw=0;const unsigned bits=packed?(c==3?2:10):scalar*8;
+                    if(packed){uint32_t word=0;std::memcpy(&word,data->data()+offset,4);raw=(word>>(c==3?30:c*10))&((uint32_t{1}<<bits)-1);}
+                    else std::memcpy(&raw,data->data()+offset+c*scalar,scalar);
+                    const bool signedValue=out.signedInteger||type==0x8d9f;
+                    const auto integer=signedValue?(bits==32?int64_t(int32_t(raw)):int64_t((int32_t(raw)^(1<<(bits-1)))-(1<<(bits-1)))):int64_t(raw);
+                    rawValues[c]=uint32_t(integer);
+                    if(type==0x1406)std::memcpy(&position[c],&raw,4);else if(type==0x140b)position[c]=Half(uint16_t(raw));else if(type==0x140c)position[c]=float(int32_t(raw))/65536.0f;
+                    else if(normalized&&!out.integer)position[c]=signedValue?float(std::max(-1.0,double(integer)/double((uint64_t{1}<<(bits-1))-1))):float(double(raw)/double(bits==32?UINT32_MAX:(uint64_t{1}<<bits)-1));
+                    else position[c]=float(integer);
+                }
+            }out.values.push_back(position);if(out.integer)out.integers.push_back(rawValues);
+        }mesh.attributes.push_back(std::move(out));
+    }catch(const std::exception& error){mesh.diagnostic+="Attribute "+std::to_string(Number(attribute,"location"))+": "+error.what()+"\n";}
+    const auto post=info.value("post_vs",Json::object());
+    if(post.value("available",false)){
+        if(post.value("instance",UINT32_MAX)==instance){
+            if(post.value("clip_depth",std::string{})!="negative_one_to_one")throw std::runtime_error("Unknown GLES post-VS clip convention");
+            const auto& data=bytes(post.at("file").get<std::string>());
+            if(post.at("vertices").get<uint64_t>()!=mesh.vertexIds.size()||data.size()!=mesh.vertexIds.size()*sizeof(MeshPosition))throw std::runtime_error("GLES post-VS output does not match the selected input vertex sequence");
+            mesh.postPositions.resize(mesh.vertexIds.size());std::memcpy(mesh.postPositions.data(),data.data(),data.size());mesh.glesClipSpace=true;mesh.postDiagnostic.clear();
+        }else mesh.postDiagnostic="The device post-VS snapshot belongs to another instance; replay this instance for transformed positions.";
+    }else if(post.contains("unavailable"))mesh.postDiagnostic=post.at("unavailable").get<std::string>();
+    if(mesh.attributes.empty()&&mesh.postPositions.empty())throw std::runtime_error("No readable GLES input attributes or transformed positions: "+mesh.postDiagnostic);
+    mesh.diagnostic+="Input geometry from actual pre-draw GLES buffers; position attribute can be selected explicitly.";return mesh;
 }
 } // namespace gfx

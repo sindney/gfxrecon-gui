@@ -25,11 +25,16 @@ bool ReadLine(std::istream& input, std::string& line) {
     }
 }
 uint64_t Id(const Json& object, const char* key) {
-    if (!object.contains(key)) return 0;
+    if (!object.is_object() || !object.contains(key)) return 0;
     const auto& v = object[key];
     if (v.is_number_unsigned()) return v.get<uint64_t>();
     if (v.is_number_integer() && v.get<int64_t>() >= 0) return v.get<uint64_t>();
     return 0;
+}
+std::string Str(const Json& object, const char* key, const std::string& fallback = {}) {
+    if (!object.is_object() || !object.contains(key)) return fallback;
+    const auto& v = object[key];
+    return v.is_string() ? v.get<std::string>() : v.is_null() ? fallback : v.dump();
 }
 std::string Stage(const Json& s) {
     if (s.is_string()) return s.get<std::string>();
@@ -146,6 +151,15 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
     std::unordered_map<uint64_t, Recording> recordings;
     std::unordered_map<uint64_t, uint64_t> commandPools, versions;
     uint32_t frame = 1, markerFrame = 1;
+    uint64_t warmupFrames = 0;
+    uint64_t glFbo = 0, glProgram = 0;
+    std::string glMarker;
+    struct GlBindings { uint64_t fbo = 0, program = 0; std::string marker; };
+    std::unordered_map<std::string, GlBindings> glContexts;
+    std::unordered_map<uint64_t, std::string> glCurrentContexts;
+    std::string glContext;
+    std::shared_ptr<const Json> glState;
+    bool glStateDirty = true;
     size_t lineNumber = 0;
     std::string line;
     for (;;) {
@@ -160,7 +174,15 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
         catch (const Json::exception& e) {
             throw std::runtime_error("Invalid JSONL at line " + std::to_string(lineNumber) + ": " + e.what());
         }
-        if (record.contains("header")) { capture->header = record["header"]; continue; }
+        if (record.contains("header")) {
+            capture->header = record["header"];
+            if (capture->IsGles()) {
+                capture->android = true;
+                const auto replay = capture->header.value("replay", Json::object());
+                warmupFrames = replay.value("indexed_window", false) ? 0 : replay.value("warmup_frames", uint64_t{0});
+            }
+            continue;
+        }
         if (record.contains("state") && record["state"].is_object()) {
             const auto marker = record["state"].value("marker_type", std::string{});
             if (marker != "BeginMarker" && marker != "EndMarker") throw std::runtime_error("Unknown state snapshot marker");
@@ -182,7 +204,7 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
         Event event;
         event.block = Id(record, "index");
         event.offset = static_cast<uint64_t>(offset);
-        event.frame = frame;
+        event.frame = capture->IsGles() ? (uint64_t(frame) <= warmupFrames ? 0u : static_cast<uint32_t>(uint64_t(frame) - warmupFrames)) : frame;
         if (kind) {
             const auto& call = record[kind];
             event.name = call.value("name", std::string(kind));
@@ -317,7 +339,90 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                     }
                 }
             }
-            if (event.name == "vkQueuePresentKHR") ++frame;
+            if (event.name == "vkQueuePresentKHR" || event.name == "eglSwapBuffers" ||
+                event.name == "eglSwapBuffersWithDamageEXT" || event.name == "eglSwapBuffersWithDamageKHR") ++frame;
+            if (capture->IsGles()) {
+                if (event.name == "eglMakeCurrent" && call.value("return", Json{}) == true) {
+                    glCurrentContexts[event.thread] = args.value("ctx", Json{}).dump();
+                }
+                const auto current = glCurrentContexts.find(event.thread);
+                const auto context = current != glCurrentContexts.end() ? current->second : "unknown-thread-" + std::to_string(event.thread);
+                if (context != glContext) {
+                    glContext = context;
+                    const auto& bindings = glContexts[glContext];
+                    glFbo = bindings.fbo; glProgram = bindings.program; glMarker = bindings.marker;
+                    glStateDirty = true;
+                }
+                if (event.name == "glBindFramebuffer") {
+                    const auto target = Str(args, "target");
+                    if (target == "GL_FRAMEBUFFER" || target == "GL_DRAW_FRAMEBUFFER" || args.value("target", Json{}) == 0x8D40 || args.value("target", Json{}) == 0x8CA9) {
+                        const auto nextFbo = Id(args, "framebuffer");
+                        if (nextFbo != glFbo) { glFbo = nextFbo; glStateDirty = true; }
+                    }
+                } else if (event.name == "glUseProgram") {
+                    const auto nextProg = Id(args, "program");
+                    if (nextProg != glProgram) { glProgram = nextProg; glStateDirty = true; }
+                    if (glProgram && !capture->pipelineInfo.count(glProgram)) {
+                        capture->pipelineInfo[glProgram] = {{"api", "OpenGL ES"}, {"program", glProgram}};
+                        capture->objects[glProgram] = {"GLProgram", "Program " + std::to_string(glProgram), event.block, 0, {{"program", glProgram}}};
+                        // Program identity is known; shader stages are not known until attachments are recorded.
+                        capture->pipelines.try_emplace(glProgram);
+                    }
+                } else if (event.name == "glCreateShader" && call.contains("return")) {
+                    const auto id = Id(call, "return");
+                    const auto type = Str(args, "type", "GL_FRAGMENT_SHADER");
+                    if (id) capture->objects[id] = {"GLShader", "Shader " + std::to_string(id) + " (" + type + ")", event.block, 0, {{"type", type}}};
+                } else if (event.name == "glShaderSource") {
+                    const auto id = Id(args, "shader");
+                    auto& obj = capture->objects[id];
+                    if (obj.type.empty()) { obj.type = "GLShader"; obj.name = "Shader " + std::to_string(id); obj.created = event.block; }
+                    obj.createInfo["source"] = Str(args, "string", Str(args, "arg2"));
+                } else if (event.name == "glAttachShader") {
+                    const auto prog = Id(args, "program"), sh = Id(args, "shader");
+                    if (prog && sh) {
+                        const auto type = Str(capture->objects[sh].createInfo, "type");
+                        const std::string stageName = type.find("VERTEX") != std::string::npos ? "VK_SHADER_STAGE_VERTEX_BIT" :
+                            type.find("COMPUTE") != std::string::npos ? "VK_SHADER_STAGE_COMPUTE_BIT" : "VK_SHADER_STAGE_FRAGMENT_BIT";
+                        auto& list = capture->pipelines[prog];
+                        list.erase(std::remove_if(list.begin(), list.end(), [&](const ShaderStage& s) { return s.module == prog; }), list.end());
+                        list.push_back({sh, stageName, "main", Json::object()});
+                        capture->pipelineInfo[prog] = {{"api", "OpenGL ES"}, {"program", prog}};
+                    }
+                } else if (event.name == "glPushGroupMarkerEXT" || event.name == "glPushDebugGroupKHR" || event.name == "glPushDebugGroup") {
+                    glMarker = Str(args, "marker", Str(args, "message"));
+                    glStateDirty = true;
+                }
+                glContexts[glContext] = {glFbo, glProgram, glMarker};
+                const bool glDraw = event.name.rfind("glDrawElements", 0) == 0 || event.name.rfind("glDrawArrays", 0) == 0 ||
+                    event.name.rfind("glDrawRangeElements", 0) == 0 || event.name.rfind("glMultiDrawArrays", 0) == 0 ||
+                    event.name.rfind("glMultiDrawElements", 0) == 0;
+                const bool glDispatch = event.name.rfind("glDispatchCompute", 0) == 0;
+                event.commandBuffer = glFbo;
+                event.pipeline = glProgram;
+                if (glStateDirty) {
+                    glState = std::make_shared<const Json>(Json{{"dynamic", {{"framebuffer", glFbo}, {"program", glProgram}, {"marker", glMarker}, {"context", glContext}}}});
+                    glStateDirty = false;
+                }
+                event.state = glState;
+                if (glDraw || glDispatch) {
+                    event.draw = true;
+                    event.label = "FBO " + std::to_string(glFbo) + " / Program " + std::to_string(glProgram) + (glMarker.empty() ? "" : " / " + glMarker);
+                    if (glProgram) event.objects.push_back(glProgram);
+                    Execution exec;
+                    exec.event = capture->events.size();
+                    exec.submit = event.frame;
+                    exec.begin = glFbo + 1;
+                    exec.generation = 1;
+                    exec.frame = event.frame;
+                    exec.renderScope = {glFbo, glFbo};
+                    exec.invocations = {{glFbo, glFbo + 1, 1, 0, 0, {glFbo}}};
+                    exec.primary = true;
+                    exec.valid = false;
+                    exec.unavailable = "GLES resources require owned device replay; static trace browsing does not contain GPU readbacks.";
+                    exec.notes.push_back("OpenGL ES draw call (FBO " + std::to_string(glFbo) + ", Program " + std::to_string(glProgram) + ")");
+                    if (event.frame) capture->executions.push_back(std::move(exec));
+                }
+            }
         } else {
             event.name = record.contains("annotation") ? "Annotation" : "Capture metadata";
         }
@@ -328,7 +433,10 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
     if (input.bad()) throw std::runtime_error("I/O failure reading capture");
     if (capture->events.empty()) throw std::runtime_error("Capture has no indexed events");
     capture->frames = capture->events.back().frame;
-    capture->limitations.push_back("Offline state describes recorded bindings and CPU descriptor values at submission. Cross-queue writes, aliasing, and device-address resource contents require replay validation.");
+    if (capture->IsGles()) {
+        capture->limitations.push_back("Bindings observed after recording starts do not reconstruct earlier context/resource contents. Mid-session apitrace slices are inspection-only without initial-state serialization.");
+        capture->limitations.push_back("Program and framebuffer identity may be unknown before their first recorded bind; GL shader stages are shown only when shader attachments were recorded.");
+    } else capture->limitations.push_back("Offline state describes recorded bindings and CPU descriptor values at submission. Cross-queue writes, aliasing, and device-address resource contents require replay validation.");
     if (std::any_of(capture->events.begin(), capture->events.end(), [](const auto& event) { return event.name == "vkCmdBindShadersEXT" || event.name == "vkCreateShadersEXT"; }))
         capture->limitations.push_back("Shader-object state and replacement identities are unavailable; raw calls remain inspectable.");
     return capture;

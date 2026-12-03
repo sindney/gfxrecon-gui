@@ -20,6 +20,9 @@ def main():
     parser.add_argument('--java-home', type=Path)
     parser.add_argument('--shader-bin', type=Path)
     parser.add_argument('--parallel', type=int, default=8)
+    parser.add_argument('--gles', action='store_true', help='Build the GLES tools from the pinned apitrace submodule')
+    parser.add_argument('--apitrace-source', type=Path, help='Override the pinned apitrace checkout used for GLES tools')
+    parser.add_argument('--apitrace-validator', type=Path, help='Optional pinned apitrace 14.0 Windows validator')
     args = parser.parse_args()
     source = ROOT / 'thirdparty/gfxreconstruct'
     run(['git', '-C', source, 'submodule', 'update', '--init', '--depth', '1',
@@ -76,6 +79,24 @@ def main():
         config['artifact_transport'] = str(artifact_transport)
         from write_replay_capability import write_capability
         write_capability(config['replay_apk'])
+        if args.gles or args.apitrace_source:
+            from build_gles_agent import APITRACE_SOURCE, build
+            apitrace_source = args.apitrace_source or APITRACE_SOURCE
+            agent = ROOT / 'build-tools/android/libgles-agent.so'
+            build(args.sdk_root / 'ndk/26.3.11579264', apitrace_source,
+                  ROOT / 'build-tools/android-gles', agent, None)
+            config['gles_agent'] = str(agent)
+            from build_gles_retrace import build as build_retrace
+            retrace = ROOT / 'build-tools/android/gfx-gles-retrace'
+            build_retrace(args.sdk_root / 'ndk/26.3.11579264', apitrace_source,
+                          ROOT / 'build-tools/android-gles-retrace', retrace)
+            config['gles_retrace'] = str(retrace)
+            from build_gles_index import build as build_index
+            indexer = ROOT / ('build-tools/gfx-gles-window-index.exe' if os.name == 'nt' else 'build-tools/gfx-gles-window-index')
+            build_index(apitrace_source, ROOT / 'build-tools/gles-window-index', indexer)
+            config['gles_index'] = str(indexer)
+        if args.apitrace_validator:
+            config['apitrace'] = str(args.apitrace_validator.resolve())
     local_path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
     print('Configured tool paths:', local_path)
 

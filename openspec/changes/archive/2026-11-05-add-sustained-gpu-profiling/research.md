@@ -32,7 +32,7 @@ Helper/PID files were removed, provider unregistered and locks released after th
 
 Upstream loops include buffer/image copies, fence/event state, binary semaphore fixups and timeline semaphore reconstruction. They also contain warn-and-skip paths for snapshot failures. Their resource completeness and overhead must be validated before producing sustained results.
 
-The target's two AHB images, 7507/7536, were created at blocks 990/991 on inactive framework device 3. Imported memories 7508/7537, views 7509/7510/7538/7539 and framebuffers 7512/7541 belong to that device. No descriptor writes reference those views and no post-state commands reference those objects/derived framebuffers. All six actual submits use queue 46, with command buffers 58/60/620 allocated on UAGame device 45/pool 57. Therefore AHB presence alone is not evidence of an active restoration blocker. Active resource restoration still needs runtime proof.
+The target's two AHB images, 7507/7536, were created at blocks 990/991 on inactive framework device 3. Imported memories 7508/7537, views 7509/7510/7538/7539 and framebuffers 7512/7541 belong to that device. No descriptor writes reference those views and no post-state commands reference those objects/derived framebuffers. All six actual submits use queue 46, with command buffers 58/60/620 allocated on Game device 45/pool 57. Therefore AHB presence alone is not evidence of an active restoration blocker. Active resource restoration still needs runtime proof.
 
 Current GPU profiling maps captured block IDs to one static sample. A loop repeats those IDs, so production work needs iteration/phase identities and append-only queries/reports, not a wrapper around the existing one-frame result.
 

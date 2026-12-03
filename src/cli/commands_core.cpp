@@ -1,4 +1,5 @@
 #include "cli/cli.h"
+#include "core/gles_capability.h"
 #include "core/tools.h"
 #include "replay/replay.h"
 #include "platform/adb.h"
@@ -41,8 +42,19 @@ Json Doctor(Context& context, const Args& args) {
             }
         } catch (const std::exception& error) { deviceError = error.what(); }
     } else deviceError = "ADB is not configured";
+    const auto glesValidator = InspectGlesValidator(context.tools, context.cancel, !args.Has("no-versions"));
+    Json glesAgent = Json::object();
+    const auto glesAgentPath = ToolPath(context, "gles_agent");
+    if (!glesAgentPath.empty()) {
+        try { glesAgent = ReadGlesAgentCapability(std::filesystem::u8path(glesAgentPath), context.cancel); }
+        catch (const std::exception& error) { glesAgent = {{"error", error.what()}}; }
+    }
     Json result{{"settings_dir", context.settingsDir.u8string()}, {"executable_dir", context.exeDir.u8string()},
         {"tools", tools}, {"devices", devices},
+        {"gles", {{"backend", kGlesBackend}, {"api", kGlesApi}, {"validator", {{"path", glesValidator.path},
+            {"version", glesValidator.version}, {"available", glesValidator.available}}},
+            {"agent", glesAgent}, {"capabilities", GlesCapabilities(glesValidator, glesAgent,
+                kGlesReleased && glesValidator.available && !glesAgent.contains("error") && glesAgent.contains("binary_sha256"))}}},
         {"validation_layer", {{"path", context.tools.count("validation_layer") ? context.tools.at("validation_layer") : ""},
                               {"available", ready["validation_layer"]}}},
         {"caches", {{"capture_index", context.CaptureCache().u8string()}, {"replay", context.ReplayCache().u8string()}}}};

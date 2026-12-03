@@ -37,7 +37,7 @@ performed.
 
 ## Actual device and capture
 
-Tested the connected Adreno (TM) 840 (serial 5dc63c3e), Qualcomm driver version
+Tested the connected Adreno (TM) 840 (serial SERIAL), Qualcomm driver version
 2150932482, build `a5c340457d / I07bd6b6a94`, using the available
 Deferred_Adreno650 capture (SHA256
 `0086786ed556db6ac649bf8b2a7be6174f9f61b1c82da9ae4a1b3d7387302f91`).

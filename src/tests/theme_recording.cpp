@@ -5,6 +5,7 @@
 
 #include <imgui_te_context.h>
 #include <imgui_te_engine.h>
+#include <imgui_te_internal.h>
 #include <imgui_internal.h>
 
 #if PLATFORM_WINDOWS
@@ -82,8 +83,17 @@ ImGuiTest* RegisterThemeRecording(ImGuiTestEngine* engine, const char* outputPat
     std::snprintf(io.VideoCaptureEncoderPath, sizeof(io.VideoCaptureEncoderPath), "%s", encoderPath);
     std::snprintf(io.VideoCaptureEncoderParams, sizeof(io.VideoCaptureEncoderParams), "%s",
         "-hide_banner -loglevel error -f rawvideo -pixel_format rgba -video_size $WIDTHx$HEIGHT "
-        "-framerate $FPS -i - -an -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p "
-        "-movflags +faststart -y \"$OUTPUT\"");
+        "-framerate $FPS -i - -an -c:v h264_nvenc -preset p3 -rc vbr -cq 23 "
+        "-pix_fmt yuv420p -movflags +faststart -y \"$OUTPUT\"");
+    if (std::getenv("GFXRECON_GUI_DEMO_CAPTURE") &&
+        std::getenv("GFXRECON_GUI_DEMO_EXECUTION") && std::getenv("GFXRECON_GUI_DEMO_SHADER") &&
+        std::getenv("GFXRECON_GUI_DEMO_SERIAL")) {
+        for (int index = 0; index < engine->TestsAll.Size; ++index) {
+            auto* candidate = engine->TestsAll[index];
+            if (std::strcmp(candidate->Name, "game-map-demo") != 0) continue;
+            return candidate;
+        }
+    }
 
     ImGuiTest* test = IM_REGISTER_TEST(engine, "recording", "automated theme tour");
     test->SetVarsDataType<RecordingVars>();

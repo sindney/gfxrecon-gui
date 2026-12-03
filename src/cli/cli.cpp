@@ -3,6 +3,7 @@
 #include "platform/adb.h"
 #include "platform/device_lock.h"
 #include "core/tools.h"
+#include "core/gles_capability.h"
 #include "core/settings.h"
 #include "core/log.h"
 
@@ -102,10 +103,16 @@ Parsed Parse(const std::vector<std::string>& argv) {
         words.push_back(word);
     }
     if (words.empty()) throw Usage("No command given. Run 'gfxrecon-cli describe' for the command list.");
-    for (const auto& command : Commands()) {
-        if (command.group != words[0]) continue;
-        if (!command.verb.empty() && (words.size() < 2 || command.verb != words[1])) continue;
-        parsed.command = &command; break;
+    for (size_t pass = 0; pass < 2; ++pass) {
+        for (const auto& command : Commands()) {
+            if (command.group != words[0]) continue;
+            // Prefer a two-word command when it matches; otherwise fall back to
+            // the single-word command in the same group (e.g. `doctor`).
+            if (pass == 0 && (command.verb.empty() || words.size() < 2 || command.verb != words[1])) continue;
+            if (pass == 1 && !command.verb.empty()) continue;
+            parsed.command = &command; break;
+        }
+        if (parsed.command) break;
     }
     if (!parsed.command) {
         std::string verbs;
@@ -166,6 +173,7 @@ Json Describe() {
         commands.push_back({{"name", c.Name()}, {"summary", c.summary}, {"arguments", c.positional}, {"options", options(c.options)}});
     return {{"schema", kCliSchema}, {"dump_schema", kDumpSchema}, {"query_schema", kRelationQuerySchema}, {"usage", "gfxrecon-cli <command> [<verb>] [arguments] [--options]"},
         {"output", "Commands: stdout is one JSON document {ok, command, result | error{code,message,detail}}; stderr: progress and logs. Help is plain text."},
+        {"gles", GlesCapabilities({}, {}, kGlesReleased)},
         {"help", "gfxrecon-cli help [command [verb]], --help or -h"},
         {"global_options", options(GlobalOptions())}, {"commands", commands},
         {"exit_codes", {{"0", "success"}, {"1", "operation failed"}, {"2", "usage error"}, {"3", "human action required (unlock/authorize device, restore conflict)"},

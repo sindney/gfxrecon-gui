@@ -1,5 +1,7 @@
 #include "capture/save_capture.h"
 #include "core/artifacts.h"
+#include "core/gles_capability.h"
+#include "shaders/gles_source_cache.h"
 #include <fstream>
 #include <chrono>
 #include <algorithm>
@@ -16,10 +18,11 @@ CaptureSaveResult SaveCaptureFile(const std::filesystem::path& input, std::files
     const std::string& expectedHash, bool replaceExisting, const std::atomic_bool* cancel) {
     const auto source=std::filesystem::absolute(input).lexically_normal();
     if(destination.empty()||destination.filename().empty())throw std::runtime_error("Choose a capture filename");
-    if(destination.extension().empty())destination+=".gfxr";
+    const std::string requiredExt=source.extension()==".trace"?".trace":".gfxr";
+    if(destination.extension().empty())destination+=requiredExt;
     auto extension=destination.extension().u8string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-    if(extension!=".gfxr")throw std::runtime_error("Save the capture with a .gfxr extension");
-    destination.replace_extension(".gfxr");
+    if(extension!=requiredExt)throw std::runtime_error("Save the capture with a "+requiredExt+" extension");
+    destination.replace_extension(requiredExt);
     destination=std::filesystem::absolute(destination).lexically_normal();
     if(!std::filesystem::is_regular_file(source)||!std::filesystem::file_size(source))throw std::runtime_error("The completed capture is missing or empty");
     const auto hash=Sha256File(source,cancel);
@@ -42,6 +45,37 @@ CaptureSaveResult SaveCaptureFile(const std::filesystem::path& input, std::files
         out.close();if(!out)throw std::runtime_error("Cannot finalize capture copy");
     }
     if(Sha256File(pending,cancel)!=hash||Sha256File(source,cancel)!=hash)throw std::runtime_error("Capture changed during saving; destination was not replaced");
+    if(requiredExt==".trace") {
+        const auto programSources=ReadGlesProgramSources(source,hash,cancel);
+        if(!programSources.empty())WriteGlesProgramSources(destination,hash,programSources,cancel);
+        const auto metadata=GlesTraceManifestPath(source,cancel);
+        if(std::filesystem::is_regular_file(metadata)) {
+            std::ifstream inputMetadata(metadata);auto manifest=Json::parse(inputMetadata);
+            if(manifest.at("trace").value("sha256",std::string{})!=hash ||
+               manifest.at("trace").value("bytes",uint64_t{0})!=std::filesystem::file_size(source))
+                throw std::runtime_error("GLES manifest does not match the saved trace");
+            const auto assets=std::filesystem::u8path(destination.u8string()+".assets")/hash;
+            std::filesystem::create_directories(assets);
+            // Trace blobs are embedded in .trace. Preserve capture evidence and
+            // previews too, with independent names for each saved trace/hash.
+            for(const auto& name:{"complete.json","frames"}) {
+                const auto from=metadata.parent_path()/name,to=assets/name;
+                if(!std::filesystem::exists(from))continue;
+                if(std::filesystem::is_symlink(from))throw std::runtime_error("Cannot save linked GLES sidecar");
+                if(std::filesystem::is_directory(from)) {
+                    std::filesystem::create_directories(to);
+                    for(const auto& entry:std::filesystem::directory_iterator(from)) {
+                        if(cancel&&cancel->load())throw std::runtime_error("Capture save cancelled");
+                        if(!entry.is_regular_file()||entry.is_symlink())throw std::runtime_error("Invalid GLES frame sidecar");
+                        std::filesystem::copy_file(entry.path(),to/entry.path().filename(),std::filesystem::copy_options::overwrite_existing);
+                    }
+                }else std::filesystem::copy_file(from,to,std::filesystem::copy_options::overwrite_existing);
+            }
+            manifest["trace"]["path"]=destination.u8string();
+            if(manifest["trace"].contains("frame_preview"))manifest["trace"]["frame_preview"]=(assets/"frames/capture.png").u8string();
+            AtomicJson(assets/"manifest.json",manifest);
+        }
+    }
     if(cancel&&cancel->load())throw std::runtime_error("Capture save cancelled");
 #ifdef _WIN32
     const DWORD flags=MOVEFILE_WRITE_THROUGH|(replaceExisting?MOVEFILE_REPLACE_EXISTING:0);

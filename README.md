@@ -4,18 +4,19 @@
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D4.svg)
 ![MacOS](https://img.shields.io/badge/platform-MacOS-brightgreen.svg)
 
-A Vulkan capture inspector for Windows and macOS, with a desktop GUI and a JSON CLI. Inspect draws,
-images, buffers and meshes; edit shaders and verify changes by replay.
+A Vulkan and Android OpenGL ES capture inspector for Windows and macOS, with a
+desktop GUI and JSON CLI. Inspect draws, images, buffers and meshes, and replay
+supported shader edits.
 
 ![Wireframe draw inspection in GFXReconstruct Inspector](docs/images/inspector-wireframe.png)
 
 ## Why use this for Android instead of RenderDoc?
 
 This project favors independent replay jobs and durable results for Android
-Vulkan investigations, especially when driven by scripts or agents. Each replay
-starts the backend, loads the capture, produces the requested outputs, and exits.
-Saved indexes, pipeline state, shaders and readbacks can then be queried without
-keeping a device replay context alive.
+Vulkan and OpenGL ES investigations. The host requests an output and the
+command finishes. GLES can reuse prepared program binaries and a bounded
+resident device context across requests. Saved indexes, pipeline state, shaders
+and readbacks remain available for offline inspection.
 
 The motivation is practical: in our Android workflow, RenderDoc remote sessions
 have sometimes dropped and required reconnecting and reopening the capture.
@@ -26,7 +27,7 @@ afterward.
 
 | Trade-off | GFXReconstruct Inspector | RenderDoc remote replay |
 | --- | --- | --- |
-| Replay lifetime | Fresh backend process for each job | An open capture and replay controller serve interactive requests |
+| Replay lifetime | Finite host jobs with optional bounded GLES state reuse | An open capture and replay controller serve interactive requests |
 | Recovery | Retry a job; completed outputs remain usable | A lost remote context can require reconnecting and reopening the capture |
 | Repeated inspection | More startup and capture-loading work; often slower | Keeps the capture loaded and amortizes setup across requests |
 | Script and agent interface | Packaged JSON CLI over the same core as the GUI | CLI commands and scripting APIs are available; custom analysis needs its own automation layer |
@@ -66,14 +67,14 @@ location. macOS test packages are ad-hoc signed and not notarized.
 5. **Reset shader** restores the captured shader and replays automatically.
 
 The bundled triangle, cube and indirect-triangle captures work without a phone.
-Android replay needs a compatible, authorized, unlocked device and the replay APK.
+Android Vulkan replay needs a compatible, authorized, unlocked device and the replay APK.
 
 On macOS, local GPU replay needs a Vulkan runtime. Install the
 [LunarG Vulkan SDK for macOS](https://vulkan.lunarg.com/sdk/home#mac), then
 [configure the loader, MoltenVK and host tools](docs/BUILD.md#macos).
 The GUI itself and offline inspection do not require the local Vulkan runtime.
 
-Android capture/replay needs [SDK Platform-Tools (adb)](https://developer.android.com/tools/releases/platform-tools)
+Android Vulkan capture/replay needs [SDK Platform-Tools (adb)](https://developer.android.com/tools/releases/platform-tools)
 and our compatible debug replay/layer APK; capture targets must be debuggable
 Vulkan apps. NDK, JDK and the remaining Android build tools are needed only when
 building those APKs. Install the replay APK through **Settings > Tools and devices >
@@ -92,6 +93,32 @@ actions stay visible and gray; hover for details. Recording mode and arguments
 are shown inline. **End session** finishes any recording and asks whether to close
 the app; the title-bar X only hides the controls. Advanced manual start/stop
 controls are available through the [CLI](docs/CLI.md#capture).
+
+## Android OpenGL ES capture
+
+In **File > Capture application**, select Android and **OpenGL ES (apitrace)**.
+Use an authorized ARM64 device, ADB, the GLES agent and the pinned validator.
+The installed debuggable target is the only APK required. The Inspector loads
+the agent through a short JDWP connection.
+
+Replayable capture is the default. Launch the app, reach the scene, capture the
+window, then end the session. This mode supports one replayable trigger per
+launch. **Advanced capture options** contains the history limits and GLSL
+source retention option.
+
+Open the resulting `.trace` with its adjacent assets folder to replay frames and draws
+and inspect their resources in the same panels used for Vulkan.
+
+Use `doctor gles` to check CLI tools and `capture android-gles start`,
+`trigger`, and `stop` for automation. See the
+[GLES CLI workflow](docs/CLI.md#android-gles-finite-capture),
+[build instructions](docs/BUILD.md#android-gles-capture-agent-optional-capability-gated),
+and [architecture](docs/OPENGL_ARCHITECTURE.md).
+
+## TODO
+
+- [ ] Complete [standalone state reconstruction](openspec/changes/android-gles-portable-state/proposal.md)
+  for general Android OpenGL ES capture windows and enable repeated compact captures.
 
 ## CLI
 
@@ -123,6 +150,7 @@ command schema, or `<command> --help` for command options.
 - [GUI: capture, inspect and edit](docs/GUI.md)
 - [CLI: decode, search, replay and probe](docs/CLI.md)
 - [Build, test and package](docs/BUILD.md)
+- [Android OpenGL ES capture and replay architecture](docs/OPENGL_ARCHITECTURE.md)
 
 The GUI and CLI share capture/replay services and caches. Original captures are
 preserved; shader replacements and replay outputs are separate artifacts.

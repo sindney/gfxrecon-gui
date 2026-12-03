@@ -21,6 +21,7 @@
 
 #ifdef IMGUI_TEMPLATE_TESTS
 #include <imgui_te_engine.h>
+#include <imgui_te_internal.h>
 #include <imgui_internal.h>
 #endif
 
@@ -139,7 +140,8 @@ int main(int argc, char** argv) {
     tpl::App app;
 #ifdef IMGUI_TEMPLATE_TESTS
     if (WantsTests(argc, argv)) {
-        const auto testDir = std::filesystem::u8path(tpl::ExeDirectory()) / "test-state";
+        const auto testDir = std::find(nativeArgs.begin(),nativeArgs.end(),"--settings-dir")!=nativeArgs.end() ?
+            std::filesystem::u8path(settingsDir) : std::filesystem::u8path(tpl::ExeDirectory()) / "test-state";
         std::filesystem::create_directories(testDir);
         app.Init((testDir / "gfxrecon_gui.ini").u8string());
         ImGui::GetIO().IniFilename = nullptr;
@@ -188,11 +190,34 @@ int main(int argc, char** argv) {
     ImGuiTestEngine_GetIO(engine).ConfigLogToTTY = true;
     ImGuiTestEngine_GetIO(engine).ConfigVerboseLevel = ImGuiTestVerboseLevel_Info;
     ImGuiTestEngine_GetIO(engine).ConfigRunSpeed = ImGuiTestRunSpeed_Fast;
-    if (std::getenv("GFXRECON_GUI_CAPTURE_DEVICE") || std::getenv("GFXRECON_GUI_ANDROID_CAPTURE")) {
-        ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning = 90.0f;
-        ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest = 180.0f;
+    if(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME")||std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")){
+        ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning=180.0f;
+        ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest=600.0f;
     }
-    if (std::getenv("GFXRECON_GUI_SCREENSHOT") || std::getenv("GFXRECON_GUI_MESH_SCREENSHOT") || std::getenv("GFXRECON_GUI_REVIEW_DIR")) tpl::EnableTestScreenCapture(engine);
+    if (std::getenv("GFXRECON_GUI_CAPTURE_DEVICE") || std::getenv("GFXRECON_GUI_ANDROID_CAPTURE") || std::getenv("GFXRECON_GUI_DEMO_CAPTURE") || std::getenv("GFXRECON_GUI_GLES_CAPTURE") || std::getenv("GFXRECON_GUI_GLES_LAUNCH_PACKAGE") || std::getenv("GFXRECON_GUI_GLES_TEXTURE_FIXTURE") || std::getenv("GFXRECON_GUI_GLES_MULTI_FIXTURE") || std::getenv("GFXRECON_GUI_GLES_SSO_FIXTURE")) {
+        ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning = 120.0f;
+        ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest = 300.0f;
+        if(std::getenv("GFXRECON_GUI_GLES_LAUNCH_PACKAGE"))ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest=600.0f;
+        if (std::getenv("GFXRECON_GUI_DEMO_CAPTURE")) {
+            ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning = 180.0f;
+            ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest = 600.0f;
+        }
+    }
+    if (std::getenv("GFXRECON_GUI_SCREENSHOT") || std::getenv("GFXRECON_GUI_MESH_SCREENSHOT") || std::getenv("GFXRECON_GUI_REVIEW_DIR") || std::getenv("GFXRECON_GUI_DEMO_VIDEO")) tpl::EnableTestScreenCapture(engine);
+    if (std::getenv("GFXRECON_GUI_DEMO_VIDEO")) {
+        const char* ffmpeg = std::getenv("GFXRECON_GUI_VIDEO_ENCODER");
+        if (!ffmpeg || !std::filesystem::is_regular_file(ffmpeg)) {
+            std::fprintf(stderr, "GFXRECON_GUI_VIDEO_ENCODER must point to ffmpeg when recording the demo.\n");
+            return 1;
+        }
+        auto& videoIo = ImGuiTestEngine_GetIO(engine);
+        videoIo.ConfigRunSpeed = ImGuiTestRunSpeed_Normal;
+        std::snprintf(videoIo.VideoCaptureEncoderPath, sizeof(videoIo.VideoCaptureEncoderPath), "%s", ffmpeg);
+        std::snprintf(videoIo.VideoCaptureEncoderParams, sizeof(videoIo.VideoCaptureEncoderParams), "%s",
+            "-hide_banner -loglevel error -f rawvideo -pixel_format rgba -video_size $WIDTHx$HEIGHT "
+            "-framerate $FPS -i - -an -c:v h264_nvenc -preset p3 -rc vbr -cq 27 "
+            "-pix_fmt yuv420p -movflags +faststart -y \"$OUTPUT\"");
+    }
     tpl::RegisterAppTests(engine, &app);
     ImGuiTest* recordingTest = nullptr;
     if (!recordingPath.empty()) {
@@ -206,9 +231,16 @@ int main(int argc, char** argv) {
         ImGuiTestEngine_Start(engine, ImGui::GetCurrentContext());
         if (recordingTest)
             ImGuiTestEngine_QueueTest(engine, recordingTest, ImGuiTestRunFlags_RunFromCommandLine);
-        else
-            ImGuiTestEngine_QueueTests(engine, ImGuiTestGroup_Tests, std::getenv("GFXRECON_GUI_TEST_FILTER"),
-                                      ImGuiTestRunFlags_RunFromCommandLine);
+        else if (std::getenv("GFXRECON_GUI_TEST_FILTER")) {
+            const std::string filter = std::getenv("GFXRECON_GUI_TEST_FILTER");
+            if (filter == "game-map-demo") {
+                for (int index = 0; index < engine->TestsAll.Size; ++index)
+                    if (std::strcmp(engine->TestsAll[index]->Name, "game-map-demo") == 0)
+                        ImGuiTestEngine_QueueTest(engine, engine->TestsAll[index], ImGuiTestRunFlags_RunFromCommandLine);
+            } else
+                ImGuiTestEngine_QueueTests(engine, ImGuiTestGroup_Tests, filter.c_str(), ImGuiTestRunFlags_RunFromCommandLine);
+        } else
+            ImGuiTestEngine_QueueTests(engine, ImGuiTestGroup_Tests, nullptr, ImGuiTestRunFlags_RunFromCommandLine);
     }
 #endif
 

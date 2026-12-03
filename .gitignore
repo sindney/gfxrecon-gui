@@ -34,3 +34,7 @@ build-*/
 thirdparty/validation-binaries/
 # Locally provided third-party binaries (fetched/verified by CMake, never committed)
 astcenc-*-windows-x64/
+
+# Generated Android test artifacts
+tests/gles_apk/*.apk
+tests/gles_apk/debug.keystore

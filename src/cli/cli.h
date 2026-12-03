@@ -98,9 +98,10 @@ void RegisterQueryCommands();   // info, frames, events, draw, pipeline, object
 void RegisterDumpCommands();    // dump
 void RegisterReplayCommands();  // replay frame/draw, compare, shader *, perf
 void RegisterCaptureCommands(); // capture *
+void RegisterGlesCommands();    // capture android-gles, doctor gles
 void RegisterRelationCommands(); // index *, query *
 inline void RegisterAll() {
     if (!Commands().empty()) return;
-    RegisterCoreCommands(); RegisterQueryCommands(); RegisterDumpCommands(); RegisterReplayCommands(); RegisterCaptureCommands(); RegisterRelationCommands();
+    RegisterCoreCommands(); RegisterQueryCommands(); RegisterDumpCommands(); RegisterReplayCommands(); RegisterCaptureCommands(); RegisterGlesCommands(); RegisterRelationCommands();
 }
 } // namespace gfx::cli

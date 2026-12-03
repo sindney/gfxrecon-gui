@@ -1,4 +1,4 @@
-# GUI guide
+﻿# GUI guide
 
 ## Prerequisites
 
@@ -16,6 +16,84 @@ an unlocked Vulkan device. Capture targets must be debuggable Vulkan apps.
 NDK, JDK and the remaining SDK build tools are only needed when building the APKs; the test sample APK and
 validation layers are optional. See [Android setup](BUILD.md#android-device-capture-and-replay).
 
+For Android OpenGL ES, configure `gles_agent`, pinned `apitrace`, and the owned
+`gles_retrace` runner instead of the Vulkan replay APK. In **Capture application**,
+choose **OpenGL ES (apitrace)** and **N frames (on-demand)**. Replayable capture
+records startup history from launch and supports one capture per launch. End
+the session before relaunching.
+
+The GUI defaults to **3 GiB of compressed trace data on the device's disk** or
+**30 minutes of elapsed recording time**, whichever comes first. The time
+includes reaching the scene and recording the selected window. Use
+**Advanced capture options** to see and edit both values. This section also
+contains **Retain GLSL shader sources**. Disable
+**Replayable capture (full startup history)** in Advanced for repeatable
+browse-only slices. Full-history recording can add overhead and create large
+trace files.
+
+Open the resulting `.trace`, choose Android replay, and select a frame or draw
+to run genuine replay on the device. Draw output is separate from a complete
+frame thumbnail. The event list uses internal block numbers; replay diagnostics
+name the exact native apitrace call. Save As also writes `<trace>.assets/<sha256>/`
+with replay metadata and sidecars; keep it beside the saved trace.
+GLES image Inputs/Outputs show bound texture previews and color/depth attachments
+from the selected replay call, including depth-only passes. Depth readbacks retain
+float samples; **Auto** fits their display range without changing the values.
+Texture preview tooltips distinguish decoded pixels from source storage formats.
+GLES Events groups draws by FBO, with program and debug-marker information kept
+out of the group title.
+
+The optional `gles_index` tool accelerates first open of full-history traces using
+the shared native window indexer. Existing validated indexes remain reusable;
+ambiguous asynchronous frame boundaries use full decoding. This changes import
+cost independently of device replay latency.
+
+Both APIs now use the established **Pipeline** stage-flow and resource/buffer/sampler table renderer, and the same **Shader** toolbar, editor, Find, Undo/Redo and reference table. GLES supplies normalized API data; it has no separate inspector rendering code.
+
+The GLES **Pipeline** panel reads actual selected-call program interfaces, VAO
+and buffers, rasterizer, viewport/scissor, depth/stencil/blend, samplers and FBO
+attachments. Object IDs from the device are labelled separately from recorded
+program/context/share-group identities. Stage, buffer, Mesh and attachment links
+open the corresponding views. Separate program pipelines retain distinct stage
+executables, sources/interfaces and resource references; their editors are read-only.
+
+**Shader** shows recorded GLSL retained from startup, or the genuine opaque
+program-binary provenance and active interface. Complete source-backed
+vertex/fragment programs support **Compile**, **Apply**, and **Reset shader**
+through the replay device's compiler. Edits affect the selected native draw;
+earlier draws retain captured shaders. Compile validates a candidate without
+changing the displayed output, Apply replays it, and Reset restores the original.
+Edits and compiled candidates survive switching stages/draws. If a program was loaded with `glProgramBinary`, the trace may have no GLSL even though the app keeps it in a shader library. **Load application sources** in Shader can associate the exact captured binary with supported application cache data. The app must be stopped for cold collection; validated host cache data is reused. Associated GLSL and raw application source remain distinct from source actually recorded in the trace. Source-free binary,
+separable-stage and storage-block replacement paths have explicit limits.
+
+**Mesh** decodes pre-draw GPU buffer copies, including indices, normalized/half
+attributes, binding offsets, base vertex and instance divisors. Buffer links open
+actual bytes. Switching to **Screen (post-VS)** requests bounded device
+transform feedback for supported source-backed programs. Mesh shows progress
+and unsupported-draw reasons inline. **Fetch post-VS** can retry the device
+readback. It preserves shader deformation and identifies GLES clip coordinates
+separately from Vulkan. Opaque binaries, tessellation/geometry, shader side
+effects, base-instance and oversized capture paths have explicit limits.
+
+The Image **Original** selector also offers Solid coverage, Wireframe, Depth pass
+& fail, UV density and Orange outline for retained monolithic vertex/fragment
+GLSL. These render actual geometry and instances into an independent GPU target;
+depth uses an exact copy from before the draw. Red fails, green passes. Original
+restores exactly, and input textures/raw numeric depth stay unchanged. Fragment
+discard, shader depth writes and stencil are not emulated; opaque binaries,
+separate pipelines, multisample and shader storage side effects report limits.
+UV density prefers an actual UV0/TEXCOORD0 input where present; its tooltip identifies the selected varying and reference texture. It requires a supported actual fragment input and reports its
+reference texture/base mip and texels-per-pixel metric.
+
+**All draws** selects real multi-draw command prefixes, including GPU-written
+indirect parameters; ordinary instanced calls still contain one draw. **Mip**,
+layer, cube face and volume slice controls request actual allocated subresources
+on demand. Base level, source allocation count and exported levels are distinct.
+Selecting another draw cancels/discards stale requests. Only the bound output
+attachment subresource is currently exposed. A driver must support the captured
+multi-draw API; explicit derived regression fixtures have separately declared
+owned emulation and are not evidence of hardware extension support.
+
 ## Open and navigate
 
 Use **File > Open** for a `.gfxr` capture, or **File > Samples** for the bundled
@@ -29,7 +107,7 @@ A draw click fetches shaders, geometry, images and the selected view in the
 background. Previous images stay visible under the refresh overlay. Select a
 different draw to supersede a query, or **File > Cancel current operation**.
 Event/frame dots show progress; **Console** contains diagnostics.
-Operation failures and unavailable inspection views open a **Problem** dialog
+Operation failures can open a **Problem** dialog
 with one **OK** button. Long messages scroll inside the dialog; details are also
 logged in Console. Dismissing a warning keeps it closed while that view remains
 unchanged. Unsupported draw visualizations return to **Original**.
@@ -288,3 +366,35 @@ recovery. The dialog keeps its size when switching tabs or expanding sections;
 resize it by dragging its edges. Long content scrolls while the tabs and Close
 button stay visible. The chosen dialog size and position are saved. Saved preferences apply to future replays. Right-click a frame for replay
 actions. Unlock secure locks on the phone, then choose **Retry replay**.
+
+Application-source association currently recognizes the UE Android program-cache v4 and shader-code SQLite format. It follows exact driver binary SHA-256, serialized stage hashes and the engine's shader-database key derivation. Runtime preprocessing uses definitions actually recorded in the same capture/share group; unknown or ambiguous profiles retain source inspection with an explicit instrumentation limit. Saved `.trace.sources/<trace-sha>/program-sources.json` companions contain materialized GLSL and provenance, and Save As preserves them. Original capture bytes stay unchanged.
+### GLES shader source persistence
+
+**Retain GLSL shader sources** in **Advanced capture options** is enabled by default in Android GLES capture and saved in preferences. This asks the application to compile from source by advertising binary caching as unavailable. It may increase the first compilation time. Disable it for compatibility with applications requiring their binary-cache capability view.
+
+Replayable on-demand captures currently still require the full startup-history option, which includes startup shader calls. A window-only slice can omit earlier shader creation and still lacks replay initial state; complete compact snapshots remain unfinished.
+
+For an existing binary-only trace, **Load application sources** resolves all observed exact binary matches from supported genuine application shader caches. The resulting sources are stored beside the trace under its content digest, survive reopening and are included in Save As. Later replay can reuse the verified local cache automatically without stopping or relaunching the game. The shared Shader editor distinguishes captured GLSL from associated application sources. Programs with no unambiguous matching source remain explicitly unavailable.
+
+### GLES first-open program warm-up
+
+Opening a source-backed trace with Android replay selected automatically warms all supported programs before rendering the first frame. Compiler processes have independent EGL contexts and save actual program binaries for later selections and reopenings. A cached frame image also checks/warm ups missing binaries, so the first preview cannot silently skip preparation for later draws. Actual GLSL remains in the shared Shader view, and edit/compile/apply/reset retain their source behavior.
+
+The existing **Replay device** dialog exposes **Prepare and reuse program binaries** (enabled by default) and **Compiler processes**, with persisted4/8 choices. Eight is the default and measured faster on the reference phone; four uses less worker memory. Cancellation stops the coordinator and its workers; retry reuses completed valid entries. A damaged or incompatible binary falls back to source and is repaired. Historical binary-backed traces already supply executable binaries and avoid an unnecessary startup plan scan.
+
+Four workers prepared 1,812 programs in 28.1 seconds. Eight workers took 18.0 seconds, or 18.5 seconds with cold planning. A subsequent fresh draw replay took 5.4 seconds with the final-image cache bypassed. [Program-cache implementation](../openspec/changes/archive/2026-12-03-gui-opengl-es-support/PROGRAM_CACHE.md).
+
+For actual game-map gameplay, open `captures/game-map.trace` and retain its adjacent assets folder. The new source-backed1.89GB sample is visually confirmed through launch automation, and its prepared frame matches a source-only GPU reference exactly. It has a much larger working set than the startup benchmark (11,036 programs,235.9MB GLSL); its first program preparation took167s and fresh full-frame replay about76s. ABI2 loads source files on demand in workers and restores captured GLSL to the inspector beyond the resident source budget. The large startup-resource replay cost remains separate from shader compilation.
+
+
+Eligible indexed, source-backed GLES captures prepare device state during the
+shared first-open replay/warm-up path. New draw selections restore covered mutable
+state and replay the actual window, retaining loaded programs and immutable
+resources. Pipeline, Shader, Mesh, diagnostics and texture views continue to use
+the established shared UI. The prepared device session expires after five idle
+minutes or thirty minutes total; the next replay prepares it again. When the
+default resident path falls back to full-history replay, Console shows a warning
+with the reason as replay switches paths. This covers missing prerequisites and
+device-side preparation rejection. Portable initial-state artifacts are in
+development. See the CLI's `--no-state-cache` reference control and
+[checkpoint contract](../openspec/changes/android-gles-portable-state/CHECKPOINT.md).

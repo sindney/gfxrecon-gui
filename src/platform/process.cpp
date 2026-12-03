@@ -7,6 +7,40 @@
 #include <future>
 #include <fstream>
 
+namespace gfx {
+namespace {
+class ProcessOutputLines {
+public:
+    explicit ProcessOutputLines(const ProcessRequest& request) : callback_(request.onOutputLine) {}
+
+    void Consume(std::string_view bytes) {
+        if (!callback_) return;
+        while (!bytes.empty()) {
+            const auto newline = bytes.find('\n');
+            const auto part = bytes.substr(0, newline);
+            if (!discard_) {
+                if (part.size() <= 8192 - line_.size()) line_.append(part);
+                else discard_ = true;
+            }
+            if (newline == std::string_view::npos) break;
+            if (!discard_) {
+                if (!line_.empty() && line_.back() == '\r') line_.pop_back();
+                callback_(line_);
+            }
+            line_.clear();
+            discard_ = false;
+            bytes.remove_prefix(newline + 1);
+        }
+    }
+
+private:
+    const std::function<void(std::string_view)>& callback_;
+    std::string line_;
+    bool discard_ = false;
+};
+}
+}
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -204,6 +238,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     // lose short child output around process termination on Windows.
     std::atomic_bool stopServiceReader{false};
     auto reader = std::async(std::launch::async, [&] {
+        ProcessOutputLines lines(r);
         char buffer[8192];
         for (;;) {
             DWORD requested = sizeof(buffer);
@@ -221,6 +256,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
             const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
             result.output.append(buffer, retain);
             result.outputTruncated |= retain != count;
+            lines.Consume({buffer, count});
             if (!ok || !count) break;
         }
     });
@@ -402,6 +438,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     auto exitedAt = started;
     bool exited = false, eof = false, terminated = false;
     int status = 0;
+    ProcessOutputLines lines(r);
     while (!exited || !eof) {
         char buffer[8192];
         for (int batch = 0; batch < 64; ++batch) {
@@ -409,6 +446,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
             if (count > 0) {
                 const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
                 result.output.append(buffer, retain); result.outputTruncated |= retain != static_cast<size_t>(count);
+                lines.Consume({buffer, static_cast<size_t>(count)});
             } else {
                 if (count == 0) eof = true;
                 else if (errno == EINTR) continue;

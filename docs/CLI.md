@@ -1,4 +1,4 @@
-# CLI guide
+﻿# CLI guide
 
 ## Discover
 
@@ -378,6 +378,300 @@ the app. The GUI combines finishing a manual clip and ending the session into
 **End session**. The C++ capture API also retains separate `Capture`,
 `StopCapture`, and `End` operations for automation.
 
+### Android GLES finite capture
+
+`capture android-gles` is a separate, finite `apitrace`/GLES backend. It does not
+use the Vulkan/GFXReconstruct layer. The GUI can capture and browse `.trace` calls
+and frames. For replayable gameplay, launch with `--full-history` and trigger once
+after reaching the scene. This bounded baseline retains startup/resource history;
+it has higher overhead and can generate gigabytes. Ordinary idle slices omit
+startup state and remain browse-only. End and relaunch for each replayable capture.
+
+`replay gles --capture FILE --frame N` or `--execution N` performs genuine local
+`glretrace` replay through exactly the selected native call for self-contained
+traces. Add `--device --serial SERIAL` to use our native Android EGL pbuffer
+runner (`gles_retrace`), with no RenderDoc or Python runtime. `--package PKG`
+selects the debuggable app for replay scratch files; validated capture manifests
+supply it by default. The full-history game-map trace has replayed through the
+shared CLI service at exact swap call 23508284 in 34.2 seconds. Missing initial
+state returns `missing_initial_state`; output caches bind the trace, runner,
+device build and exact native call. Device uploads reuse one checksum-verified
+input slot with a 4 GiB input quota. Each replay's executable, PID and snapshots
+are cleaned after success/failure/cancellation; an interrupted run is recovered
+before the next replay. The latest input remains cached for subsequent draws.
+Use `replay gles-cleanup --package PKG --serial SERIAL` to release that input
+cache explicitly; host captures and replay outputs are preserved.
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles start --package com.example.gles --full-history --history-max-bytes 2147483648 --history-duration-ms 240000 --out captures
+# Play to the desired scene, within the configured startup-history limits.
+.\gfxrecon-cli.exe capture android-gles trigger --session captures/job-<id> --frames 2
+.\gfxrecon-cli.exe capture android-gles stop --session captures/job-<id>
+.\gfxrecon-cli.exe replay gles --device --capture captures/job-<id>/capture-<request>/<request>.trace --frame 2
+.\gfxrecon-cli.exe replay gles --device --capture captures/job-<id>/capture-<request>/<request>.trace --execution 0
+```
+
+Frames and execution indices are relative to the requested window; the complete
+trace retains warmup history for replay. Import indexes only that window and
+verifies manifest hash/size before trusting its frame metadata. The 1.3 GB game
+baseline imports in 52.1 seconds into 9,456 calls / 476 draws / 2 frames.
+Transfers use a cancellable byte-based deadline (30 seconds plus one second per
+MiB, capped at 30 minutes), with size and capture checksum validation.
+
+In the GUI, choose Android / **OpenGL ES (apitrace)** / **N frames**. Replayable
+capture is enabled by default. Launch, play to the scene, Capture once, then
+End session. The GUI defaults to 3 GiB of compressed trace storage and 30
+minutes from launch. Adjust them under **Advanced capture options** if needed.
+Open the result and choose Android replay to render frames or selected draws. Save As
+preserves metadata, completion evidence and previews beside the trace under
+`<filename>.trace.assets/<sha256>/`; keep this companion folder with the trace.
+Selected draw replay now exports active sampler texture previews and readable
+color/depth attachments into the replay cache's `inspection.json`. Depth-only
+passes export their actual depth attachment with a float32 depth companion;
+they do not require a color attachment. ASTC/ETC and float texture previews are
+decoded on the replay device. Preview metadata distinguishes the source storage
+format from decoded RGBA8 data. Multisample depth resolves, general buffer
+readback, compact initial-state snapshots and repeated replayable triggers within
+one launch remain unfinished. Probe image support with `doctor gles --operation
+image_readback` (owned runner inspection protocol 1).
+
+Replay uses bounded trace-node recycling and contiguous float-array storage by
+default. These optimizations preserve the recorded GL calls and native call IDs;
+earlier draws are not discarded. For reproducible profiling:
+
+```powershell
+.\gfxrecon-cli.exe replay gles --device --capture capture.trace --frame 2 --profile
+.\gfxrecon-cli.exe replay gles --device --capture capture.trace --frame 2 --profile --reference-parser
+.\gfxrecon-cli.exe replay gles --device --capture capture.trace --frame 2 --fresh
+```
+
+`--profile` always executes replay and writes aggregate native parser/callback
+timings, plus host identity, upload, runner and readback phases. `--fresh` bypasses
+the selected-image cache. In the 1.3 GB game-map probe, 99.7% of the instrumented
+31.9 s elapsed before the requested window: parsing took 13.8 s, GL/EGL callbacks
+10.4 s, and explicit shader compile/link/program-binary loads only 0.29 s of those
+callbacks. This is primarily startup-history reconstruction, not PSO compilation.
+On the same 912 MB trace with the input already uploaded, a matched comparison
+improved native execution from 18.0 to 13.9 s and end-to-end time from 22.7 to
+19.3 s, with identical RGB pixels. Uploading that new trace added ~32 s on the
+tested connection. A substantial further reduction needs complete replay-state
+checkpoints; the current baseline still replays startup history for uncached draws.
+
+The capture command performs preflight, app-private staging, short-lived
+native JDWP injection, bounded on-device recording, trace retrieval,
+SHA-256/completion validation, `apitrace info --dump-frames` parsing, atomic
+publication, and recovery in one invocation. JDWP is closed before recording;
+the agent records autonomously and publishes `complete.json` only after the
+trace writer closes.
+
+```powershell
+.\gfxrecon-cli.exe doctor gles
+# Launch-time one-shot capture:
+.\gfxrecon-cli.exe capture android-gles --package com.example.gles --frames 30 --max-bytes 67108864 --launch-hook "--graphics-api gles" --out gles-captures
+# On-demand (armed) session: launch with idle agent, trigger N frames in-game, then stop:
+.\gfxrecon-cli.exe capture android-gles start --package com.example.gles --out gles-captures
+.\gfxrecon-cli.exe capture android-gles trigger --session gles-captures\job-<id> --frames 10
+.\gfxrecon-cli.exe capture android-gles stop --session gles-captures\job-<id>
+```
+
+The command requires an authorized, unlocked ARM64 Android 10+ device, a
+debuggable package, a checksum-verified `libgles-agent.so` and the pinned
+apitrace 14.0 Windows validator. `doctor gles` reports the backend, agent,
+validator, supported ABIs and unsupported operations; `doctor --no-versions`
+reports tool presence without invoking placeholder tools. Each job writes to a
+unique `job-<id>/` directory and retains `diagnostics.log`,
+`device-journal.json`, `complete.json`, `manifest.json` and `<id>.trace`.
+Retries never overwrite a previous job.
+
+Capture, validation and trace browsing are supported. Frame/draw replay is
+conditional on complete startup state and a compatible runner; `doctor gles`
+reports these conditions separately. The current owned runner adds selected-call
+pipeline/source/binary interfaces, actual vertex/index/uniform-buffer bytes and
+source-backed shader editing, separate-program inspection, subdraw and texture
+subresource selection, and source-backed draw diagnostics. GPU counters, complete
+compact snapshots and repeated replayable triggers remain unfinished.
+
+Use `describe` for the command schema and platform-independent capability
+categories. An explicit `doctor gles --operation capture` checks the configured
+agent and validator. Replay operations check the owned runner and the
+protocols they require. `doctor gles --operation resident_state_replay` checks
+resident and program cache support. These tool checks do not determine
+coverage for a particular trace or draw.
+
+`--subdraw N` selects an actual multi-draw prefix, preserving earlier commands;
+omit it for aggregate replay. Instance count is independent of command count.
+`--image-view FILE` requests `gfx-gles-image-view/1` with exact native `call`,
+`category: "input"`, `image_id`, `target`, `binding`, `uniform`, `mip`, `layer`,
+`face` (0–5), and `slice`. Use the returned inspection metadata for those identities.
+Allocation/source mip counts differ from levels already exported; invalid or
+unproven addresses fail rather than resizing another mip.
+
+`--diagnostic original|solid|wire|depth|uv|outline` renders real source-backed
+geometry/instances with independently cached GPU masks. The primary image is a
+display composite; `diagnostic-view.json` records original/mask provenance and the
+overlay, while resource artifacts retain original samples. Depth compares against
+pre-draw depth. UV reports its real varying and reference base-mip extent;
+`--uv-varying NAME` selects a supported retained input. Opaque binaries, separate
+pipelines, multisample and shader storage side effects are limited. Fragment
+discard, custom depth/sample masks and stencil are not emulated.
+
+`--checkpoint-audit` records a bounded native inventory immediately before the
+recorded window (or selected call for a self-contained launch trace). Returned
+`checkpoint_audit` binds the inventory to trace/runner/device identity and lists
+incomplete serialization classes. It always reports `restorable: false` and
+`fallback: "full_history"`. This preparation prototype does not restore GPU state
+or reduce selection latency. The complete state contract is tracked in
+[CHECKPOINT.md](../openspec/changes/android-gles-portable-state/CHECKPOINT.md).
+
+Configure optional `gles_index` for faster first import of full-history captures.
+The checksum-verified native host helper scans the startup prefix once and fully
+decodes only the requested window, retaining exact call IDs and arguments. It
+uses the same cache format as legacy import, so validated existing indexes remain
+reusable. Cross-boundary pending arguments or out-of-order calls require full
+decoding. Full source hashes before and after conversion still reject same-size
+rewrites; no timestamp-only hash shortcut is used. This optimizes browsing/import,
+independently of the device replay checkpoint work.
+
+`replay gles --device --execution N --post-vs --mesh-instance 0` requests actual
+device transform-feedback positions alongside input buffers. The returned
+`pipeline_state` JSON identifies the original call and the files/layouts in its
+`mesh`, `buffers` and `mesh.post_vs` sections. Post-VS needs complete retained
+vertex/fragment source and a supported, bounded draw without shader side effects;
+opaque binaries retain their input geometry and a specific post-VS limitation.
+
+`--shader-override FILE` accepts a `gfx-gles-shader-override/1` JSON document:
+
+```json
+{
+  "schema": "gfx-gles-shader-override/1",
+  "call": 58,
+  "trace_program": 3,
+  "share_group": 1,
+  "generation": 3,
+  "stages": {
+    "fragment": "precision mediump float; void main(){gl_FragColor=vec4(0,1,0,1);}"
+  },
+  "compile_only": false
+}
+```
+
+Use the identities from that selected draw's `pipeline_state`; the values above
+are only an example. `compile_only: true` validates compilation/linking and keeps
+the original draw. A false/omitted value applies the candidate at that selected
+draw, preserving earlier draws and the capture file. Omit the override to reset.
+Cache identity includes the complete request. Native compiler/linker failures
+return `shader_compile_failed`. Complete source-backed monolithic programs are
+supported; opaque/separable/storage-block programs have explicit limits.
+Success requires nonzero call and frame counts, a matching SHA-256 and a
+successful pinned validator parse; a trace header, stale completion record or
+missing `complete.json` returns `trace_incomplete` and publishes nothing.
+Stable failures include `invalid_manifest`, `validator_failed`,
+`jdwp_unavailable`, `missing_capability`, `device_busy`, `device_disconnected`,
+`transfer_interrupted`, `cancelled` and `timeout`. Cancellation resumes/releases the waiting app and
+restores only owned debug-app state, port forwards and job files. If the
+device is unplugged while recording, the job fails as `device_disconnected` after
+a 10 s grace window and keeps its journal marked `recovery_pending`; after
+reconnecting, run `capture restore-gles --session <job-dir>` to stop the app and
+remove the job's staged files and debug-app setting.
+
+The command is enabled when `doctor gles` reports a checksum-verified agent and
+the pinned validator (`tools.gles_agent`, `tools.apitrace`); otherwise it returns
+`missing_capability` (exit 4). Two workflows are supported:
+
+- **One-shot launch-time capture (`capture android-gles --package PKG ...`):**
+  records immediately from app launch for `--frames N` (default 30), then stops
+  the app and restores device state.
+- **On-demand session (`capture android-gles start | trigger | stop`):**
+  Without `--full-history`, `start` launches the app paused, injects the agent in `idle` mode (hooks
+  installed, zero trace serialization, no trace file open, single atomic load on
+  the call wrapper fast path), clears the global `debug-app` wait flag, and
+  leaves the app running with an open session journal (`cleanup_state:
+  "session_ready"`). Each `trigger --session <job-dir> --frames N` writes a
+  versioned `control.json` (`gles-agent-control/1`) with a unique `request_id`,
+  waits for `status-<request_id>.json`, retrieves and validates
+  `capture-<request_id>.trace`, publishes it under `<job-dir>/capture-<request_id>/`,
+  and deletes the device-side copy so repeated triggers in the same session do
+  not fill storage. `stop --session <job-dir>` (or `capture restore-gles`)
+  force-stops the app and removes all owned files. Each CLI subcommand holds
+  the per-serial `DeviceLock` only for the duration of that command, so external
+  launch automation or `adb` can drive the target between `start` and `trigger`.
+
+  Cancelling an active trigger discards that request's trace. The next trigger
+  can reuse a browse-only session. If the device is disconnected before
+  `trigger`, the CLI reports `device_disconnected` and keeps the recovery
+  journal. Reconnect to retry or use `capture restore-gles --session <job-dir>`
+  to restore the session.
+
+Existing Vulkan/GFXReconstruct capture commands are unchanged.
+
+#### Measured support (acceptance gate)
+
+Results below were measured with the bundled agent and validator; they define
+the first-release support envelope rather than a general compatibility claim.
+
+| Item | Value |
+| --- | --- |
+| Device verified | Android 16 / API 36, arm64-v8a |
+| Minimum Android | API 29 (preflight); newer versions verified only as listed above |
+| Supported ABI | `arm64-v8a` only |
+| Agent identity | Pinned fork of apitrace 14.0, NDK r26, xhook 1.1.12, static C++ runtime, trace container v6 |
+| Validator | apitrace 14.0 Windows build, `apitrace info --dump-frames` |
+| Small GLES fixture, 30 frames | 585 calls, 61,336 trace bytes, validator frames 30 |
+| Small GLES fixture, 600 frames | 10,845 calls, 268,591 trace bytes |
+| Target game (`com.example.gles`), first 30 launch frames (startup) | 5,098 calls, 2,635,627 trace bytes, 30 swaps, 4 EGL contexts |
+| Target game (`com.example.gles`), in-game `game-map`, on-demand trigger 1 (5 frames) | 22,596 calls, 1,036,528 compressed bytes (3,012,262 uncompressed), 1,233 draw calls (`944 glDrawElements` + `289 glDrawElementsInstanced`), 5 swaps, wall time 1.96 s |
+| Target game (`com.example.gles`), in-game `game-map`, on-demand trigger 2 (10 frames, same session) | 49,463 calls, 2,161,351 compressed bytes, 10 swaps, wall time 1.80 s |
+| Frame pacing overhead (recording) | fixture frame 360 at 5,911 ms without the agent vs 5,944 ms with it (~0.6%, app is frame-capped) |
+| Idle mode overhead (2 min / 7,200 frames) | fixture frame 7,200 at 121,873 ms plain vs 122,309 ms with idle agent (~0.36%) |
+| On-demand trigger latency | ~1.8–2.0 s end-to-end (control write + N-frame recording + ADB pull + SHA-256 + `apitrace info` validation) |
+
+Failure-path results (same device, no artifact published in any case):
+
+| Scenario | Stable result |
+| --- | --- |
+| Cancel while recording | `cancelled`, state restored |
+| Unreachable frame bound | `timeout`, state restored |
+| Corrupt native library | `native_initialization_failed`, state restored |
+| USB unplugged while recording | `device_disconnected` after 10 s; `capture restore-gles` completes recovery after reconnecting |
+| `trigger` with missing or already-stopped session | `no_session` (exit 1) |
+| `trigger` after target app exited or was force-stopped | `app_not_running` (exit 1) |
+| `start` passed `--frames`/`--duration-ms`/`--max-bytes` | `usage` (exit 2) |
+
+Measured limitations:
+
+- Hooks are installed only into application modules (`/data/**/*.so`), plus
+  `dlopen`/`android_dlopen_ext` in `libnativeloader` so late-loaded game modules
+  are refreshed before their first graphics call. Platform (`libEGL`,
+  `libandroid_runtime`, `libhwui`) and vendor driver libraries are deliberately
+  not patched; patching them deadlocks the app inside the platform's own EGL
+  locks.
+- Program-binary calls (`glGetProgramBinary*`, `glProgramBinary*`,
+  `glGetProgramiv(GL_PROGRAM_BINARY_LENGTH)`) pass through to the real driver on
+  Android so engines with mandatory PSO/LRU binary caches (such as UE4) do not
+  abort during gameplay; this means traces captured from warm shader caches may
+  reference driver-specific program binaries rather than GLSL source unless the
+  shader was compiled during the recorded window.
+- Only EGL/GLES entry points are recorded. Desktop-GL symbols have no real
+  counterpart on a GLES device; the agent reports them as unresolved real
+  symbols in `agent.log`, which is expected and not a failure.
+- Frame replay, offline inspection, resource readback, shader editing, mesh
+  inspection and GPU counters are unavailable for these traces in the CLI.
+
+Release-gate command (acceptance harness, not the public CLI path):
+
+```bash
+./build/Release/gfxrecon_core_tests.exe --gles-acceptance-capture \
+  SERIAL com.example.gles "" \
+  <repo-root>/build-tools/gles-device-acceptance \
+  <repo-root>/build-tools/gles-acceptance-tools.json
+```
+
+Successful output reports a job ID, trace path and `"restored": true`; the job
+directory contains `manifest.json`, `complete.json`, `diagnostics.log`,
+`device-journal.json` and `<job>.trace`. Optional trailing `key=value` arguments
+`frames`, `timeout_s`, `duration_ms`, `max_bytes`, `cancel_after_ms` and `agent`
+drive the failure-path checks.
+
 Windows automation can use separate trigger and stop files:
 
 ```powershell
@@ -476,3 +770,95 @@ helper cannot be used (or its configured path is empty).
 `backend_timing.artifact_transfer` in the replay manifest records `codec`,
 `integrity`, `raw_bytes` and `wire_bytes`. Every request performs a real replay;
 the timings describe that replay.
+
+### GLES application shader source associations
+
+`replay gles --device --call 23501181` selects an exact indexed native draw ID, as an alternative to `--execution`. Source companions under `<trace>.sources/<trace-sha>/program-sources.json` are used automatically by owned runners with `program_sources_protocol:1`; their content participates in replay cache identity.
+
+For a supported UE app that kept cached binaries instead of submitting GLSL during capture, collect its caches through the existing finite debugger lifecycle:
+
+```text
+gfxrecon-cli capture android-gles sources --package PKG --serial SERIAL --program-cache /sdcard/Android/data/PKG/files/ProgramBinaryCache/GLSL_... --shader-database /sdcard/Android/data/PKG/files/UE4Game/PROJECT/PROJECT/Saved/preloadshader.sqlite --out shader-cache
+```
+
+The game must be stopped before cold collection. Files are copied in its own early Application.onCreate context, before native engine initialization; the stopped game, owned debugger state and forwards are restored. Cache contents and permissions are preserved. Each file is bounded to 256 MiB. No trace/capture success is claimed for this inspection operation.
+
+Associate a specific actual binary using the returned host cache files and its native `pipeline_state` binary identity:
+
+```text
+gfxrecon-cli shader gles-sources --capture game.trace --program-cache program-cache.bin --shader-database preloadshader.sqlite --binary-sha SHA256 --binary-format 34624 --binary-bytes 13289
+```
+
+The provider validates UE cache version/record bounds, exact binary hash/format/length, serialized stage hashes and stage code headers, then follows the same truncated uint64 shader-database key lookup used by the engine. The companion contains genuine application GLSL and source provenance. Native replay adapts only device definitions observed in recorded same-share-group GLSL, rejects unknown/ambiguous feature profiles, and keeps original binary replay separate from source-backed inspection/edits. A binary with no matching application entry remains explicitly source-unavailable. This adds no RenderDoc or Python runtime dependency.
+### GLES GLSL retention
+
+Android GLES capture defaults to a source-retaining capability profile. It advertises program-binary caching as unavailable before engine startup so cooperating applications submit GLSL. Existing application caches remain intact and binary entry points still work. Use `capture android-gles --allow-program-binaries` (also supported on `start`) to opt out for compatibility. Initial shader compilation may take longer; the capture manifest's `shader_sources` records requested/supported/applied policy, not a guarantee of source for every program.
+
+For replayable on-demand capture, retain the existing `start --full-history` option so startup shader calls and initial state are included. Window-only slices may omit earlier source calls and remain non-replayable without complete initial state.
+
+RenderDoc also intervenes during capture: its OpenGL wrapper suppresses `glProgramBinary` to encourage source submission and serializes `glShaderSource` strings. It does not generally decompile opaque driver binaries into original GLSL. See [RenderDoc's shader wrappers](https://github.com/baldurk/renderdoc/blob/v1.x/renderdoc/driver/gl/wrappers/gl_shader_funcs.cpp). Our profile advertises the no-cache capability before startup while keeping the actual binary functions usable, because this UE application's binary-cache path previously aborted when uploads were forced to fail.
+
+Already captured binary-only programs can use verified application-cache associations. The GUI's **Load application sources** resolves all observed exact matches, not just the selected program. Sources persist in `<trace>.sources/<trace-sha256>/program-sources.json`, automatically load on reopening and travel through Save As. The shared CLI/GUI replay service can reuse a previously collected, checksum-verified local package cache without relaunching the app. Unmatched or ambiguous binaries remain opaque; driver binaries cannot generally be converted back into original GLSL.
+
+### GLES program warm-up and binary cache
+
+Source-backed device replay automatically warms supported programs in isolated native compiler processes and saves driver-compatible binaries for subsequent draws and reopenings. Original GLSL remains available for inspection and editing. Eight processes are the default; `--compiler-workers 4` reduces the worker memory footprint. The owned cache is checksum/driver/input-bound and quota-limited; missing, corrupt or rejected entries use genuine source compilation and are repaired.
+
+```powershell
+# Optional finite preparation without rendering a selected output.
+gfxrecon-cli replay gles --device --capture capture.trace --prepare-programs --compiler-workers 8 --serial SERIAL
+# Fresh GPU output using prepared programs; bypasses final-image caching.
+gfxrecon-cli replay gles --device --capture capture.trace --execution 0 --fresh --profile --serial SERIAL
+# Source reference for correctness/timing comparisons.
+gfxrecon-cli replay gles --device --capture capture.trace --execution 0 --fresh --profile --no-program-cache --serial SERIAL
+```
+
+`program_cache` reports workers, preparation time, binary hits/misses/loads, skipped compilations and source fallback. Prepare-only returns `source=prepared_programs` with an empty image. `doctor gles --operation program_preparation` checks the runner capability. `replay gles-cleanup` also removes owned prepared programs. Older binary-backed full-history traces avoid another preparation scan by default. Complete resource-state checkpoints are a separate optimization.
+
+On the reference UE startup trace, four workers prepared 1,812 programs in 28.1 seconds and eight took 18.0 seconds. Cold planning and eight-worker preparation took 18.5 seconds. Fresh replay of the last draw went from 81.5 seconds to 5.4 seconds with identical RGB output and resources. [Program-cache design and evidence](../openspec/changes/archive/2026-12-03-gui-opengl-es-support/PROGRAM_CACHE.md).
+
+The fresh **gameplay** reference is `captures/game-map.trace` (keep its `.trace.assets`). Evidence and source-reference outputs: `captures/reference/`. This1.89GB trace contains11,036 programs and235.9MB of GLSL; use the current ABI2 runner with checked source-file storage. It took167s to prepare and76s for a fresh full-frame replay, matching the724s source-only reference exactly in RGBA. Full-history resource reconstruction remains costly. The default GLES deadline is600s; use `--timeout 900` for the source-only reference.
+
+
+### Prepared GLES device state
+
+Eligible indexed source-backed captures now prepare a bounded device-side state
+checkpoint on first use. Later uncached CLI/GUI selections restore the original
+window's mutable buffer/image contents, uniforms and bindings while retaining
+loaded immutable resources and programs. Each host command remains finite.
+Current coverage requires one window thread/context and a covered, fixed object
+topology. When a prerequisite is missing or the runner rejects device state,
+the default replay emits a warning as it switches to full history. The result
+reports the reason in `timings.state_cache_fallback`.
+
+```sh
+# Real new GPU output using prepared state; final-image caching is bypassed.
+gfxrecon-cli replay gles --device --capture capture.trace --call CALL --fresh --serial SERIAL
+# Full-history correctness/reference replay, still using prepared PSO binaries.
+gfxrecon-cli replay gles --device --capture capture.trace --call CALL --fresh --no-state-cache --serial SERIAL
+```
+
+`timings.state_cache` reports the resident PID, whether preparation was reused,
+one-time preparation cost, restore time, selection/readback time and conservative
+checkpoint byte accounting. Request reports use `program_cache.state_resident`
+and `validation_policy=on_use`: no catalog binary loads are needed on a warm
+selection. Cache source/binary bytes are checked when consumed. Corrupt or
+rejected binaries take genuine source fallback and subsequent repair.
+
+There is one active prepared capture per replay package. Idle state expires after
+five minutes, with a thirty-minute hard process lifetime. Interrupted preparation
+or loss of the active finite owner stops owned work. Input/runner replacement and
+`replay gles-cleanup` stop owned sessions; explicit cleanup also removes owned
+input/program caches. Host captures and unrelated ADB forwards are preserved.
+
+For the canonical game-map trace, five fresh warm service requests measured
+6.28?7.79 s (median 7.36 s), versus the earlier 48.7 s baseline. Native selection
+invocation is below 0.5 s. Initial preparation with existing PSO binaries remains
+about 36 s; full CLI startup/import costs are separate. These results match the
+measured same-device Vulkan service range on a different capture, while the
+provisional 2 s / 3 s percentile targets remain unmet. The legacy trace still
+contains startup history: portable compact initial-state capture is separate work.
+
+To release only resident GPU state while retaining the uploaded trace and PSO
+binaries, use `replay gles-cleanup --state-only --package PKG --serial SERIAL`.
+The next eligible replay prepares state again from the retained input.

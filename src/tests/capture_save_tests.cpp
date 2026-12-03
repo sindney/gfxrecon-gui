@@ -1,5 +1,7 @@
 #include "capture/save_capture.h"
 #include "core/artifacts.h"
+#include "core/gles_capability.h"
+#include "shaders/gles_source_cache.h"
 #include <fstream>
 #include <vector>
 #include <stdexcept>
@@ -32,6 +34,22 @@ void RunCaptureSaveTests(const std::filesystem::path& root){
     Rejected([&]{SaveCaptureFile(folder/"missing.gfxr",folder/"missing-copy.gfxr");});
     SaveCaptureFile(source,folder/"upper.GFXR",hash);
     Require(Sha256File(source)==hash,"Saving modified the original capture");
+    const auto trace=folder/"capture.trace";{std::ofstream out(trace);out<<"embedded GLES replay payload";}
+    const auto traceHash=Sha256File(trace);
+    AtomicJson(folder/"manifest.json",{{"api","gles"},{"package","test.gles"},{"replay",{{"initial_state","complete_history_baseline"},{"warmup_frames",2},{"window_frames",1}}},
+        {"trace",{{"path",trace.u8string()},{"sha256",traceHash},{"bytes",std::filesystem::file_size(trace)}}}});
+    AtomicJson(folder/"complete.json",{{"complete",true},{"sha256",traceHash}});
+    std::filesystem::create_directories(folder/"frames");{std::ofstream out(folder/"frames/capture.png");out<<"capture preview";}
+    const std::string glsl="#version 310 es\nvoid main(){}\n";
+    const Json sources{{"schema","gfx-gles-program-sources/1"},{"trace_sha256",traceHash},{"programs",Json::array({{{"format",1},{"binary_sha256",std::string(64,'b')},{"stages",Json::array({{{"stage","vertex"},{"source",glsl},{"source_sha256",Sha256Text(glsl)}}})}}})}};
+    WriteGlesProgramSources(trace,traceHash,sources);
+    const auto savedTrace=SaveCaptureFile(trace,folder/"chosen folder/renamed.trace",traceHash);
+    const auto savedManifest=GlesTraceManifestPath(savedTrace.destination);
+    std::ifstream manifestInput(savedManifest);const auto manifest=Json::parse(manifestInput);
+    manifestInput.close();
+    Require(manifest.at("trace").at("path")==savedTrace.destination.u8string()&&manifest.at("replay").at("warmup_frames")==2,"GLES Save As lost replay metadata");
+    Require(std::filesystem::is_regular_file(savedManifest.parent_path()/"complete.json")&&std::filesystem::is_regular_file(savedManifest.parent_path()/"frames/capture.png"),"GLES Save As lost capture sidecars");
+    Require(ReadGlesProgramSources(savedTrace.destination,traceHash)==sources,"GLES Save As lost its hash-bound application GLSL source companion");
     for(const auto& file:std::filesystem::recursive_directory_iterator(folder))Require(file.path().extension()!=".partial","Failed save left partial output");
     Require(folder.parent_path()==std::filesystem::absolute(root)&&!std::filesystem::is_symlink(folder),"Unsafe save-test cleanup");
     std::filesystem::remove_all(folder);

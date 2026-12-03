@@ -30,6 +30,12 @@ CachedCapture OpenCachedCapture(const std::filesystem::path& source, const std::
                                  const std::string& tools,
                                  const std::function<std::shared_ptr<Capture>(const std::filesystem::path&)>& build,
                                  const std::atomic_bool* cancel) {
+    return OpenCachedCapture(source,cacheRoot,tools,[&build](const std::filesystem::path& stage,const std::string&){return build(stage);},cancel);
+}
+CachedCapture OpenCachedCapture(const std::filesystem::path& source, const std::filesystem::path& cacheRoot,
+                                 const std::string& tools,
+                                 const std::function<std::shared_ptr<Capture>(const std::filesystem::path&,const std::string&)>& build,
+                                 const std::atomic_bool* cancel) {
     if (cancel && cancel->load()) throw std::runtime_error("Import cancelled");
     const auto fingerprint = CachedSha256File(source, cancel);
     if (tools.find_first_not_of("0123456789abcdef-jsonlnoextract") != std::string::npos || tools.size() > 150)
@@ -47,7 +53,7 @@ CachedCapture OpenCachedCapture(const std::filesystem::path& source, const std::
     const auto token = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto staging = cacheRoot / (".building-" + token);
     if (!std::filesystem::create_directory(staging)) throw std::runtime_error("Cannot create import staging directory");
-    auto capture = build(staging);
+    auto capture = build(staging,fingerprint);
     if (!capture || capture->events.empty() || capture->jsonl != staging / "capture.jsonl") throw std::runtime_error("Import did not produce a complete indexed capture");
     WriteCaptureIndex(*capture, staging / "index.bin", cancel);
     if (CachedSha256File(source, cancel) != fingerprint) throw std::runtime_error("Capture changed during import; reopen the stable file");

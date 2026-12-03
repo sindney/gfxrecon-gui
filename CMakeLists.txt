@@ -219,20 +219,24 @@ set(CORE_SOURCES
     src/analysis/relations_export.cpp
     src/analysis/mesh.cpp
     src/replay/replay.cpp
+    src/replay/gles_replay.cpp
     src/replay/gpu_measurement.cpp
     src/replay/measurement_telemetry.cpp
     src/replay/perf_session.cpp
     src/replay/gpu_counters.cpp
     src/capture/capture.cpp
     src/capture/live_capture.cpp
+    src/capture/gles_capture.cpp
     src/capture/save_capture.cpp
     src/shaders/interface.cpp
+    src/shaders/gles_source_cache.cpp
     src/shaders/metadata.cpp
     src/shaders/decode.cpp
     src/shaders/diagnostics.cpp
     src/core/log.cpp
     src/core/artifacts.cpp
     src/core/settings.cpp
+    src/core/gles_capability.cpp
     src/core/tools.cpp
     src/core/image_io.cpp
     src/core/image_decode.cpp
@@ -241,6 +245,7 @@ set(CORE_SOURCES
     src/platform/artifact_transfer.cpp
     src/platform/android_display.cpp
     src/platform/device_lock.cpp
+    src/platform/jdwp.cpp
 )
 
 # --- App sources --------------------------------------------------------------
@@ -251,6 +256,7 @@ set(APP_SOURCES
     src/gui/capture_dialog.cpp
     src/gui/resource_window.cpp
     src/gui/pipeline_window.cpp
+    src/gui/gles_inspection.cpp
     src/gui/events_window.cpp
     src/gui/performance_dialog.cpp
     src/gui/frame_window.cpp
@@ -313,7 +319,7 @@ target_link_libraries(gfxrecon_core PUBLIC LZ4::LZ4)
 add_executable(gfxrecon_artifact_transport_host src/platform/android_artifact_transport.cpp)
 target_link_libraries(gfxrecon_artifact_transport_host PRIVATE LZ4::LZ4)
 if(WIN32)
-    target_link_libraries(gfxrecon_core PUBLIC shell32 bcrypt)
+    target_link_libraries(gfxrecon_core PUBLIC shell32 bcrypt ws2_32)
 endif()
 if(MSVC)
     target_compile_options(gfxrecon_core PRIVATE /utf-8 /Zc:__cplusplus /Zi)
@@ -414,6 +420,7 @@ set(CLI_SOURCES
     src/cli/commands_dump.cpp
     src/cli/commands_replay.cpp
     src/cli/commands_capture.cpp
+    src/cli/commands_gles.cpp
 )
 add_library(gfxrecon_cli_lib STATIC ${CLI_SOURCES})
 target_link_libraries(gfxrecon_cli_lib PUBLIC gfxrecon_core)
@@ -429,7 +436,7 @@ if(MSVC)
 endif()
 add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_tests.cpp src/tests/cache_tests.cpp src/tests/pipeline_cache_tests.cpp src/tests/optimizer_tests.cpp src/tests/device_tests.cpp src/tests/mesh_tests.cpp src/tests/live_capture_tests.cpp src/tests/replay_performance_tests.cpp src/tests/dump_feasibility.cpp
     src/tests/capture_save_tests.cpp src/shaders/syntax.cpp
-    src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/replay_cli_tests.cpp
+    src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/gles_cli_tests.cpp src/tests/gles_fake_device_tests.cpp src/tests/replay_cli_tests.cpp
     src/tests/gpu_measurement_tests.cpp src/tests/measurement_telemetry_tests.cpp
     src/tests/perf_session_tests.cpp src/tests/gpu_counter_tests.cpp src/tests/performance_series_tests.cpp
     src/tests/image_display_tests.cpp src/tests/image_display_outline_tests.cpp
@@ -444,6 +451,15 @@ if(MSVC)
 endif()
 add_dependencies(gfxrecon_core_tests gfxrecon_astcenc gfxrecon_samples gfxrecon_artifact_transport_host)
 target_compile_definitions(gfxrecon_core_tests PRIVATE GFXRECON_ARTIFACT_TRANSPORT_TEST="$<TARGET_FILE:gfxrecon_artifact_transport_host>")
+set(GFXRECON_GLES_FIXTURES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build-tools/gles-fixtures" CACHE PATH
+    "Optional device-free synthetic apitrace GLES validator fixtures")
+set(GFXRECON_GLES_VALIDATOR_PATH "" CACHE FILEPATH
+    "Optional pinned apitrace 14.0 validator used by GLES fixture tests")
+set(GFXRECON_GLES_VALIDATOR_STUB_PATH "${CMAKE_CURRENT_SOURCE_DIR}/build-tools/gles-fixtures/gles-validator-stub.exe" CACHE FILEPATH
+    "Fake pinned apitrace validator used by device-free GLES capture tests")
+target_compile_definitions(gfxrecon_core_tests PRIVATE GFXRECON_GLES_FIXTURES="${GFXRECON_GLES_FIXTURES_DIR}")
+target_compile_definitions(gfxrecon_core_tests PRIVATE GFXRECON_GLES_VALIDATOR="${GFXRECON_GLES_VALIDATOR_PATH}")
+target_compile_definitions(gfxrecon_core_tests PRIVATE GFXRECON_GLES_VALIDATOR_STUB="${GFXRECON_GLES_VALIDATOR_STUB_PATH}")
 add_test(NAME core COMMAND gfxrecon_core_tests)
 add_executable(gfxrecon_precision_counter_validation EXCLUDE_FROM_ALL src/tests/precision_counter_driver.cpp)
 set_target_properties(gfxrecon_precision_counter_validation PROPERTIES OUTPUT_NAME gfxrecon-precision-counter-validation)

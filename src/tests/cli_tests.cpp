@@ -59,6 +59,13 @@ void RunCliTests(const std::filesystem::path& root) {
     Require(listed.size() == Commands().size(), "describe lists every command");
     for (size_t i = 0; i < Commands().size(); ++i) Require(listed[i]["name"] == Commands()[i].Name(), "describe order");
     Require(described.document["result"]["dump_schema"] == kDumpSchema && described.document["result"]["exit_codes"].size() == 6, "describe schema/exit codes");
+    Require(described.document["result"]["gles"]["backend"] == "apitrace" &&
+            described.document["result"]["gles"]["enabled"] == true &&
+            described.document["result"]["gles"]["conditional_operations"].contains("draw_diagnostics") &&
+            described.document["result"]["gles"]["conditional_operations"].contains("frame_replay"), "describe reports capture and conditional GLES replay");
+    const auto glesDoctor = Invoke({"doctor", "gles", "--operation", "resource_readback", "--quiet", "--settings-dir", settings});
+    Require(glesDoctor.exit == kMissingTool && glesDoctor.document["error"]["code"] == "unsupported_capability",
+        "GLES resource readback returns stable unsupported_capability code without a device");
     // Failure envelope and exit code mapping.
     const auto bad = Invoke({"no-such-command", "--quiet"});
     Require(bad.exit == kUsage && bad.document["ok"] == false && bad.document["error"]["code"] == "usage", "usage envelope");

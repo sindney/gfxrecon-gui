@@ -6,9 +6,10 @@ namespace gfx {
 class MeshViewer {
 public:
     MeshViewer(); ~MeshViewer();
-    void SetData(std::shared_ptr<MeshData> data);
+    void SetData(std::shared_ptr<MeshData> data, bool screenSpace = false);
     void Draw(const std::function<void(const std::string&)>& reportProblem = {});
     void Release();
+    bool ScreenSpaceSelected() const;
     size_t ScreenVertexCount() const;
     MeshPosition ScreenVertex(size_t index) const;
     size_t InputVertexCount() const;

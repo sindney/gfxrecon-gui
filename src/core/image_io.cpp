@@ -1,7 +1,9 @@
 #include "core/image_io.h"
+#include "core/compression.h"
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <fstream>
 
 #define STB_IMAGE_STATIC
@@ -16,6 +18,12 @@
 #include "stb_image_write.h"
 
 namespace gfx {
+std::vector<uint8_t> InflateZlibData(const uint8_t* data,size_t bytes,size_t expectedBytes){
+    if(!expectedBytes||expectedBytes>32u*1024*1024||bytes>size_t(INT_MAX))throw std::runtime_error("Compressed data exceeds its native decoding bound");
+    std::vector<uint8_t> result(expectedBytes);
+    if(stbi_zlib_decode_buffer(reinterpret_cast<char*>(result.data()),int(result.size()),reinterpret_cast<const char*>(data),int(bytes))!=int(expectedBytes))throw std::runtime_error("Invalid compressed data length");
+    return result;
+}
 namespace {
 using Json = nlohmann::json;
 } // namespace

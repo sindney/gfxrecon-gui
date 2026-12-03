@@ -1,8 +1,10 @@
 #include "gui/workspace.h"
+#include "analysis/image_details.h"
 #include "gui/refresh_overlay.h"
 #include "core/log.h"
 #include "core/image_decode.h"
 #include "analysis/image_subresources.h"
+#include "replay/gles_replay.h"
 
 #include <algorithm>
 #include <iomanip>
@@ -18,13 +20,15 @@ std::map<std::filesystem::path, std::string> g_decodeFailures;
 // Decoded PNGs live in a "decoded" subdirectory so resource scans of the dump directory do not list them.
 std::filesystem::path DecodedPngPath(const std::filesystem::path& raw) { return raw.parent_path() / "decoded" / (raw.filename().u8string() + ".png"); }
 }
+void Workspace::InvalidateImageView(){++imageViewGeneration_;if(Busy()&&jobName_=="Reading GLES texture subresource")cancel_=true;}
 void Workspace::OpenResource(const ResourceArtifact& artifact, uint64_t offset,bool activate) {
     if (Busy() && !autoReplayRunning_) return;
+    InvalidateImageView();
     resourceOffset_ = offset;
     const auto file = artifact.file; const auto generation = selectionGeneration_;
     const bool astc=IsAstcArtifact(file,artifact.metadata);
     if(file.extension()==".bmp"||astc){
-        auto enriched=artifact;if(capture_)EnrichImageMetadata(*capture_,enriched.metadata);
+        auto enriched=artifact;if(capture_&&!capture_->IsGles())EnrichImageMetadata(*capture_,enriched.metadata);
         resourceMetadata_=enriched.metadata;
         auto found=std::find_if(imageTabs_.begin(),imageTabs_.end(),[&](const auto& tab){return ImageBindingKey(tab.metadata)==ImageBindingKey(enriched.metadata);});
         if(found==imageTabs_.end()){
@@ -55,7 +59,7 @@ void Workspace::OpenResource(const ResourceArtifact& artifact, uint64_t offset,b
             catch(const std::exception& error){resourceImage_.Release();status_=error.what();LOGE("resources")<<status_;ReportProblem("Image could not be opened",status_,"image-open");}
             return;
         }
-        try{resourceImage_.LoadBmp(file,artifact.metadata.value("aspect",std::string{}),artifact.metadata.value("format",std::string{}));
+        try{resourceImage_.LoadBmp(file,artifact.metadata.value("aspect",std::string{}),ImageDisplayFormat(artifact.metadata));
             if(artifact.metadata.contains("overlayFile"))try{resourceImage_.SetOverlay(std::filesystem::u8path(artifact.metadata.at("overlayFile").get<std::string>()));}catch(const std::exception& error){ReportProblem("Geometry overlay unavailable",error.what(),"image-overlay");}
             else if(artifact.metadata.contains("overlayUnavailable"))ReportProblem("Geometry overlay unavailable",artifact.metadata.at("overlayUnavailable").get<std::string>(),"image-overlay");
             resourceMode_=1;if(activate){focusImage_=true;status_="Replay resource: "+file.u8string();LOGI("resources")<<status_;}}
@@ -73,6 +77,9 @@ void Workspace::OpenResource(const ResourceArtifact& artifact, uint64_t offset,b
 void Workspace::SelectImageMip(uint32_t mip){
     if(Busy()||!capture_||imageTab_<0||imageTab_>=int(imageTabs_.size())||selectedExecution_<0)return;
     const auto source=imageTabs_[imageTab_];const auto key=ImageBindingKey(source.metadata);
+    if(capture_->IsGles()){
+        const auto& m=source.metadata;SelectGlesImageView(mip,m.value("arrayLayer",0u),m.value("cubeFace",0u),m.value("depth",0u));return;
+    }
     if(mip==source.metadata.value("mipLevel",0u))return;
     if(!source.metadata.contains("mipLevels")||mip>=source.metadata["mipLevels"].get<uint32_t>())return;
     for(const auto& asset:resources_)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){OpenResource(asset,0,false);return;}
@@ -96,6 +103,34 @@ void Workspace::SelectImageMip(uint32_t mip){
             WorkspaceResult result;result.selectionGeneration=generation;result.mipResource=std::move(asset);result.message="Texture mip "+std::to_string(mip)+" ready";return result;
         }
         throw std::runtime_error("Replay did not return the selected texture mip; previous preview retained");
+    },JobKind::Resource);
+}
+void Workspace::SelectGlesImageView(uint32_t mip,uint32_t layer,uint32_t face,uint32_t slice){
+    if(Busy()||!capture_||!capture_->IsGles()||imageTab_<0||imageTab_>=int(imageTabs_.size())||selectedExecution_<0)return;
+    const auto source=imageTabs_[imageTab_];auto desired=source.metadata;
+    if(desired.value("category",std::string{})!="input"){status_="Only the bound subresource is available for this framebuffer attachment.";return;}
+    const auto levels=desired.value("allocatedMipLevels",Json::array());
+    if(std::find(levels.begin(),levels.end(),Json(mip))==levels.end()){status_="That mip level is not allocated on this texture.";return;}
+    const auto dimensions=desired.at("mipExtents").at(std::to_string(mip));const auto target=desired.at("textureTarget").get<uint32_t>();
+    if(target==0x806f)slice=std::min(slice,dimensions.at(2).get<uint32_t>()-1);
+    desired["mipLevel"]=mip;desired["arrayLayer"]=layer;desired["cubeFace"]=face;desired["depth"]=slice;
+    const auto key=ImageBindingKey(desired);
+    for(const auto& asset:resources_)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){OpenResource(asset,0,false);return;}
+    const auto selection=SelectGlesReplay(*capture_,1,selectedExecution_);
+    Json view{{"schema","gfx-gles-image-view/1"},{"call",selection.call},{"category","input"},{"image_id",desired.at("imageId")},{"target",target},
+        {"binding",desired.at("binding")},{"uniform",desired.at("uniform")},{"mip",mip},{"layer",layer},{"face",face},{"slice",slice}};
+    const auto capture=capture_;const auto tools=tools_;const auto serial=androidSerial_;const auto generation=selectionGeneration_;const auto viewGeneration=++imageViewGeneration_;
+    Json overrides=Json::object();const auto edited=glesShaderRequests_.find(capture_->fingerprint+":"+std::to_string(selection.call));if(edited!=glesShaderRequests_.end())overrides=edited->second;
+    const auto subdraw=selectedSubdraw_;
+    const auto replaySettings=GlesReplaySettings();
+    Start("Reading GLES texture subresource",[this,capture,tools,serial,generation,viewGeneration,selection,view,key,mip,overrides,subdraw,replaySettings]{
+        const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);auto options=replaySettings;options.imageView=view;options.shaderOverride=overrides;options.subdraw=subdraw;
+        const auto replay=ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},capture->header.value("replay_package",std::string{}),
+            std::filesystem::u8path(tools.at("gles_retrace")),sessionsDir_.parent_path()/"replay-cache",options);
+        for(const auto& asset:replay.resources)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){
+            WorkspaceResult result;result.selectionGeneration=generation;result.imageViewGeneration=viewGeneration;result.mipResource=asset;
+            result.message="Actual GLES mip/layer/face/slice readback ready";return result;
+        }throw std::runtime_error("The replay did not return the requested GLES texture view; previous preview retained");
     },JobKind::Resource);
 }
 void Workspace::RestoreImageSelection(){

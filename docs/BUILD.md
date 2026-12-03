@@ -371,6 +371,81 @@ CMake; do not edit vendored replay sources in place.
 builds the ARM64 helper and its hash-bound capability file. The helper and host
 use the same pinned LZ4 source. `--lz4-source DIR` supports an existing source
 checkout for offline builds. `scripts/setup_backend.py android` also builds it.
+### Android GLES capture agent (optional, capability-gated)
+
+Initialize the apitrace fork and its dependencies before building the GLES tools.
+The Inspector pins the exact fork commit in the `thirdparty/apitrace` submodule
+and records the branch and upstream 14.0 base in `dependencies.json`.
+
+```sh
+git submodule update --init --recursive thirdparty/apitrace
+python scripts/build_gles_agent.py --ndk-root /path/to/ndk/26.3.11579264
+```
+
+The script verifies the fork commit and nested dependency pins, stages a build
+copy, generates the EGL/GLES hook and dispatch bindings, and emits a
+SHA-256-bound `.capabilities.json`. It uses NDK r26, `arm64-v8a`,
+`android-26`, and `c++_static`; only public Android `liblog/libdl/libz/libm/libc`
+are linked. GUI, CLI, X11, Waffle, tests and retrace features are disabled for
+this target. Python is a build-time generator only; the distributed runtime has
+no Python/PYD, RenderDoc, APK repackaging or root dependency.
+
+Build the owned Android replay runner from the same pinned checkout:
+
+```sh
+python scripts/build_gles_retrace.py --ndk-root /path/to/ndk/26.3.11579264
+```
+
+Configure `gles_retrace` alongside `gles_agent` and `apitrace`. The runner uses
+our EGL pbuffer platform and procedure resolver with the pinned apitrace reader
+and generated callbacks. `setup_backend.py android --gles ...` builds
+both. Windows release packaging verifies and bundles both Android binaries and
+their capability sidecars; neither needs Python/PYD or RenderDoc at runtime.
+The build also emits a development-only `<runner>-parser-tests` binary containing
+pure parser, shader-provenance and checkpoint-inventory contracts. The separate
+development-only `<runner>-fixture-merge` coalesces adjacent reference draws into
+explicitly derived multi-draw regression fixtures; it is never required by
+capture/replay or packaged as a runtime tool. Hardware extension support is
+validated separately. The replay reader patches preserve normal trace
+semantics while recycling short-lived nodes and storing float arrays contiguously.
+The packaged runner supports resident checkpoints and full-history replay.
+Standalone checkpoint tooling is tracked in the
+[portable-state change](../openspec/changes/android-gles-portable-state/proposal.md).
+`--lto` preserves the verified upstream ThinLTO default; `--no-lto` explicitly
+disables it for a controlled experiment. The pinned upstream CMake previously
+overrode the command-line OFF setting, so the earlier reported on/off comparison
+did not establish a benefit from toggling LTO. The builder now controls that
+upstream setting and reports the actual choice. The substantial remaining cost is
+reconstructing full startup history; complete checkpoints remain unfinished.
+
+Build the optional native host window indexer from the same pinned source:
+
+```powershell
+python scripts/build_gles_index.py
+```
+
+Configure `gles_index` to the generated `build-tools/gfx-gles-window-index.exe`
+(without `.exe` on other hosts). `setup_backend.py android --gles ...`
+also builds/configures it. It scans startup records once without allocating their
+argument values, then fully decodes the requested frame window. CLI and GUI use
+the same converter and index cache. Pending/out-of-order boundary calls fall back
+to full decoding. The source trace and device replay history remain intact.
+Packaging includes the optional executable and checksum capability sidecar when
+configured; Python is build/test tooling only. Native file-format tests run with
+`GFXRECON_GLES_WINDOW_INDEX` set to the executable.
+
+The host validator is pinned apitrace 14.0 `apitrace.exe` (SHA-256
+`c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46`) with
+`apitrace info --dump-frames`. Configure `gles_agent` and `apitrace` in
+`local-tools.json`; release packaging hash-checks both and bundles their
+capability sidecars and licenses. Capture is enabled with the verified agent and
+validator. `doctor gles --operation frame_replay` checks the owned Android runner;
+replay additionally requires a self-contained trace or full startup history.
+See [CLI GLES capture](CLI.md#android-gles-finite-capture)
+for the job contract and diagnostics.
+
 Configure `artifact_transport` in `local-tools.json` to include it in a release;
 the GUI and CLI resolve the bundled copy automatically. Devices do not need a new
 replay APK. A missing, unsupported or unavailable helper uses raw transfers.
+
+The shared inspector uses the existing Vulkan Pipeline/Shader rendering code for GLES too; `gles_inspection.cpp` prepares data and source/edit services. Application GLSL recovery is native C++ and reuses the existing SQLite, LZ4 and bounded zlib decoder. Runners advertise `program_sources_protocol:1`. UE Android program-cache v4/shader-database inputs are matched by exact driver binary identity; associated runtime GLSL uses only device definitions recorded in that capture/share group. Source companions are hash-scoped next to the trace and are transported by Save As. Native early-JDWP source collection supports the same stopped-app/recovery journal lifecycle without changing cache permissions or engine configuration.

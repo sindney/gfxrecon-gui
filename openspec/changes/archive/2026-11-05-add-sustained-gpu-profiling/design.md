@@ -49,7 +49,7 @@ Upstream `FrameLoopInfo`, `PreloadFileProcessor` and `VulkanReplayFrameLoopConsu
 
 Before timing, inventory the resources and synchronization state needed by the selected submitted work. Classify mutable state, reconstructible/discarded attachments, immutable inputs, and unrelated snapshot objects. Report restoration coverage and reject missing required state, failed snapshot allocations/binds, unsupported cross-boundary dependencies or ambiguous external work. Do not simply resubmit the same command buffers indefinitely. Validate repeated output and relevant resource state against fresh replay, across warm-up/measurement boundaries and timeline/binary synchronization cases. Memory overhead and unsupported resources must be explicit.
 
-The target's mere AHB presence is not a blocker: offline evidence places AHB images 7507/7536 and their memories/views/framebuffers on inactive framework device 3, with no post-state use. Actual work uses queue 46 and UAGame device 45. Still validate restoration of the active resources; do not generalize that all AHB captures are safe.
+The target's mere AHB presence is not a blocker: offline evidence places AHB images 7507/7536 and their memories/views/framebuffers on inactive framework device 3, with no post-state use. Actual work uses queue 46 and Game device 45. Still validate restoration of the active resources; do not generalize that all AHB captures are safe.
 
 ### 4. Iteration-aware GPU query/report ownership
 

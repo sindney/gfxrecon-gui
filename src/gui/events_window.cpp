@@ -3,7 +3,8 @@
 
 namespace gfx {
 namespace {
-std::string Scope(const Execution& execution, const Event& event) {
+std::string Scope(const Execution& execution, const Event& event, bool gles) {
+    if (gles) return "FBO " + std::to_string(event.commandBuffer);
     std::string name;
     if (!execution.primary && !execution.invocations.empty()) name = "Execute #" + std::to_string(execution.invocations.back().execute);
     else {
@@ -65,7 +66,7 @@ void Workspace::DrawEvents() {
             filteredRows_.push_back(i);
             if (submittedOnly_) {
                 const auto& execution = capture_->executions[i];
-                executionTree_[frame][execution.submit][Scope(execution, event)].push_back(i);
+                executionTree_[frame][execution.submit][Scope(execution, event, capture_->IsGles())].push_back(i);
             }
         }
         filterDirty_ = false;
@@ -133,7 +134,10 @@ void Workspace::DrawEvents() {
         revealExecution_ = false;
     }
     ImGui::EndChild();
-    ImGui::TextDisabled("%zu calls | %zu executions", capture_->events.size(), capture_->executions.size());
+    if (capture_->IsGles())
+        ImGui::TextDisabled("OpenGL ES (apitrace) | %zu calls | %zu draws", capture_->events.size(), capture_->executions.size());
+    else
+        ImGui::TextDisabled("%zu calls | %zu executions", capture_->events.size(), capture_->executions.size());
     ImGui::SetItemTooltip("Frame numbers are capture-relative. Detailed records are loaded on demand.");
     ImGui::End();
 }

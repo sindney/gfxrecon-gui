@@ -23,10 +23,15 @@ PUBLIC_DOCS = ("docs/GUI.md", "docs/CLI.md", "docs/RELATIONS.md", "docs/BUILD.md
 # astcenc ships as two CPU variants; the core picks AVX2 when supported, else SSE2 (design D9).
 ASTCENC = ("astcenc-avx2.exe", "astcenc-sse2.exe")
 ASTCENC_LICENSE = "licenses/astc-encoder.txt"
+GLES_AGENT = "libgles-agent.so"
+GLES_VALIDATOR = "apitrace.exe"
+GLES_VALIDATOR_CAPABILITY = "apitrace.exe.capabilities.json"
+GLES_VALIDATOR_SHA256 = "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46"
+GLES_AGENT_CAPABILITY = GLES_AGENT + ".capabilities.json"
 # Tool keys that doctor must resolve to the bundled tools/ directory (same resolution as the GUI).
 BUNDLED_TOOL_KEYS = dict(convert="gfxrecon-convert", info="gfxrecon-info", extract="gfxrecon-extract", optimize="gfxrecon-optimize",
                          replay="gfxrecon-replay", compiler="glslangValidator", disassembler="spirv-dis", assembler="spirv-as",
-                         validator="spirv-val", adb="adb")
+                         validator="spirv-val", adb="adb", apitrace="apitrace")
 
 
 @contextmanager
@@ -88,7 +93,8 @@ def release_files(stage):
         tool_file = relative.parts[0] == "tools" and path.suffix.lower() in (".exe", ".dll", ".json", ".apk")
         sample_file = relative.parts[0] == "samples" and path.suffix.lower() in (".gfxr", ".md", ".spv")
         if not (relative.as_posix() in required or relative.parts[0] == "licenses" or tool_file or sample_file or
-                relative.as_posix() in ("dependencies.json", "tool-versions.json", "tools/android/gpu-counter-producer", "tools/android/gfxrecon-artifact-transport") or
+                relative.as_posix() in ("dependencies.json", "tool-versions.json", "tools/android/gpu-counter-producer", "tools/android/gfxrecon-artifact-transport",
+                    "tools/android/" + GLES_AGENT, "tools/android/" + GLES_AGENT_CAPABILITY) or
                 (len(relative.parts) == 1 and path.suffix.lower() == ".dll")):
             raise ValueError(f"Unexpected release file: {relative}")
         files.append(path)
@@ -102,7 +108,8 @@ def bundle_tools(stage, config, runtimes):
     directory = stage / "tools"
     directory.mkdir()
     names = dict(convert="gfxrecon-convert", info="gfxrecon-info", extract="gfxrecon-extract", optimize="gfxrecon-optimize", replay="gfxrecon-replay",
-                 compiler="glslangValidator", disassembler="spirv-dis", assembler="spirv-as", validator="spirv-val", adb="adb")
+                 compiler="glslangValidator", disassembler="spirv-dis", assembler="spirv-as", validator="spirv-val", adb="adb",
+                 apitrace="apitrace")
     versions = {}
     for key, name in names.items():
         source = Path(config.get(key, ""))
@@ -114,6 +121,13 @@ def bundle_tools(stage, config, runtimes):
             shutil.copy2(write_capability(source), directory / (name + ".exe.capabilities.json"))
         if key == "adb":
             versions[key] = "Bundled ADB; not invoked during offline package validation. SHA-256: " + sha256(source)
+            continue
+        if key == "apitrace":
+            if sha256(source) != GLES_VALIDATOR_SHA256:
+                raise ValueError("Pinned apitrace 14.0 validator SHA-256 mismatch")
+            versions[key] = "apitrace info 14.0 (pinned); SHA-256: " + GLES_VALIDATOR_SHA256
+            shutil.copy2(ROOT / "thirdparty/apitrace-android/tools" / GLES_VALIDATOR_CAPABILITY,
+                         directory / GLES_VALIDATOR_CAPABILITY)
             continue
         result = subprocess.run([str(source), "version" if key == "adb" else "--version"], capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -137,6 +151,9 @@ def bundle_tools(stage, config, runtimes):
     for name in ['VkLayer_khronos_validation.dll','VkLayer_khronos_validation.json']:
         shutil.copy2(validation_source/name,validation/name)
     for source in runtimes:shutil.copy2(source,validation/source.name)
+    validator = Path(config.get("apitrace", ""))
+    if not validator.is_file() or sha256(validator) != GLES_VALIDATOR_SHA256:
+        raise ValueError("Configure the pinned apitrace 14.0 Windows x64 validator (SHA-256 mismatch or missing)")
     android = directory / "android"
     android.mkdir()
     producer = Path(config.get("gpu_counter_producer", ""))
@@ -145,6 +162,40 @@ def bundle_tools(stage, config, runtimes):
         raise ValueError("Build/configure the Android GPU counter producer with scripts/setup_backend.py android")
     shutil.copy2(producer, android / "gpu-counter-producer")
     shutil.copy2(producer_capability, android / "gpu-counter-producer.capabilities.json")
+    agent = Path(config.get("gles_agent", ""))
+    agent_capability_file = Path(str(agent) + ".capabilities.json")
+    if not agent.is_file() or not agent_capability_file.is_file():
+        raise ValueError("Build/configure the checksum-verified Android ARM64 GLES agent")
+    agent_capability = json.loads(agent_capability_file.read_text())
+    apitrace_revision = json.loads((ROOT / "dependencies.json").read_text(encoding="utf-8"))["android_gles_capture"]["source_revision"]
+    if agent_capability.get("schema") != 1 or agent_capability.get("backend") != "apitrace" or \
+       agent_capability.get("abi") != "arm64-v8a" or agent_capability.get("source_commit") != apitrace_revision or \
+       agent_capability.get("binary_sha256") != sha256(agent):
+        raise ValueError("Android GLES agent capability/hash mismatch")
+    shutil.copy2(agent, android / GLES_AGENT)
+    shutil.copy2(agent_capability_file, android / GLES_AGENT_CAPABILITY)
+    runner = Path(config.get("gles_retrace", ""))
+    runner_capability_file = Path(str(runner) + ".capabilities.json")
+    if not runner.is_file() or not runner_capability_file.is_file():
+        raise ValueError("Build/configure the owned Android GLES replay runner with scripts/build_gles_retrace.py")
+    runner_capability = json.loads(runner_capability_file.read_text())
+    if runner_capability.get("schema") != 1 or runner_capability.get("backend") != "apitrace" or \
+       runner_capability.get("abi") != "arm64-v8a" or runner_capability.get("platform") != "owned-android-egl-pbuffer" or \
+       runner_capability.get("source_commit") != apitrace_revision or runner_capability.get("binary_sha256") != sha256(runner):
+        raise ValueError("Android GLES replay runner capability/hash mismatch")
+    shutil.copy2(runner, android / "gfx-gles-retrace")
+    shutil.copy2(runner_capability_file, android / "gfx-gles-retrace.capabilities.json")
+    if config.get("gles_index"):
+        indexer = Path(config["gles_index"])
+        sidecar = Path(str(indexer) + ".capabilities.json")
+        capability = json.loads(sidecar.read_text())
+        if capability.get("schema") != 1 or capability.get("platform") != "native-host-window-index" or \
+           capability.get("window_index_protocol") != 1 or capability.get("source_commit") != apitrace_revision or \
+           capability.get("binary_sha256") != sha256(indexer):
+            raise ValueError("GLES host window indexer capability/hash mismatch")
+        require_x64(indexer)
+        shutil.copy2(indexer, directory / "gfx-gles-window-index.exe")
+        shutil.copy2(sidecar, directory / "gfx-gles-window-index.exe.capabilities.json")
     transport = Path(config.get("artifact_transport", ""))
     if config.get("artifact_transport"):
         capability=json.loads(Path(str(transport)+'.capabilities.json').read_text())
@@ -227,6 +278,8 @@ def verify_cli(package, settings_dir):
     tools = document["result"].get("tools", {})
     expected = {key: package / "tools" / (name + ".exe") for key, name in BUNDLED_TOOL_KEYS.items()}
     expected["astcenc"] = package / "tools/astcenc" / ASTCENC[0]
+    if (package / "tools/gfx-gles-window-index.exe").is_file():
+        expected["gles_index"] = package / "tools/gfx-gles-window-index.exe"
     for key, path in expected.items():
         entry = tools.get(key)
         if entry is None:

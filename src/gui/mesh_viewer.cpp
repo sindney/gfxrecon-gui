@@ -97,6 +97,7 @@ void main(){vec3 n=cross(dFdx(viewPosition),dFdy(viewPosition));float l=length(n
     }
     ~Impl(){gl.DeleteProgram(program);gl.DeleteVertexArrays(1,&vao);gl.DeleteBuffers(1,&vbo);gl.DeleteFramebuffers(1,&fbo);gl.DeleteRenderbuffers(1,&depth);RetireTexture(color);}
     void Evaluate(){
+        if(!data->postPositions.empty()){screen=data->postPositions;diagnostic.clear();return;}
         if(data->vertexSource.empty()){diagnostic=data->postDiagnostic;return;}
         State state(gl,data->uniforms.size());GLuint vertexProgram=0,vertexArray=0,feedbackBuffer=0,query=0;std::vector<GLuint> buffers;
         try {
@@ -139,9 +140,10 @@ void main(){vec3 n=cross(dFdx(viewPosition),dFdy(viewPosition));float l=length(n
         if(uploadedSpace!=space||uploadedAttribute!=attribute){std::vector<MeshPosition> expanded;expanded.reserve(data->primitiveIndices.size());
             for(auto index:data->primitiveIndices){auto p=positions.at(index);
                 if(space){
-                    if(data->viewport.is_object()&&data->width&&data->height){const auto& vp=data->viewport;const float sx=vp.value("width",float(data->width))/data->width,sy=vp.value("height",float(data->height))/data->height;
+                    if(data->glesClipSpace){}
+                    else if(data->viewport.is_object()&&data->width&&data->height){const auto& vp=data->viewport;const float sx=vp.value("width",float(data->width))/data->width,sy=vp.value("height",float(data->height))/data->height;
                         p[0]=p[0]*sx+p[3]*(2*vp.value("x",0.0f)/data->width+sx-1);p[1]=-p[1]*sy+p[3]*(1-2*vp.value("y",0.0f)/data->height-sy);}
-                    else p[1]=-p[1];p[2]=2*p[2]-p[3];
+                    else p[1]=-p[1];if(!data->glesClipSpace)p[2]=2*p[2]-p[3];
                 }else p[3]=1;expanded.push_back(p);}
             count=static_cast<GLsizei>(expanded.size());gl.BufferData(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(expanded.size()*sizeof(MeshPosition)),expanded.data(),GL_STATIC_DRAW);
             gl.VertexAttribPointer(0,4,GL_FLOAT,GL_FALSE,0,nullptr);gl.EnableVertexAttribArray(0);uploadedSpace=space;uploadedAttribute=attribute;}
@@ -166,7 +168,18 @@ void main(){vec3 n=cross(dFdx(viewPosition),dFdy(viewPosition));float l=length(n
 };
 MeshViewer::MeshViewer()=default;MeshViewer::~MeshViewer()=default;
 void MeshViewer::Release(){impl_.reset();}
-void MeshViewer::SetData(std::shared_ptr<MeshData> data){Release();impl_=std::make_unique<Impl>();impl_->data=impl_->all=std::move(data);impl_->space=impl_->data->attributes.empty()?1:0;for(size_t i=0;i<impl_->data->attributes.size();++i)if(impl_->data->attributes[i].location==0){impl_->attribute=static_cast<int>(i);break;}impl_->Evaluate();}
+void MeshViewer::SetData(std::shared_ptr<MeshData> data, bool screenSpace) {
+    Release();
+    impl_ = std::make_unique<Impl>();
+    impl_->data = impl_->all = std::move(data);
+    impl_->space = screenSpace || impl_->data->attributes.empty();
+    const auto& attributes = impl_->data->attributes;
+    const auto position = std::find_if(attributes.begin(), attributes.end(),
+                                       [](const auto& attribute) { return attribute.location == 0; });
+    if (position != attributes.end()) impl_->attribute = static_cast<int>(position - attributes.begin());
+    impl_->Evaluate();
+}
+bool MeshViewer::ScreenSpaceSelected() const { return impl_ && impl_->space != 0; }
 size_t MeshViewer::ScreenVertexCount()const{return impl_?impl_->screen.size():0;}
 MeshPosition MeshViewer::ScreenVertex(size_t index)const{return impl_->screen.at(index);}
 size_t MeshViewer::InputVertexCount()const{return impl_&&impl_->data&&!impl_->data->attributes.empty()?impl_->data->attributes.front().values.size():0;}

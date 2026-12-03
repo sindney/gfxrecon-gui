@@ -7,6 +7,7 @@
 #include "gui/mesh_viewer.h"
 #include "replay/replay.h"
 #include "capture/capture.h"
+#include "capture/gles_capture.h"
 #include "capture/live_capture.h"
 #include "capture/save_capture.h"
 #include <TextEditor.h>
@@ -21,6 +22,7 @@
 #include <deque>
 
 namespace gfx {
+struct GlesReplayOptions;
 enum class PanelState { Inactive, Running, Success, Failed, Warning };
 enum class JobKind { Import, Shader, Compile, Replay, Dump, Resource, Capture, Tools, Perf };
 struct PanelStatus { PanelState state = PanelState::Inactive; std::string detail; };
@@ -42,6 +44,7 @@ struct WorkspaceResult {
     std::string shaderPath;
     std::filesystem::path replayImage;
     uint64_t selectionGeneration = 0;
+    uint64_t imageViewGeneration = 0;
     std::filesystem::path candidate;
     std::string candidateText;
     std::filesystem::path modifiedImage;
@@ -54,6 +57,16 @@ struct WorkspaceResult {
     bool inspection = false;
     std::vector<std::shared_ptr<WorkspaceResult>> stageDocuments;
     Json validationReport;
+    Json glesState;
+    int glesMode=0,glesSubdraw=-1;
+    std::string glesScope;
+    bool glesShaderCompile=false;
+    bool glesPostVs=false;
+    bool glesSourcesAttached=false;
+    std::string glesShaderDocument,glesShaderCompiledText;
+    std::map<std::string,std::string> glesShaderApplied;
+    Json glesShaderRequest;
+    std::string glesShaderRequestKey;
     Json indirectParameters;
     std::map<int,std::vector<ResourceArtifact>> diagnosticResources;
     std::map<int,std::string> diagnosticErrors;
@@ -84,6 +97,8 @@ struct WorkspaceResult {
     std::map<std::string, bool> toolReady;
     std::optional<CaptureSaveResult> savedCapture;
     std::vector<std::filesystem::path> completedCaptures;
+    std::optional<GlesSessionResult> glesSession;
+    bool glesSessionEnded = false;
 };
 class Workspace {
 public:
@@ -108,6 +123,7 @@ public:
     const ImageViewer& ModifiedImage() const { return modifiedImage_; }
     const ImageViewer& BaselineImage() const { return image_; }
     const std::string& LastReplayTarget() const { return lastReplayTarget_; }
+    const Json& GlesState() const { return glesState_; }
     const std::vector<ResourceArtifact>& Resources() const { return resources_; }
     const std::filesystem::path& ActiveCaptureSession() const { return captureSession_; }
     const std::map<std::string, std::string>& ConfiguredTools() const { return tools_; }
@@ -118,6 +134,7 @@ public:
     const ImageViewer& SelectedImage() const {return resourceImage_;}
     const Json& ValidationReport() const {return validationReport_;}
 #ifdef IMGUI_TEMPLATE_TESTS
+    std::filesystem::path PreferencesPathForTests()const{return settingsDir_/"gfxrecon_preferences.json";}
     void SetDrawDiagnosticErrorForTests(int mode, const std::string& message){diagnosticErrors_[mode]=message;}
     void OpenImageForTests(const ResourceArtifact& asset){pendingImageSelection_=asset.metadata;}
     const Json& ImageMetadataForTests()const{return resourceMetadata_;}
@@ -169,7 +186,7 @@ public:
     void RequestReplayDevice() { openReplayDevice_ = true; }
     std::string ReplayDeviceLabel() const;
     void SaveCapture(bool saveAs = false);
-    bool CanSaveCapture() const { return capture_ && capture_->source.extension()==".gfxr" && (!Busy()||autoReplayRunning_); }
+    bool CanSaveCapture() const { return capture_ && (capture_->source.extension()==".gfxr" || capture_->source.extension()==".trace") && (!Busy()||autoReplayRunning_); }
     void ProbeTools();
     bool HasUnsavedEdits() const;
     void SelectFrame(uint32_t frame, bool render = true);
@@ -191,12 +208,27 @@ public:
     const ResourcePage& SelectedBuffer()const{return resourcePage_;}
     const Json& SelectedObject()const{return objectDetails_;}
     const MeshViewer& Mesh() const { return mesh_; }
-    bool CaptureSessionActive() const { return liveCapture_ && liveCapture_->Active(); }
-    void EndCaptureSession(bool closeGame = false) { if (liveCapture_) liveCapture_->End(closeGame); }
+    bool CaptureSessionActive() const { return (liveCapture_ && liveCapture_->Active()) || glesSession_.has_value(); }
+    void EndCaptureSession(bool closeGame = false) {
+        if (liveCapture_) liveCapture_->End(closeGame);
+        else if (glesSession_) EndGlesCaptureGui(closeGame);
+    }
     std::optional<LiveCaptureState> LiveState() const {
 #ifdef IMGUI_TEMPLATE_TESTS
         if(captureUiFixture_)return captureStateFixture_;
 #endif
+        if (glesSession_) {
+            LiveCaptureState s;
+            const bool glesJob = Busy() && jobName_.find("GLES") != std::string::npos;
+            s.phase = glesJob ? LivePhase::Recording : LivePhase::Armed;
+            s.commandPending = glesJob;
+            s.endingSession = Busy() && jobName_.find("Stopping GLES") != std::string::npos;
+            s.gameRunning = true;
+            s.detail = glesJob ? jobName_ : glesHistoryConsumed_ ? "Replayable capture saved. End session and relaunch for another capture." :
+                "OpenGL ES session ready (PID " + glesSession_->pid + "). Play the game, then click Capture.";
+            s.captures = completedCaptures_;
+            return s;
+        }
         return liveCapture_ ? std::optional<LiveCaptureState>(liveCapture_->State()) : std::nullopt;
     }
 private:
@@ -207,6 +239,8 @@ private:
     void DrawPerformance();
     void StartPerformance(bool discover);
     void DrawPipeline();
+    void BuildGlesPipelineView(Json& info,Json& state,std::vector<ShaderStage>& stages)const;
+    bool PrepareGlesShaderDocument();
     void DrawShader();
     void DrawResources();
     void DrawMesh();
@@ -219,6 +253,12 @@ private:
     void ResetShader();
     void ResetShaderText();
     void ReplayFrame(bool dump = false, bool revert = false, uint32_t requestedFrame = 0, bool thumbnailOnly = false, bool meshPreview = false, bool drawPreview = false, bool descriptorImages = false, bool fresh = false);
+    void ReplayGlesFrame(uint32_t requestedFrame = 0, int execution = -1,const Json& shaderOverride = Json::object(),const std::map<std::string,std::string>& applied = {},bool postVs=false);
+    GlesReplayOptions GlesReplaySettings() const;
+    void EditGlesShader(int operation);
+    void LoadGlesApplicationSources();
+    void TriggerGlesCaptureGui();
+    void EndGlesCaptureGui(bool closeGame = true);
     void DrawImages();
     void DrawReplayUnlock();
     void ResetImageDocuments();
@@ -239,6 +279,8 @@ private:
     void DrawBuffer();
     void OpenResource(const ResourceArtifact& artifact, uint64_t offset = 0,bool activate = true);
     void SelectImageMip(uint32_t mip);
+    void SelectGlesImageView(uint32_t mip,uint32_t layer,uint32_t face,uint32_t slice);
+    void InvalidateImageView();
     void RestoreImageSelection();
     void StartCapture();
     void StartLiveCapture();
@@ -302,6 +344,9 @@ private:
     int perfSwapchain_ = 0, perfFrame_ = 1, perfRuns_ = 1, perfPeriodUs_ = 1000;
     Json perfCapabilities_, perfResult_;
     std::string perfProgress_, perfValidationError_;
+    bool glesProgramCache_ = true;
+    bool glesWarmupPending_ = true;
+    int glesCompilerWorkers_ = 8;
     std::mutex perfProgressMutex_;
     std::set<std::string> perfPlotMetrics_;
     ImGuiTextFilter perfMetricFilter_;
@@ -329,6 +374,8 @@ private:
     bool focusMesh_ = false;
     uint64_t meshGeneration_ = 0, meshRequestGeneration_ = 0;
     uint32_t meshInstance_ = 0;
+    bool glesMeshScreen_ = false;
+    std::optional<std::pair<uint64_t, uint32_t>> glesPostVsRequest_;
     std::string meshDiagnostic_;
     ImageViewer modifiedImage_;
     ImageViewer differenceImage_;
@@ -344,6 +391,17 @@ private:
     bool fullDrawReplay_ = false;
     std::string memoryTranslation_ = "default";
     Json validationReport_;
+    Json glesState_ = Json::object();
+    std::string glesShaderStage_,glesShaderDocumentKey_,glesShaderProgramKey_,glesShaderInterfaceKey_,glesShaderObjectLabel_;
+    bool glesShaderAssociatedSource_=false;
+    struct GlesShaderDocument {std::string original,text,compiled,applied,programKey,stage;bool readOnly=true;std::string exported;};
+    std::map<std::string,GlesShaderDocument> glesShaderDocuments_;
+    std::map<std::string,Json> glesShaderRequests_;
+    std::map<int,std::filesystem::path> glesDiagnosticImages_;
+    std::map<int,Json> glesDiagnosticReports_;
+    Json glesOriginalState_=Json::object();
+    std::string glesDiagnosticScope_;
+    int glesDisplayedMode_ = 0;
     std::string androidSerial_, lastReplayTarget_;
     std::vector<AndroidDevice> devices_;
     std::optional<AndroidInfo> deviceInfo_;
@@ -362,6 +420,15 @@ private:
     std::vector<std::filesystem::path> completedCaptures_;
     std::map<std::filesystem::path,std::filesystem::path> savedCaptures_;
     std::shared_ptr<LiveCaptureSession> liveCapture_;
+    std::optional<GlesSessionResult> glesSession_;
+    int captureApi_ = 0;
+    bool glesFullHistory_ = true;
+    bool glesRetainShaderSources_ = true;
+    static constexpr int kDefaultGlesHistoryMiB = 3072;
+    static constexpr int kDefaultGlesHistorySeconds = 1800;
+    int glesHistoryMiB_ = kDefaultGlesHistoryMiB;
+    int glesHistorySeconds_ = kDefaultGlesHistorySeconds;
+    bool glesHistoryConsumed_ = false;
     int captureStyle_ = 0;
     int captureLength_ = 3;
     std::string liveCaptureDetail_;
@@ -385,6 +452,7 @@ private:
     bool drawHasInputs_ = false;
     std::filesystem::path selectedDrawImage_;
     uint64_t imageShownGeneration_ = 0;
+    uint64_t imageViewGeneration_ = 1;
     uint64_t resourceOffset_ = 0, dumpBlock_ = 0;
     int dumpExecution_ = -1;
     uint64_t shaderSelectionGeneration_ = 0;

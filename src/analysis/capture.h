@@ -62,7 +62,8 @@ struct Execution {
 struct Capture {
     std::filesystem::path jsonl;
     std::filesystem::path source;
-    Json header;
+    Json header = Json::object();
+    bool IsGles() const { return header.is_object() && header.value("api", std::string{}) == "gles"; }
     std::vector<Event> events;
     std::vector<Execution> executions;
     std::map<uint64_t, std::vector<ShaderStage>> pipelines;

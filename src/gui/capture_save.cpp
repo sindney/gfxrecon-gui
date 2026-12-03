@@ -17,7 +17,7 @@ std::filesystem::path Workspace::CaptureSaveDestination(const std::filesystem::p
     return inserted.first->second.empty()?source:inserted.first->second;
 }
 void Workspace::SaveCapture(bool saveAs) {
-    if(capture_&&capture_->source.extension()==".gfxr")RequestCaptureSave(capture_->source,saveAs);
+    if(capture_&&(capture_->source.extension()==".gfxr"||capture_->source.extension()==".trace"))RequestCaptureSave(capture_->source,saveAs);
 }
 void Workspace::RequestCaptureSave(const std::filesystem::path& file,bool saveAs) {
     const auto source=std::filesystem::absolute(file).lexically_normal();
@@ -26,7 +26,8 @@ void Workspace::RequestCaptureSave(const std::filesystem::path& file,bool saveAs
     std::error_code pathError;
     if(!std::filesystem::is_regular_file(previous,pathError))previous=source;
     if(saveAs) {
-        const auto chosen=tpl::SaveFileDialog("GFXReconstruct capture","gfxr",previous.filename().u8string().c_str(),previous.parent_path().u8string().c_str());
+        const bool isTrace=source.extension()==".trace";
+        const auto chosen=tpl::SaveFileDialog(isTrace?"apitrace GLES capture":"GFXReconstruct capture",isTrace?"trace":"gfxr",previous.filename().u8string().c_str(),previous.parent_path().u8string().c_str());
         if(!chosen)return;
         destination=std::filesystem::u8path(*chosen);
     }

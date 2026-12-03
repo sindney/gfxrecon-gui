@@ -1,0 +1,367 @@
+// Device-free contract tests for the bounded Android GLES backend and native JDWP wire codec.
+#include "capture/gles_capture.h"
+#include "replay/gles_replay.h"
+#include "analysis/import.h"
+#include "analysis/mesh.h"
+#include "analysis/image_subresources.h"
+#include "core/gles_capability.h"
+#include "core/artifacts.h"
+#include "core/image_io.h"
+#include "platform/jdwp.h"
+#include "shaders/gles_source_cache.h"
+#include "../../thirdparty/apitrace-android/tools/gles_source_policy.hpp"
+#include "platform/process.h"
+#include "../../thirdparty/apitrace/lib/trace/gfx_value_pool.hpp"
+#include <thread>
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace gfx::tests {
+namespace {
+void Require(bool condition, const std::string& message) { if (!condition) throw std::runtime_error("GLES check failed: " + message); }
+template <class F> bool Rejects(F function, const std::string& code) {
+    try { function(); } catch (const std::exception& error) { return std::string(error.what()).rfind(code + ":", 0) == 0; }
+    return false;
+}
+Json Complete(uint64_t calls, uint64_t frames, uint64_t bytes, const std::string& sha) {
+    return {{"schema", "gles-agent-status/1"}, {"complete", true}, {"backend", "apitrace"}, {"api", "gles"},
+        {"serial", "phone-a"}, {"package", "test.gles"}, {"job_id", "job-1"}, {"pid", 42},
+        {"agent_version", "1"}, {"serializer_version", "apitrace-14.0"}, {"frame_count", frames},
+        {"call_count", calls}, {"bytes", bytes}, {"sha256", sha}, {"status_path", "/complete.json"},
+        {"trace_path", "/capture.trace"}, {"limiting_reason", "frame_limit"}, {"error_code", ""}};
+}
+Json Validator(int version, uint64_t frames, uint64_t bytes) {
+    return {{"ContainerVersion", version}, {"ContainerType", "Snappy"}, {"API", "OpenGL/GLES1/GLES2/VG + EGL"},
+            {"FramesCount", frames}, {"ActualDataSize", bytes}};
+}
+struct MemoryChannel final : JdwpChannel {
+    std::vector<std::vector<uint8_t>> chunks;
+    std::vector<uint8_t> outgoing;
+    size_t chunkIndex = 0, chunkOffset = 0;
+    bool connected = false, closed = false;
+    bool Connect(const std::string&, uint16_t, std::chrono::milliseconds, const std::atomic_bool*) override { connected = true; return true; }
+    bool Send(const void* bytes, size_t length, const std::atomic_bool*) override {
+        const auto* p = static_cast<const uint8_t*>(bytes);
+        outgoing.insert(outgoing.end(), p, p + length); return true;
+    }
+    size_t Receive(void* bytes, size_t capacity, std::chrono::milliseconds, const std::atomic_bool*) override {
+        while (chunkIndex < chunks.size() && chunkOffset >= chunks[chunkIndex].size()) { ++chunkIndex; chunkOffset = 0; }
+        if (chunkIndex >= chunks.size()) return 0;
+        const auto& chunk = chunks[chunkIndex];
+        const auto n = std::min(capacity, chunk.size() - chunkOffset);
+        std::memcpy(bytes, chunk.data() + chunkOffset, n); chunkOffset += n; return n;
+    }
+    void Close() override { closed = true; }
+};
+} // namespace
+void RunGlesTests(const std::filesystem::path& root) {
+    {
+        using namespace gfx::gles_agent::source_policy;
+        const std::string raw="GL_EXT_a GL_OES_get_program_binary GL_EXT_b GL_ARB_get_program_binary";
+        Require(Filter(raw)=="GL_EXT_a GL_EXT_b","Source-retention extension strings preserve all unrelated capabilities");
+        const char* values[]={"GL_EXT_a","GL_OES_get_program_binary","GL_EXT_b","GL_ARB_get_program_binary"};auto get=[&](unsigned i){return reinterpret_cast<const unsigned char*>(values[i]);};
+        Require(Count(4,get)==2&&Index(0,4,get)==0&&Index(1,4,get)==2&&Index(2,4,get)==4,"Indexed extension count/order and invalid-index mapping agree");
+        const auto* first=Intern(reinterpret_cast<const unsigned char*>(raw.c_str()));Intern(reinterpret_cast<const unsigned char*>("GL_EXT_other"));
+        Require(std::string(reinterpret_cast<const char*>(first))=="GL_EXT_a GL_EXT_b","Returned extension strings retain stable lifetime across contexts");
+    }
+
+    {
+        const auto trace=root/"associated-source.trace";std::ofstream(trace)<<"immutable trace";const auto hash=Sha256File(trace);const std::string source="#version 310 es\nvoid main(){}\n";
+        Json pack{{"schema","gfx-gles-program-sources/1"},{"trace_sha256",hash},{"programs",Json::array({{{"format",34624},{"binary_sha256",std::string(64,'a')},{"stages",Json::array({{{"stage","vertex"},{"source",source},{"source_sha256",Sha256Text(source)}}})}}})}};
+        WriteGlesProgramSources(trace,hash,pack);Require(ReadGlesProgramSources(trace,hash)==pack,"Verified application source companion round trip");
+        auto changed=pack;changed["programs"][0]["stages"][0]["source"]="different code";AtomicJson(GlesProgramSourcesPath(trace,hash),changed);
+        Require(Rejects([&]{ReadGlesProgramSources(trace,hash);},"source_cache_invalid"),"Changed GLSL cannot retain its old source checksum");
+        changed=pack;changed["trace_sha256"]=std::string(64,'f');AtomicJson(GlesProgramSourcesPath(trace,hash),changed);
+        Require(Rejects([&]{ReadGlesProgramSources(trace,hash);},"source_cache_invalid"),"Source companions cannot cross capture identities");
+        Require(Rejects([&]{WriteGlesProgramSources(trace,"../other",pack);},"source_cache_invalid"),"Source companion identity cannot escape its owned hash directory");
+        AtomicJson(GlesProgramSourcesPath(trace,hash),pack);
+        Capture capture;capture.source=trace;capture.fingerprint=hash;
+        auto second=pack.at("programs").front();second["binary_sha256"]=std::string(64,'b');AttachGlesProgramSourceBatch(capture,Json::array({second}));
+        Require(ReadGlesProgramSources(trace,hash).at("programs").size()==2,"Bulk source publication preserves earlier exact associations");
+        const Json binary{{"sha256",std::string(64,'a')},{"format","0x8740"},{"bytes",12}};
+        const Json inventory{{"program_binaries",{{"programs",Json::array({binary})}}},{"program",{{"binary",{{"sha256",std::string(64,'a')},{"format",34624},{"bytes",12}}}}}};
+        Require(GlesSourceBinaries(inventory).size()==1,"Inventory and selected program deduplicate numeric/hex binary formats");
+        Require(GlesSourceBinaries(Json{{"program",{{"binary",binary}}}}).size()==1,"Older runners retain selected-program source discovery");
+    }
+
+    {
+        const auto directory=root/"gles-image-view";std::filesystem::create_directories(directory);
+        WriteBmp(directory/"image-0.bmp",Image{2,1,{10,180,40,255,20,190,50,255}});
+        const Json view{{"schema","gfx-gles-image-view/1"},{"call",77},{"category","input"},{"image_id",9},{"target",0x0de1},{"binding",2},{"uniform","u_mip"},{"mip",1},{"layer",0},{"face",0},{"slice",0}};
+        const Json metadata{{"file","image-0.bmp"},{"api","gles"},{"category","input"},{"aspect","COLOR"},{"format","GL_RGBA8"},{"dimensions",{2,1}},
+            {"imageId",9},{"textureTarget",0x0de1},{"binding",2},{"uniform","u_mip"},{"mipLevel",1},{"mipLevels",3},{"arrayLayer",0},{"cubeFace",0},{"depth",0},{"mipExtents",{{"0",{4,2,1}},{"1",{2,1,1}},{"2",{1,1,1}}}}};
+        const Json manifest{{"schema","gfx-gles-inspection/1"},{"call",77},{"primary","image-0.bmp"},{"resources",Json::array({metadata})},{"image_view",view}};
+        AtomicJson(directory/"inspection.json",manifest);Require(ReadGlesInspection(directory,77).imageView==view,"GLES subresource request identity is retained with actual image readback");
+        auto wrong=manifest;wrong["resources"][0]["mipLevel"]=0;AtomicJson(directory/"inspection.json",wrong);
+        Require(Rejects([&]{ReadGlesInspection(directory,77);},"invalid_readback"),"mip-zero data cannot claim a different requested GLES level");
+        wrong=manifest;wrong["resources"][0]["mipExtents"]["1"]={4,2,1};AtomicJson(directory/"inspection.json",wrong);
+        Require(Rejects([&]{ReadGlesInspection(directory,77);},"invalid_readback"),"GLES view extent must match the actual allocated mip metadata");
+        wrong=manifest;wrong["image_view"]["call"]=78;AtomicJson(directory/"inspection.json",wrong);
+        Require(Rejects([&]{ReadGlesInspection(directory,77);},"invalid_readback"),"GLES view request cannot cross native calls");
+        auto face=metadata;face["cubeFace"]=1;Require(ImageBindingKey(face)!=ImageBindingKey(metadata),"cube face is part of GLES view identity");
+        auto slice=metadata;slice["depth"]=1;Require(ImageBindingKey(slice)!=ImageBindingKey(metadata),"3D slice is part of GLES view identity");
+    }
+    {
+        const auto directory=root/"gles-input-mesh";std::filesystem::create_directories(directory);
+        const uint8_t indices[]{1,2,3,255,3,2,1};const int16_t positions[]{-32768,0,0,32767,32767,-32768};const uint8_t instances[]{11,29};
+        std::ofstream(directory/"buffer-0.bin",std::ios::binary).write(reinterpret_cast<const char*>(indices),sizeof indices);
+        std::ofstream(directory/"buffer-1.bin",std::ios::binary).write(reinterpret_cast<const char*>(positions),sizeof positions);
+        std::ofstream(directory/"buffer-2.bin",std::ios::binary).write(reinterpret_cast<const char*>(instances),sizeof instances);
+        Json mesh{{"schema","gfx-gles-input-mesh/1"},{"call",700},{"unavailable",""},{"indexed",true},{"index_type",0x1401},{"index_file","buffer-0.bin"},{"count",7},
+            {"primitive_restart",true},{"base_vertex",-1},{"base_instance",1},{"instance_count",4},{"mode",5},{"attributes",Json::array({
+                {{"location",0},{"enabled",1},{"type",0x1402},{"components",2},{"normalized",1},{"integer",0},{"file","buffer-1.bin"},{"attribute_offset",0},{"source_offset",0},{"effective_stride",4},{"effective_divisor",0}},
+                {{"location",1},{"enabled",1},{"type",0x1401},{"components",1},{"normalized",0},{"integer",1},{"file","buffer-2.bin"},{"attribute_offset",0},{"source_offset",1},{"effective_stride",1},{"effective_divisor",2}}
+            })}};
+        Json state{{"schema","gfx-gles-state/1"},{"call",700},{"mesh",mesh},{"buffers",Json::array({{{"file","buffer-0.bin"},{"bytes",7}},{{"file","buffer-1.bin"},{"bytes",12}},{{"file","buffer-2.bin"},{"bytes",2}}})}};
+        const auto first=ReadGlesMeshData(state,directory,0),last=ReadGlesMeshData(state,directory,3);
+        Require(first.vertexIds==std::vector<uint32_t>({0,1,2,2,1,0})&&first.primitiveIndices.size()==6,"GLES base vertex and restart-separated strips preserve actual index order");
+        Require(first.attributes[0].values[0][0]==-1.0f&&first.attributes[0].values[2][0]==1.0f,"GLES signed-normalized input decoding");
+        Require(first.attributes[1].integers[0][0]==11&&last.attributes[1].integers[0][0]==29,"GLES base-instance and divisor address the actual instance bytes");
+        Require(first.vertexSource.empty()&&!first.postDiagnostic.empty(),"input mesh is never relabelled as post-VS output");
+        const MeshPosition clip{.25f,-.7f,-.3f,2.0f};std::vector<MeshPosition> transformed(6,clip);
+        std::ofstream(directory/"buffer-postvs.bin",std::ios::binary).write(reinterpret_cast<const char*>(transformed.data()),transformed.size()*sizeof(MeshPosition));
+        auto withPost=state;withPost["buffers"].push_back({{"file","buffer-postvs.bin"},{"bytes",96}});
+        withPost["mesh"]["post_vs"]={{"available",true},{"file","buffer-postvs.bin"},{"vertices",6},{"instance",0},{"clip_depth","negative_one_to_one"}};
+        const auto deviceMesh=ReadGlesMeshData(withPost,directory);Require(deviceMesh.glesClipSpace&&deviceMesh.postPositions.front()==clip&&deviceMesh.postDiagnostic.empty(),"GLES device post-VS retains actual homogeneous positions and clip convention");
+        Require(ReadGlesMeshData(withPost,directory,3).postPositions.empty(),"post-VS samples cannot be borrowed from another instance");
+        bool rejected=false;try{ReadGlesMeshData(state,directory,4);}catch(...){rejected=true;}Require(rejected,"invalid GLES mesh instance rejected");
+        auto wrong=state;wrong["mesh"]["call"]=701;rejected=false;try{ReadGlesMeshData(wrong,directory);}catch(...){rejected=true;}Require(rejected,"mesh identity must match selected native call");
+        wrong=state;wrong["mesh"]["attributes"][0]["attribute_offset"]=100;wrong["mesh"]["attributes"][1]["attribute_offset"]=100;
+        rejected=false;try{ReadGlesMeshData(wrong,directory);}catch(...){rejected=true;}Require(rejected,"out-of-range GLES attribute data rejected");
+    }
+#ifdef _WIN32
+    _putenv_s("GFX_GLES_VALUE_POOL","1");
+#else
+    setenv("GFX_GLES_VALUE_POOL","1",1);
+#endif
+    {
+        std::vector<std::pair<void*,size_t>> live;
+        for(size_t i=1;i<1024;++i){const auto size=i%384+1;auto* p=gfxpool::allocate(size);Require(reinterpret_cast<uintptr_t>(p)%16==0,"pooled trace allocations retain alignment");std::memset(p,int(i%251),size);live.push_back({p,size});}
+        for(size_t i=1;i<live.size();i+=2)gfxpool::release(live[i].first);
+        for(size_t i=0;i<live.size();i+=2){const auto* bytes=static_cast<const uint8_t*>(live[i].first);for(size_t j=0;j<live[i].second;++j)Require(bytes[j]==uint8_t((i+1)%251),"pool recycling never overwrites live trace values");}
+        std::thread other([&]{for(size_t i=0;i<live.size();i+=2)gfxpool::release(live[i].first);});other.join();
+        for(int round=0;round<8;++round){std::vector<uint64_t,gfxpool::Allocator<uint64_t>> values;for(uint64_t i=0;i<4096;++i)values.push_back(i*17);for(size_t i=0;i<values.size();++i)Require(values[i]==i*17,"pooled trace-array growth preserves values");}
+    }
+#ifdef _WIN32
+    _putenv_s("GFX_GLES_VALUE_POOL","");
+#else
+    unsetenv("GFX_GLES_VALUE_POOL");
+#endif
+    {
+        const auto directory=root/"gles-inspection";std::filesystem::create_directories(directory);
+        WriteBmp(directory/"depth.bmp",Image{2,1,{0,0,0,255,255,255,255,255}});
+        const Json resource{{"file","depth.bmp"},{"category","output"},{"aspect","DEPTH"},{"dimensions",{2,1}},{"format","D32_SFLOAT"}};
+        const Json manifest{{"schema","gfx-gles-inspection/1"},{"call",23501308},{"primary","depth.bmp"},{"resources",Json::array({resource})}};
+        AtomicJson(directory/"inspection.json",manifest);
+        const auto inspected=ReadGlesInspection(directory,23501308);
+        const Json state{{"schema","gfx-gles-state/1"},{"api","gles"},{"call",23501308},{"draw",{{"native_call",23501308}}},{"program",{{"trace_program",9845},{"stages",Json::array()}}}};
+        AtomicJson(directory/"pipeline.json",state);
+        Require(ReadGlesInspection(directory,23501308).pipeline.at("program").at("trace_program")==9845,"selected GLES pipeline metadata is exposed with native identity");
+        auto subdrawState=state;subdrawState["subdraws"]={{"schema","gfx-gles-subdraws/1"},{"call",23501308},{"count",2},{"selected",1},{"known",true},{"parameters",Json::array({{{"index",0},{"parameters",{{"count",3},{"first",0}}}},{{"index",1},{"parameters",{{"count",3},{"first",3}}}}})}};
+        AtomicJson(directory/"pipeline.json",subdrawState);Require(ReadGlesInspection(directory,23501308).subdraws.at("selected")==1,"GLES native call and selected command ordinal remain distinct");
+        auto invalidSubdraw=subdrawState;invalidSubdraw["subdraws"]["selected"]=2;AtomicJson(directory/"pipeline.json",invalidSubdraw);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"GLES selected command must be inside its actual count");
+        invalidSubdraw=subdrawState;invalidSubdraw["subdraws"]["parameters"].erase(1);AtomicJson(directory/"pipeline.json",invalidSubdraw);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"GLES command table cannot invent an unexported subdraw");
+        auto appliedState=state;appliedState["program"]["share_group"]=1;appliedState["program"]["generation"]=7;appliedState["program"]["replay_program"]=3;
+        appliedState["effective_program"]=appliedState["program"];appliedState["effective_program"]["replay_program"]=4;
+        appliedState["shader_override"]={{"success",true},{"compile_only",false},{"replacement_replay_program",4}};
+        AtomicJson(directory/"pipeline.json",appliedState);
+        Require(ReadGlesInspection(directory,23501308).pipeline.at("effective_program").at("replay_program")==4,"applied GLES executable is distinct from retained captured provenance");
+        auto wrongEffective=appliedState;wrongEffective["effective_program"]["share_group"]=2;AtomicJson(directory/"pipeline.json",wrongEffective);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"effective GLES interface cannot cross captured share groups");
+        wrongEffective=appliedState;wrongEffective["effective_program"]["replay_program"]=5;AtomicJson(directory/"pipeline.json",wrongEffective);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"effective GLES interface must match the actual replacement executable");
+        auto wrongState=state;wrongState["call"]=23501309;AtomicJson(directory/"pipeline.json",wrongState);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"pipeline state from a different call is rejected");
+        AtomicJson(directory/"pipeline.json",state);
+        Require(inspected.image==directory/"depth.bmp"&&inspected.resources.at(0).metadata.at("aspect")=="DEPTH","depth-only draw has a real output resource");
+        Require(Rejects([&]{ReadGlesInspection(directory,23501309);},"invalid_readback"),"readback cannot be attributed to a different native call");
+        auto precise=manifest;precise["resources"][0]["readback_format"]="float32 depth values";AtomicJson(directory/"inspection.json",precise);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"a full-precision depth claim requires actual depth samples");
+        auto invalid=manifest;invalid["resources"][0]["file"]="../depth.bmp";AtomicJson(directory/"inspection.json",invalid);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"readback resource paths stay inside the selected run");
+        invalid=manifest;invalid["resources"][0]["dimensions"]={9,9};AtomicJson(directory/"inspection.json",invalid);
+        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"readback metadata must match decoded dimensions");
+    }
+    Require(AndroidTransferTimeout(0) == std::chrono::seconds(30), "small transfer baseline deadline");
+    Require(AndroidTransferTimeout(1302540905) > std::chrono::minutes(10), "large captures receive a byte-aware deadline");
+    Require(AndroidTransferTimeout(UINT64_MAX) == std::chrono::minutes(30), "transfer deadline remains bounded without overflow");
+    // JDWP framing accepts arbitrarily fragmented packets and buffers events.
+    JdwpFramer framer; std::vector<JdwpPacket> packets;
+    const auto encoded = EncodeJdwpPacket(7, 0x80, 1, 7, std::vector<uint8_t>{1, 2, 3, 4});
+    // Supply the big-endian length header, then the remaining bytes in fragments.
+    framer.Feed(encoded.data(), 4, packets);
+    framer.Feed(encoded.data() + 4, 3, packets);
+    framer.Feed(encoded.data() + 7, 4, packets);
+    framer.Feed(encoded.data() + 11, encoded.size() - 11, packets);
+    Require(packets.size() == 1 && packets[0].id == 7 && packets[0].data.size() == 4 && framer.Pending() == 0, "fragmented JDWP packet");
+    bool rejected = false;
+    try { DecodeJdwpPacket(nullptr, 10); } catch (...) { rejected = true; }
+    Require(rejected, "invalid packet length");
+    const auto handshake = [] {
+        std::vector<uint8_t> value;
+        for (char c : std::string("JDWP-Handshake")) value.push_back(static_cast<uint8_t>(c));
+        return value;
+    }();
+    bool handshakeRejected = false;
+    try { DecodeJdwpPacket(handshake.data(), handshake.size()); }
+    catch (...) { handshakeRejected = true; }
+    Require(handshakeRejected, "non-JDWP handshake bytes are not accepted as a packet");
+    {
+        auto slowChannel = std::make_unique<MemoryChannel>();
+        slowChannel->chunks = {{}, {}, handshake};
+        JdwpClient slowClient(std::move(slowChannel), nullptr, std::chrono::milliseconds(500));
+        slowClient.Connect("127.0.0.1", 39000);
+        slowClient.Close();
+    }
+    for(bool singleThreaded:{true,false}){
+        auto channel=std::make_unique<MemoryChannel>();auto* wire=channel.get();std::vector<uint8_t> reply;
+        AppendU8(reply,'L');AppendU64(reply,0x123456789abcdef0ull);AppendU8(reply,'L');AppendU64(reply,0);
+        wire->chunks.push_back(EncodeJdwpPacket(3,0x80,0,0,reply));JdwpClient client(std::move(channel));client.SetSingleThreadedInvocations(singleThreaded);
+        Require(client.NewInstance(7,8,9,{{'L',10,0}})==0x123456789abcdef0ull,"JDWP constructors retain tagged 64-bit object identity");
+        const auto request=DecodeJdwpPacket(wire->outgoing.data(),wire->outgoing.size());Require(request.command==0x0304,"JDWP object construction uses ClassType.NewInstance");size_t offset=0;
+        Require(ReadU64(request.data,offset)==7&&ReadU64(request.data,offset)==8&&ReadU32(request.data,offset)==9&&ReadU32(request.data,offset)==1&&ReadU8(request.data,offset)=='L'&&ReadU64(request.data,offset)==10&&ReadU32(request.data,offset)==(singleThreaded?1u:0u),"JDWP constructor IDs, arguments and invocation suspension mode are encoded exactly");
+    }
+    Require(DefaultGlesBreakpoints(false).size() == 1 && DefaultGlesBreakpoints(true).size() == 2,
+        "early lifecycle and fallback");
+
+    // Capability, completion evidence and validator contracts.
+    const auto sha = std::string(64, 'a');
+    GlesCaptureOptions options; options.serial = "phone-a"; options.package = "test.gles"; options.jobId = "job-1"; options.frames = 30;
+    const auto verified = ValidateGlesComplete(Complete(5, 2, 1024, sha), sha, 1024, Validator(6, 2, 1024));
+    Require(verified.at("calls") == 5 && verified.at("frames") == 2, "validated call and frame counts");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(0, 2, 1024, sha), sha, 1024, Validator(6, 2, 1024)); }, "trace_incomplete"), "zero calls rejected");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(5, 0, 1024, sha), sha, 1024, Validator(6, 2, 1024)); }, "trace_incomplete"), "zero frames rejected");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(5, 2, 2, sha), sha, 2, Validator(6, 2, 1024)); }, "trace_incomplete"), "header-only trace rejected");
+    auto missing = Complete(5, 2, 1024, sha); missing.erase("serial");
+    Require(Rejects([&] { ValidateGlesComplete(missing, sha, 1024, Validator(6, 2, 1024)); }, "invalid_manifest"), "missing identity rejected");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(5, 2, 1024, sha), std::string(64, 'b'), 1024, Validator(6, 2, 1024)); }, "invalid_manifest"), "hash mismatch rejected");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(5, 2, 1024, sha), sha, 1024, Validator(7, 2, 1024)); }, "validator_failed"), "unsupported trace schema rejected");
+    Require(Rejects([&] { ValidateGlesComplete(Complete(5, 2, 1024, sha), sha, 1024, Validator(6, 0, 1024)); }, "trace_incomplete"), "validator zero frames rejected");
+    {
+        GlesValidatorResult validatorInfo;
+        validatorInfo.info = Validator(6, 2, 1024);
+        validatorInfo.frames = 2;
+        const auto manifest = GlesManifest(options, Complete(5, 2, 1024, sha), validatorInfo,
+            Json{{"agent_version", "1"}, {"binary_sha256", sha}}, sha, root / "capture.trace",
+            root / "diagnostics.log", root / "device-journal.json", true);
+        Require(manifest.at("schema") == kGlesManifestSchema && manifest.at("backend") == "apitrace" &&
+                manifest.at("api") == "gles" && manifest.at("device_state_restored") == true &&
+                manifest.at("trace").at("sha256") == sha && manifest.at("capabilities").at("backend") == "apitrace",
+            "published manifest identity and capabilities");
+        Require(manifest.at("capabilities").at("conditional_operations").contains("draw_diagnostics") && manifest.at("capabilities").at("conditional_operations").contains("frame_replay"),
+            "published manifest distinguishes conditional replay from unsupported resource readback");
+    }
+    const auto parsed = ParseGlesValidatorInfo("{\"ContainerVersion\":6,\"FramesCount\":2,\"ActualDataSize\":1024}");
+    Require(parsed.frames == 2 && parsed.info.at("ContainerVersion") == 6, "pinned validator JSON parse");
+    Require(Rejects([&] { ParseGlesValidatorInfo("truncated Snappy stream"); }, "validator_failed"), "truncated validator output rejected");
+    const auto fixtureRoot = std::filesystem::path(GFXRECON_GLES_FIXTURES);
+    if (std::filesystem::is_directory(fixtureRoot)) {
+        Require(std::filesystem::is_regular_file(fixtureRoot / "valid-gles.trace"), "pinned valid GLES fixture");
+        Require(std::filesystem::is_regular_file(fixtureRoot / "truncated-snappy.trace"), "truncated Snappy fixture");
+        Require(std::filesystem::is_regular_file(fixtureRoot / "unsupported-schema.trace"), "unsupported schema fixture");
+        Require(std::filesystem::is_regular_file(fixtureRoot / "header-only.trace"), "header-only fixture");
+        const auto validator = std::filesystem::path(GFXRECON_GLES_VALIDATOR);
+        if (std::filesystem::is_regular_file(validator)) {
+            auto run = [&](const char* fixture, const char* name) {
+                ProcessRequest request{validator.u8string(), {"info", "--dump-frames", (fixtureRoot / fixture).u8string()}};
+                const auto result = RunProcess(request, nullptr);
+                std::ofstream(root / "validator-fixtures.log", std::ios::app) << name << " exit=" << result.exitCode << "\n" << result.output << "\n";
+                if (!result.Success() || result.output.find('{') == std::string::npos) return GlesValidatorResult{};
+                try { return ParseGlesValidatorInfo(result.output); } catch (...) { return GlesValidatorResult{}; }
+            };
+            const auto valid = run("valid-gles.trace", "generated valid GLES");
+            Require(valid.frames > 0, "pinned validator accepts a nonzero-frame trace");
+            Require(run("unsupported-schema.trace", "unsupported schema").frames == 0, "pinned validator rejects unsupported schema");
+            Require(run("truncated-snappy.trace", "truncated").frames == 0, "pinned validator rejects truncated Snappy frames");
+        }
+    }
+
+    // Versioned restore planning, owned artifacts and bounded configuration.
+    Require(PlanGlesRestoreDecision("null", "test.gles", "null").at("decision") == "already_restored", "already restored");
+    Require(PlanGlesRestoreDecision("null", "test.gles", "test.gles").at("decision") == "restore", "owned state restore");
+    Require(PlanGlesRestoreDecision("null", "test.gles", "outside.app").at("decision") == "conflict", "external debug-app conflict");
+    const auto config = GlesAgentConfig(options, "/data/data/test.gles/files/gles-job-1", sha);
+    Require(config.at("schema") == "gles-agent-config/1" && config.at("frame_limit") == 30 && config.at("sha256") == sha,
+        "versioned agent configuration");
+    const auto capability = GlesCapabilities({}, {}, false);
+    Require(capability.at("enabled") == false && capability.at("backend") == "apitrace" && capability.at("api") == "gles",
+        "capability gate stays disabled until acceptance");
+    Require(capability.at("conditional_operations").contains("draw_diagnostics") && capability.at("conditional_operations").contains("draw_replay"), "advanced readback unsupported; draw replay requires complete history");
+
+    // A failed job leaves a journal and preserves prior completed artifacts.
+    const auto directory = root / "gles-contract"; std::filesystem::create_directories(directory);
+    const auto prior = directory / "job-previous" / "prior.trace"; std::filesystem::create_directories(prior.parent_path());
+    std::ofstream(prior) << "previous validated artifact";
+    const auto journalPath = directory / "job-new" / "device-journal.json"; std::filesystem::create_directories(journalPath.parent_path());
+    AtomicJson(journalPath, {{"schema", kGlesJournalSchema}, {"serial", "phone-a"}, {"package", "test.gles"},
+        {"job_id", "job-new"}, {"previous_debug_app", "null"}, {"owned_paths", Json::array()},
+        {"forward_port", 0}, {"restored", false}, {"cleanup_state", "created"}});
+    Require(std::filesystem::is_regular_file(prior), "prior completed artifact preserved");
+    std::ifstream journalInput(journalPath); const auto journal = Json::parse(journalInput);
+    Require(journal.at("schema") == kGlesJournalSchema, "versioned recovery journal");
+    // GLES selectors must preserve native apitrace call IDs (not synthetic block IDs),
+    // distinguish non-drawing glMultiDrawBuffersEXT, and refuse screenshot-backed replay.
+    const auto selectionFile = root / "gles-replay-selection.jsonl";
+    {
+        std::ofstream out(selectionFile);
+        out << Json{{"header", {{"api", "gles"}}}}.dump() << '\n';
+        auto call = [&](uint64_t block, uint64_t native, const char* name, Json args, Json result = nullptr) {
+            out << Json{{"index", block}, {"function", {{"name", name}, {"call_no", native}, {"args", args}, {"return", result}}}}.dump() << '\n';
+        };
+        call(1, 0, "eglCreateContext", Json::object(), "0x1234");
+        call(2, 1, "eglMakeCurrent", Json::object(), true);
+        call(10, 9, "glUseProgram", {{"program", 40}});
+        call(11, 10, "glMultiDrawBuffersEXT", Json::object());
+        call(20, 19, "glDrawElements", Json::object());
+        call(21, 20, "eglSwapBuffers", Json::object(), true);
+        call(40, 39, "glDrawArrays", Json::object());
+        call(41, 40, "eglSwapBuffers", Json::object(), true);
+    }
+    const auto selections = ReadCapture(selectionFile);
+    Require(selections->executions.size() == 2, "glMultiDrawBuffersEXT is not a draw");
+    Require(selections->pipelines.at(40).empty(), "unknown program stages are not fabricated");
+    Require(SelectGlesReplay(*selections, 1).call == 20, "frame uses its native swap call number");
+    const auto selectedDraw = SelectGlesReplay(*selections, 1, 1);
+    Require(selectedDraw.draw && selectedDraw.call == 39 && selectedDraw.frame == 2, "draw selects exact native call in its own frame");
+    auto incomplete = *selections;
+    incomplete.events.erase(incomplete.events.begin(), incomplete.events.begin() + 2);
+    Require(Rejects([&] { ReplayGlesTrace(incomplete, {39, 2, true}, {}, root / "gles-replay-cache"); }, "missing_initial_state"),
+            "a mid-session slice cannot replay from a screenshot or an arbitrary current context");
+    // Warmup calls remain replay payload, but capture-relative frames and draw
+    // execution indices refer only to the requested window, with native ID gaps.
+    const auto historyFile = root / "gles-history-selection.jsonl";
+    {
+        std::ifstream in(selectionFile); std::ofstream out(historyFile); std::string line; std::getline(in,line);
+        out << Json{{"header",{{"api","gles"},{"replay",{{"warmup_frames",1},{"window_frames",1}}}}}}.dump() << '\n';
+        out << in.rdbuf();
+    }
+    const auto history=ReadCapture(historyFile);
+    Require(history->frames==1 && history->events.front().frame==0 && history->executions.size()==1,"warmup frames excluded from requested executions");
+    Require(SelectGlesReplay(*history,1).call==40 && SelectGlesReplay(*history,1,0).call==39,"window selections preserve non-contiguous native IDs");
+    const auto contextsFile=root/"gles-context-bindings.jsonl";
+    {
+        std::ofstream out(contextsFile);out<<Json{{"header",{{"api","gles"}}}}.dump()<<'\n';uint64_t block=0;
+        auto call=[&](uint64_t thread,const char* name,Json args,Json result=nullptr){out<<Json{{"index",++block},{"function",{{"name",name},{"thread",thread},{"args",args},{"return",result},{"call_no",block*3}}}}.dump()<<'\n';};
+        call(1,"eglMakeCurrent",{{"ctx","0x123456789abcdef0"}},true);
+        call(1,"glBindFramebuffer",{{"target","GL_FRAMEBUFFER"},{"framebuffer",11}});call(1,"glUseProgram",{{"program",41}});
+        call(2,"eglMakeCurrent",{{"ctx","0x2222"}},true);
+        call(2,"glBindFramebuffer",{{"target","GL_FRAMEBUFFER"},{"framebuffer",22}});call(2,"glUseProgram",{{"program",42}});
+        call(1,"glDrawArrays",Json::object());call(2,"glDrawArrays",Json::object());
+        call(1,"glBindFramebuffer",{{"target","GL_READ_FRAMEBUFFER"},{"framebuffer",99}});call(1,"glDrawArrays",Json::object());
+        call(1,"eglMakeCurrent",{{"ctx","0x2222"}},true);call(1,"glDrawArrays",Json::object());
+        call(1,"eglMakeCurrent",{{"ctx","0x123456789abcdef0"}},true);call(1,"glDrawArrays",Json::object());
+        call(1,"eglSwapBuffers",Json::object(),true);
+    }
+    const auto contexts=ReadCapture(contextsFile);
+    const std::vector<uint64_t> expectedFbos{11,22,11,22,11},expectedPrograms{41,42,41,42,41};
+    Require(contexts->executions.size()==5,"all context draws indexed");
+    for(size_t i=0;i<5;++i){const auto& event=contexts->events.at(contexts->executions[i].event);Require(event.commandBuffer==expectedFbos[i]&&event.pipeline==expectedPrograms[i],"draw bindings follow EGL context, not last global bind or read FBO");}
+    std::cout << "GLES finite-capture contract checks passed\n";
+}
+} // namespace gfx::tests

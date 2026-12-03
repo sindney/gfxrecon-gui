@@ -28,3 +28,7 @@
 [submodule "thirdparty/gfxreconstruct"]
 	path = thirdparty/gfxreconstruct
 	url = https://github.com/LunarG/gfxreconstruct.git
+[submodule "thirdparty/apitrace"]
+	path = thirdparty/apitrace
+	url = https://github.com/sindney/apitrace.git
+	branch = gfxrecon-android-14.0

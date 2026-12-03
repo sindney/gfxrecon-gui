@@ -33,8 +33,13 @@ std::string AndroidCommand(const std::vector<std::string>& words) {
     for (const auto& word : words) { if (!command.empty()) command += ' '; command += QuoteAndroidArgument(word); }
     return command;
 }
+std::chrono::milliseconds AndroidTransferTimeout(uint64_t bytes) {
+    constexpr uint64_t mib = 1024 * 1024;
+    return std::chrono::seconds(30 + std::min<uint64_t>(1770, bytes / mib + (bytes % mib != 0)));
+}
 ProcessResult AdbConnection::Run(std::vector<std::string> args, const std::filesystem::path& input,
-                                const std::filesystem::path& output, bool cleanup, std::chrono::milliseconds timeout) const {
+                                const std::filesystem::path& output, bool cleanup, std::chrono::milliseconds timeout,
+                                std::function<void(std::string_view)> onOutputLine) const {
     if (serial.empty()) throw std::runtime_error("Select an Android device first.");
     args.insert(args.begin(), {"-s", serial});
     ProcessRequest r{executable, std::move(args)};
@@ -42,6 +47,7 @@ ProcessResult AdbConnection::Run(std::vector<std::string> args, const std::files
     r.timeout = std::chrono::seconds(cleanup ? 5 : 30);
     if (!cleanup && timeout.count() > 0) r.timeout = timeout;
     r.stdinFile = input; r.stdoutFile = output;
+    r.onOutputLine = std::move(onOutputLine);
     return transport ? transport(r, cleanup ? nullptr : cancel) : RunProcess(r, cleanup ? nullptr : cancel);
 }
 ProcessResult AdbConnection::TryShell(const std::vector<std::string>& words, bool cleanup) const {
@@ -66,11 +72,11 @@ void AdbConnection::Put(const std::string& package, const std::filesystem::path&
             " && upload_checksum=$(sha256sum "+QuoteAndroidArgument(pending)+") && test \"${upload_checksum%% *}\" = "+QuoteAndroidArgument(digest)+
             "; then printf '%s' "+QuoteAndroidArgument(token)+" > "+QuoteAndroidArgument(ackPending)+
             "; else printf 'failed' > "+QuoteAndroidArgument(ackPending)+"; fi; mv "+QuoteAndroidArgument(ackPending)+" "+QuoteAndroidArgument(ack);
-        Checked(Run({"exec-in",AndroidCommand({"run-as",package,"sh","-c",receive})},source),operation);
+        Checked(Run({"exec-in",AndroidCommand({"run-as",package,"sh","-c",receive})},source,{},false,AndroidTransferTimeout(bytes)),operation);
         const auto publish="set -e; if test -f "+QuoteAndroidArgument(ack)+"; then upload_status=$(cat "+QuoteAndroidArgument(ack)+
             "); test \"$upload_status\" = "+QuoteAndroidArgument(token)+" || { echo 'Upload receiver failed' >&2; exit 1; }; mv "+
             QuoteAndroidArgument(pending)+" "+QuoteAndroidArgument(remote)+"; rm -f "+QuoteAndroidArgument(ack)+"; printf '%s' "+QuoteAndroidArgument(token)+"; fi";
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        const auto deadline=std::chrono::steady_clock::now()+AndroidTransferTimeout(bytes);
         while(std::chrono::steady_clock::now()<deadline){
             if(cancel&&cancel->load())throw std::runtime_error("Operation cancelled.");
             const auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now());
@@ -87,11 +93,22 @@ void AdbConnection::Put(const std::string& package, const std::filesystem::path&
         throw;
     }
 }
-void AdbConnection::Get(const std::string& package, const std::string& source, const std::filesystem::path& destination) const {
+void AdbConnection::Get(const std::string& package, const std::string& source, const std::filesystem::path& destination,
+                        uint64_t expectedBytes) const {
     auto temporary = destination; temporary += ".partial";
-    Checked(Run({"exec-out", AndroidCommand({"run-as", package, "cat", source})}, {}, temporary), "Artifact retrieval from " + serial);
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{temporary};
+    const auto timeout = AndroidTransferTimeout(expectedBytes);
+    const auto started = std::chrono::steady_clock::now();
+    LOGI("transfer") << "Retrieving " << expectedBytes << " expected bytes from " << serial << "; deadline " << timeout.count()/1000 << " s";
+    Checked(Run({"exec-out", AndroidCommand({"run-as", package, "cat", source})}, {}, temporary, false, timeout),
+            "Artifact retrieval from " + serial + " (" + std::to_string(expectedBytes) + " expected bytes, " +
+            std::to_string(timeout.count() / 1000) + " s deadline)");
     if (!std::filesystem::is_regular_file(temporary) || !std::filesystem::file_size(temporary))
         throw std::runtime_error("Android produced an empty artifact: " + source);
+    if (expectedBytes && std::filesystem::file_size(temporary) != expectedBytes)
+        throw std::runtime_error("Android artifact size mismatch: " + source);
+    LOGI("transfer") << "Retrieved " << std::filesystem::file_size(temporary) << " bytes in " <<
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count() << " ms";
     std::filesystem::rename(temporary, destination);
 }
 void AdbConnection::Stop(const std::string& package) const {

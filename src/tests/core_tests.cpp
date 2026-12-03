@@ -6,6 +6,7 @@
 #include "analysis/image_readback_layout.h"
 #include "analysis/image_subresources.h"
 #include "analysis/depth_sample.h"
+#include "platform/jdwp.h"
 #include "platform/process.h"
 #include "shaders/syntax.h"
 #include "shaders/interface.h"
@@ -14,6 +15,7 @@
 #include "shaders/decode.h"
 #include "replay/replay.h"
 #include "platform/android_display.h"
+#include "capture/gles_capture.h"
 #include "capture/capture.h"
 #include "core/artifacts.h"
 #include "core/image_io.h"
@@ -54,6 +56,8 @@ void BenchmarkIndex(const std::filesystem::path& root);
 void RunExportTests(const std::filesystem::path& root);
 void RunImageDecodeTests(const std::filesystem::path& root);
 void RunCliTests(const std::filesystem::path& root);
+void RunGlesTests(const std::filesystem::path& root);
+void RunGlesFakeDeviceTests(const std::filesystem::path& root);
 void RunReplayCliTests(const std::filesystem::path& root);
 void GpuMeasurementTests(const std::filesystem::path& root);
 void MeasurementTelemetryTests();
@@ -496,6 +500,52 @@ int main(int argc, char** argv) {
     if (argc > 1 && (std::string(argv[1]) == "--screenshots" || std::string(argv[1]) == "--quit-after-frame") && std::getenv("GFXRECON_GUI_TEST_SLOW_REPLAY")) {
         std::this_thread::sleep_for(std::chrono::seconds(8)); return 1;
     }
+    // Optional trailing arguments: --gles-acceptance-capture SERIAL PKG LAUNCH OUT TOOLS [key=value...]
+    // keys: frames, timeout_s, duration_ms, max_bytes, cancel_after_ms, agent (override path)
+    if (argc >= 7 && std::string(argv[1]) == "--gles-acceptance-capture") {
+        try {
+            std::ifstream input(std::filesystem::u8path(argv[6]));
+            const auto tools = gfx::Json::parse(input).get<std::map<std::string, std::string>>();
+            gfx::GlesCaptureOptions options;
+            options.enabled = true; // Explicit local acceptance harness, not the public CLI gate.
+            options.serial = argv[2]; options.package = argv[3];
+            if (std::string(argv[4]) == "preconfigured-launcher") {
+                // The test operator has already configured the target app's launch options.
+                options.launchHook = "monkey -p " + options.package + " -c android.intent.category.LAUNCHER 1";
+                options.launchHookReplacesStart = true;
+            } else {
+                options.launchHook = argv[4];
+            }
+            options.agent = std::filesystem::u8path(tools.at("gles_agent"));
+            options.validator = std::filesystem::u8path(tools.at("apitrace"));
+            options.output = std::filesystem::u8path(argv[5]);
+            options.progress = [](const std::string& text) { std::cerr << text << '\n'; };
+            std::atomic_bool cancel{false};
+            std::thread canceller;
+            for (int i = 7; i < argc; ++i) {
+                const std::string item = argv[i];
+                const auto eq = item.find('=');
+                if (eq == std::string::npos) throw std::runtime_error("Expected key=value, got " + item);
+                const auto key = item.substr(0, eq), value = item.substr(eq + 1);
+                if (key == "frames") options.frames = std::stoull(value);
+                else if (key == "timeout_s") options.timeout = std::chrono::seconds(std::stoul(value));
+                else if (key == "duration_ms") options.durationMs = std::stoull(value);
+                else if (key == "max_bytes") options.byteLimit = std::stoull(value);
+                else if (key == "agent") options.agent = std::filesystem::u8path(value);
+                else if (key == "cancel_after_ms") {
+                    canceller = std::thread([&cancel, ms = std::stoul(value)] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(ms)); cancel = true; });
+                } else throw std::runtime_error("Unknown acceptance option " + key);
+            }
+            struct Join { std::thread& t; ~Join() { if (t.joinable()) t.join(); } } join{canceller};
+            const auto result = gfx::CaptureAndroidGles({tools.at("adb"), options.serial, &cancel}, options);
+            std::cout << gfx::Json{{"job_id", result.jobId}, {"trace", result.trace.u8string()},
+                {"manifest", result.manifest.u8string()}, {"diagnostics", result.diagnostics.u8string()},
+                {"bytes", result.bytes}, {"calls", result.calls}, {"frames", result.frames},
+                {"restored", result.restored}}.dump(2) << '\n';
+            return 0;
+        } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    }
     if(argc==9&&std::string(argv[1])=="--inspect-draw"){
         try{
             const auto capture=gfx::ReadCapture(std::filesystem::u8path(argv[3]));const auto block=std::stoull(argv[7]);size_t selected=0;bool found=false;
@@ -657,10 +707,16 @@ int main(int argc, char** argv) {
             gfx::tests::ImageDisplayOutlineTests(dir);
             std::filesystem::remove(dir); std::cout << "Image display and outline checks passed\n"; return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--gles-tests") {
+            gfx::tests::RunGlesTests(dir);
+            gfx::tests::RunGlesFakeDeviceTests(dir);
+            std::filesystem::remove_all(dir); std::cout << "GLES finite-capture checks passed\n"; return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--replay-cli-tests") {
             gfx::tests::RunCliTests(dir);
+            gfx::tests::RunGlesTests(dir);
             gfx::tests::RunReplayCliTests(dir);
-            std::filesystem::remove(dir); std::cout << "CLI and replay CLI checks passed\n"; return 0;
+            std::filesystem::remove_all(dir); std::cout << "CLI and replay CLI checks passed\n"; return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--relation-benchmark") {
             std::cout << gfx::tests::RelationBenchmark(dir, argc > 2 ? std::stoull(argv[2]) : 100000).dump(2) << '\n';
@@ -727,6 +783,8 @@ int main(int argc, char** argv) {
         gfx::tests::ImageDisplayTests(dir);
         gfx::tests::ImageDisplayOutlineTests(dir);
         gfx::tests::RunCliTests(dir);
+        gfx::tests::RunGlesTests(dir);
+        gfx::tests::RunGlesFakeDeviceTests(dir);
         gfx::tests::GpuMeasurementTests(dir);
         gfx::tests::MeasurementTelemetryTests();
         gfx::tests::PerfSessionTests(dir);
@@ -737,7 +795,7 @@ int main(int argc, char** argv) {
         gfx::tests::RelationQueryTests(dir);
         gfx::tests::RelationCliTests(dir);
         gfx::tests::RunReplayCliTests(dir);
-        std::filesystem::remove(dir / "fixture.jsonl"); std::filesystem::remove(dir);
+        std::filesystem::remove(dir / "fixture.jsonl"); std::filesystem::remove_all(dir);
         std::cout << "Core checks passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

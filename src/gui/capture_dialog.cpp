@@ -118,10 +118,17 @@ void Workspace::DrawCapture(){
     ImGui::TextUnformatted("Device");ImGui::SameLine(fieldX);DrawCaptureDevice();
     ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
     if(captureMode_==0){
+        ImGui::TextUnformatted("API");ImGui::SameLine(fieldX);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize()*14);
+        if(ImGui::Combo("##capture-api",&captureApi_,"Vulkan (GFXReconstruct)\0OpenGL ES (apitrace)\0")){
+            captureSetupReady_=false;captureError_.clear();
+            if(captureApi_==1&&captureStyle_==1)captureStyle_=0;
+        }
+        Tip("Graphics API backend. Vulkan uses the GFXReconstruct layer; OpenGL ES uses the native JDWP/apitrace agent.");
         ImGui::TextUnformatted("App");ImGui::SameLine(fieldX);
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-ImGui::GetFrameHeight()-ImGui::GetStyle().ItemSpacing.x);
         if(ImGui::InputTextWithHint("##capture-package","com.example.game",&capturePackage_)){captureSetupReady_=false;captureArguments_.clear();captureError_.clear();}
-        Tip("Android package to launch. Use a debuggable app running Vulkan. Launch restarts it once; later captures keep it running.");
+        Tip("Android package to launch. Use a debuggable app running Vulkan or OpenGL ES. Launch restarts it once; later captures keep it running.");
         ImGui::SameLine();ImGui::BeginDisabled(!deviceInfo_);
         if(ImGui::BeginCombo("##capture-apps",nullptr,ImGuiComboFlags_NoPreview)){
             for(const auto& package:deviceInfo_->packages)if(ImGui::Selectable(package.c_str(),capturePackage_==package)){capturePackage_=package;captureArguments_.clear();captureSetupReady_=false;captureError_.clear();}
@@ -135,10 +142,44 @@ void Workspace::DrawCapture(){
         if(ImGui::Button("Browse..."))if(const auto path=tpl::OpenFileDialog("Vulkan executable","exe"))captureExecutable_=*path;
     }
     ImGui::TextUnformatted("Timing");ImGui::SameLine(fieldX);
-    ImGui::SetNextItemWidth(ImGui::GetFontSize()*10);ImGui::Combo("##capture-timing",&captureStyle_,"N frames\0Manual\0Scheduled\0");
-    Tip("N frames: repeated bursts after launch. Manual: record until End session. Scheduled: record a startup frame range and close the launched app afterward.");
-    if(captureStyle_==0){ImGui::SameLine();ImGui::TextUnformatted("Frames");ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*5);ImGui::InputInt("##capture-frames",&captureLength_);Tip("Frames per capture, fixed when Launch is clicked. Choose Manual to record until End session.");}
-    if(captureStyle_==2){ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*7);ImGui::InputText("Frame range",&captureFrames_);Tip("Ascending 1-based frame ranges, such as 1-3 or 10,20-25.");}
+    ImGui::SetNextItemWidth(ImGui::GetFontSize()*10);
+    if(captureMode_==0&&captureApi_==1){
+        int glesTiming=captureStyle_==2?1:0;
+        if(ImGui::Combo("##capture-timing",&glesTiming,"N frames (on-demand)\0Scheduled (launch)\0"))captureStyle_=glesTiming==1?2:0;
+    }else ImGui::Combo("##capture-timing",&captureStyle_,"N frames\0Manual\0Scheduled\0");
+    Tip("N frames: repeated bursts after launch. Manual: record until End session (Vulkan). Scheduled: record at launch and close the app afterward.");
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(Busy()||(CaptureTargetLocked()&&!glesSession_));
+    if(captureStyle_==0||(captureMode_==0&&captureApi_==1&&captureStyle_==2)){ImGui::SameLine();ImGui::TextUnformatted("Frames");ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*5);ImGui::InputInt("##capture-frames",&captureLength_);Tip("Frames per capture.");}
+    ImGui::EndDisabled();
+    if (captureMode_ == 0 && captureApi_ == 1) {
+        if (ImGui::CollapsingHeader("Advanced capture options")) {
+            ImGui::BeginDisabled(Busy() || CaptureTargetLocked());
+            ImGui::Checkbox("Retain GLSL shader sources", &glesRetainShaderSources_);
+            Tip("Asks compatible apps to submit GLSL by advertising program-binary caching as unavailable before startup. This can increase shader compilation time.");
+            if (captureStyle_ != 2) {
+                ImGui::Checkbox("Replayable capture (full startup history)", &glesFullHistory_);
+                Tip("Records startup and gameplay for replay. This increases recording overhead and can create large trace files.");
+                ImGui::BeginDisabled(!glesFullHistory_);
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+                ImGui::InputInt("Trace disk limit (MiB)", &glesHistoryMiB_);
+                Tip("Compressed trace size on the device. Android replay has a 4 GiB input budget shared by the trace and runner.");
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7);
+                ImGui::InputInt("Time from launch (seconds)", &glesHistorySeconds_);
+                Tip("Elapsed recording time from launch, including time spent reaching the scene.");
+                glesHistoryMiB_ = std::clamp(glesHistoryMiB_, 64, 4096);
+                glesHistorySeconds_ = std::clamp(glesHistorySeconds_, 10, 1800);
+                ImGui::EndDisabled();
+            }
+            ImGui::EndDisabled();
+        }
+        if (captureStyle_ != 2)
+            ImGui::TextWrapped("%s", glesFullHistory_
+                ? "Replayable capture records startup history. Capture once per launch."
+                : "Browse-only mode records repeatable windows for call inspection.");
+    }
+    ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
+    if(captureStyle_==2&&!(captureMode_==0&&captureApi_==1)){ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*7);ImGui::InputText("Frame range",&captureFrames_);Tip("Ascending 1-based frame ranges, such as 1-3 or 10,20-25.");}
     ImGui::TextUnformatted("Arguments");ImGui::SameLine(fieldX);ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##capture-arguments",captureMode_==0?&captureArguments_:&windowsArguments_);Tip("Optional launch arguments. Leave empty for the app's defaults.");
     if(captureMode_==1){ImGui::TextUnformatted("Directory");ImGui::SameLine(fieldX);ImGui::SetNextItemWidth(-1);ImGui::InputText("##capture-directory",&captureWorkingDirectory_);Tip("Working directory for the launched executable.");}
@@ -156,10 +197,14 @@ void Workspace::DrawLiveCapture(){
     const bool lengthValid=captureStyle_!=0||(captureLength_>=1&&captureLength_<=1000000);
     ImGui::BeginDisabled(Busy()||active||pending||captureInProgress_||!hasTarget||!lengthValid||HasUnsavedEdits());
     if(ImGui::Button("Launch"))CheckCaptureSetup(true);
-    ImGui::EndDisabled();Tip("Check setup and launch with tracking armed. No frames are recorded until Capture, except in Scheduled mode.\nFinish conflicting work and select a valid target first. An ended session can be launched again.");
-    ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed);
-    if(ImGui::Button("Capture")&&liveCapture_)liveCapture_->Capture();
+    ImGui::EndDisabled();
+    const bool recordsGlesHistory = captureMode_ == 0 && captureApi_ == 1 && captureStyle_ != 2 && glesFullHistory_;
+    Tip(recordsGlesHistory ? "Check setup and launch the app. Startup history starts recording immediately. Use Capture after reaching the scene."
+                          : "Check setup and launch with tracking armed. Recording starts at Capture or at launch in Scheduled mode.");
+    ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed||(glesSession_&&glesHistoryConsumed_));
+    if(ImGui::Button("Capture")){if(glesSession_)TriggerGlesCaptureGui();else if(liveCapture_)liveCapture_->Capture();}
     ImGui::EndDisabled();Tip("Record the chosen frame count, or start manual recording. Available once the app is armed; it becomes available again after retrieval.");
+    if(glesSession_&&glesHistoryConsumed_)ImGui::TextWrapped("Replayable capture saved. End this session and launch again for the next capture.");
     ImGui::SameLine();ImGui::BeginDisabled((state&&state->endingSession)||(!active&&(!state||!state->gameRunning)));
     if(ImGui::Button("End session"))ImGui::OpenPopup("End session");
     ImGui::EndDisabled();Tip("Finish any recording, end capture monitoring and restore settings. Choose whether to close the app or leave it running.");
@@ -188,12 +233,20 @@ void Workspace::DrawLiveCapture(){
         ImGui::SetNextWindowSize(ImVec2(std::min(ImGui::GetFontSize()*28,ImGui::GetMainViewport()->WorkSize.x*.9f),0),ImGuiCond_Appearing);
         bool open=true;
         if(ImGui::BeginPopupModal("End session",&open,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoDocking)){
-            ImGui::TextWrapped("Close the app when ending this session?");
-            if(ImGui::Button("Yes",ImVec2(ImGui::GetFontSize()*4,0))){if(liveCapture_)liveCapture_->End(true);ImGui::CloseCurrentPopup();}
-            Tip("End the session and close its launched app.");
-            ImGui::SameLine();
-            if(ImGui::Button("No",ImVec2(ImGui::GetFontSize()*4,0))){if(liveCapture_)liveCapture_->End(false);ImGui::CloseCurrentPopup();}
-            Tip("End the session and keep its app running.");ImGui::SetItemDefaultFocus();
+            if (glesSession_) {
+                ImGui::TextWrapped("Ending a GLES session closes the app to release the injected agent and its files.");
+                ImGui::BeginDisabled(Busy());
+                if (ImGui::Button("End session and close app")) { EndGlesCaptureGui(true); ImGui::CloseCurrentPopup(); }
+                ImGui::EndDisabled(); ImGui::SameLine();
+                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            } else {
+                ImGui::TextWrapped("Close the app when ending this session?");
+                if(ImGui::Button("Yes",ImVec2(ImGui::GetFontSize()*4,0))){if(liveCapture_)liveCapture_->End(true);ImGui::CloseCurrentPopup();}
+                Tip("End the session and close its launched app.");
+                ImGui::SameLine();
+                if(ImGui::Button("No",ImVec2(ImGui::GetFontSize()*4,0))){if(liveCapture_)liveCapture_->End(false);ImGui::CloseCurrentPopup();}
+                Tip("End the session and keep its app running.");ImGui::SetItemDefaultFocus();
+            }
             ImGui::EndPopup();
         }
     }

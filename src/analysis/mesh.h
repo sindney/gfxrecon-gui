@@ -24,6 +24,8 @@ struct MeshData {
     uint32_t width = 0, height = 0;
     std::vector<uint32_t> vertexIds, primitiveIndices;
     std::vector<MeshAttribute> attributes;
+    std::vector<MeshPosition> postPositions;
+    bool glesClipSpace = false;
     std::vector<MeshUniform> uniforms;
     std::vector<uint32_t> shaderInputs;
     uint32_t primitiveSize = 3, idLocation = 15;
@@ -34,4 +36,5 @@ MeshData ReadMeshData(const Capture& capture, size_t execution, const std::files
                       const std::filesystem::path& vertexBinary, uint32_t instance = 0, const std::atomic_bool* cancel = nullptr);
 std::vector<uint32_t> BuildMeshPrimitives(uint32_t topology, const std::vector<uint32_t>& segmentSizes, uint32_t& primitiveSize);
 MeshPosition DecodeMeshAttribute(const std::vector<uint8_t>& bytes, size_t offset, uint32_t format);
+MeshData ReadGlesMeshData(const Json& pipeline,const std::filesystem::path& directory,uint32_t instance=0);
 } // namespace gfx

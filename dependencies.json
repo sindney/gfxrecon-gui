@@ -157,5 +157,43 @@
     "lz4_revision": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
     "integrity": "Leading uncompressed byte count, payload byte count, and XXH64 content checksum; LZ4 block/frame checksums",
     "license_file": "licenses/LZ4.txt"
+  },
+  "android_gles_capture": {
+    "backend": "apitrace",
+    "api": "gles",
+    "serializer_version": "apitrace-14.0",
+    "source_revision": "a15b1ea5d0b9813f9d1e51f5215f46fef54b5671",
+    "source_tag": "14.0",
+    "source_url": "https://github.com/sindney/apitrace.git",
+    "android_build": "scripts/build_gles_agent.py",
+    "host_window_index": {
+      "protocol": 1,
+      "build": "scripts/build_gles_index.py",
+      "source": "thirdparty/apitrace-android/tools/gfx_gles_window_index.cpp",
+      "scope": "One binary startup scan and full decoding only of the requested frame window; original replay trace remains intact"
+    },
+    "generator": "thirdparty/apitrace-android/tools/generate_gles_agent.py",
+    "ndk": "r26 (26.3.11579264)",
+    "abi": "arm64-v8a",
+    "android_min_sdk": 29,
+    "static_cxx_runtime": true,
+    "agent_schema": 1,
+    "trace_version": 6,
+    "host_validator": {
+      "version": "apitrace info 14.0 (pinned)",
+      "binary_sha256": "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46",
+      "command": "info --dump-frames"
+    },
+    "hook_library": {
+      "project": "iqiyi/xHook",
+      "version": "1.1.12",
+      "license": "MIT",
+      "license_file": "thirdparty/apitrace-android/licenses/XHOOK-LICENSE.txt"
+    },
+    "license": "MIT",
+    "license_file": "thirdparty/apitrace-android/licenses/APITRACE-LICENSE.txt",
+    "source_branch": "gfxrecon-android-14.0",
+    "upstream_revision": "18cfd388ac47a9e00978b34d6c20341f3e2cdb56",
+    "source_submodule": "thirdparty/apitrace"
   }
 }

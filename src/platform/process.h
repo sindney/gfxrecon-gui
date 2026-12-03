@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <string_view>
 
 namespace gfx {
 struct ProcessRequest {
@@ -22,6 +24,9 @@ struct ProcessRequest {
     // cancellable, but its child services may outlive the client/job. Ordinary
     // compiler/replay/test requests retain whole-tree cleanup by default.
     bool allowChildServices = false;
+    // Optional progress callback for bounded lines from the captured output pipe.
+    // It may run on the pipe reader thread and completes before RunProcess returns.
+    std::function<void(std::string_view)> onOutputLine;
 };
 struct ProcessResult {
     int exitCode = -1;

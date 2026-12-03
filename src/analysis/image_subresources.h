@@ -6,6 +6,7 @@ inline std::string ImageBindingKey(const Json& metadata) {
     Json key=Json::array();
     for(const auto* name:{"category","stage","set","binding","arrayIndex","location","imageId","aspect","arrayLayer","depth"})
         key.push_back(metadata.value(name,Json{}));
+    if(metadata.value("api",std::string{})=="gles")for(const auto* name:{"textureTarget","cubeFace"})key.push_back(metadata.value(name,Json{}));
     return key.dump();
 }
 inline void EnrichImageMetadata(const Capture& capture,Json& metadata) {
@@ -32,7 +33,9 @@ inline std::vector<const ResourceArtifact*> ImageBindingRepresentatives(const st
     std::map<std::string,const ResourceArtifact*> grouped;
     for(const auto& asset:resources){
         if(!asset.metadata.contains("imageId"))continue;
-        auto& entry=grouped[ImageBindingKey(asset.metadata)];
+        auto binding=asset.metadata;
+        if(binding.value("api",std::string{})=="gles"){binding["arrayLayer"]=0;binding["cubeFace"]=0;binding["depth"]=0;}
+        auto& entry=grouped[ImageBindingKey(binding)];
         if(!entry||asset.metadata.value("mipLevel",0u)<entry->metadata.value("mipLevel",0u))entry=&asset;
     }
     std::vector<const ResourceArtifact*> result;for(const auto& item:grouped)result.push_back(item.second);return result;

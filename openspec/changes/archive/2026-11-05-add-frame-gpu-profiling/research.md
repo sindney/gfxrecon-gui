@@ -4,7 +4,7 @@ Probe date: 2026-11-02. The initial probe was capability discovery only. A later
 
 ## Device and timestamps
 
-- Connected model `2512BPNDAC`, Android 16/API 36, SoC `SM8850`, GPU Adreno 840 (`Adreno840v2` in sysfs).
+- Android 16/API 36, SoC `SM8850`, GPU Adreno 840 (`Adreno840v2` in sysfs).
 - System Vulkan probe: 48 timestamp valid bits on all reported queue families, `timestampPeriod` approximately 52.08333 ns, graphics/compute timestamp support true, EXT/KHR calibrated timestamps advertised.
 - `VK_KHR_performance_query` is absent from the system-driver extension list.
 - A selectable Qualcomm pre-release GPU driver package is installed. These system probe results are preliminary; actual replay-process properties must be captured before measurements.

@@ -17,7 +17,7 @@ void Workspace::SelectFrame(uint32_t frame, bool render) {
         }
         hasComparison_ = false; image_.Release();
     }
-    if (render && capture_->source.extension() == ".gfxr") {
+    if (render && (capture_->source.extension() == ".gfxr" || capture_->source.extension() == ".trace")) {
         imageView_=0;resourceMode_=0;imageTab_=-1;imageTabRequest_=true;pendingDraw_=false;
         focusImage_ = true; previewPaused_ = false;
         pendingFrame_ = frame; failedFrames_.erase(frame);
@@ -36,10 +36,20 @@ void Workspace::ScheduleFrameReplay() {
     if (pendingDraw_) {
         if (std::chrono::steady_clock::now() - drawRequestedAt_ < std::chrono::milliseconds(160)) return;
         pendingDraw_ = false; pendingFrame_ = 0;
-        ReplayFrame(true, false, 0, false, false, true,true);
+        if (capture_ && capture_->IsGles()) ReplayGlesFrame(0, selectedExecution_);
+        else ReplayFrame(true, false, 0, false, false, true,true);
         autoReplayRunning_ = Busy(); currentReplayFrame_ = 0; return;
     }
-    if (previewPaused_ || !capture_ || capture_->source.extension() != ".gfxr") return;
+    if (previewPaused_ || !capture_) return;
+    if (capture_->source.extension() == ".trace") {
+        uint32_t frame = pendingFrame_;
+        pendingFrame_ = 0;
+        if (!frame) return;
+        ReplayGlesFrame(frame);
+        autoReplayRunning_ = Busy(); currentReplayFrame_ = frame;
+        return;
+    }
+    if (capture_->source.extension() != ".gfxr") return;
     const bool android = replayMode_ == ReplayMode::Android || (replayMode_ == ReplayMode::Automatic && capture_->android);
     if (!ToolAvailable(android ? "adb" : "replay")) { pendingFrame_ = 0; return; }
     uint32_t frame = pendingFrame_;
@@ -49,6 +59,13 @@ void Workspace::ScheduleFrameReplay() {
     autoReplayRunning_ = Busy(); currentReplayFrame_ = frame;
 }
 void Workspace::DrawFrameActions(uint32_t frame) {
+    if (capture_ && capture_->source.extension() == ".trace") {
+        ImGui::BeginDisabled(Busy() && !autoReplayRunning_);
+        if (ImGui::MenuItem("Render frame")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayGlesFrame(frame); }
+        ImGui::EndDisabled();
+        if (ImGui::MenuItem("Cancel current operation", nullptr, false, Busy())) CancelJob();
+        return;
+    }
     const bool android = replayMode_ == ReplayMode::Android || (replayMode_ == ReplayMode::Automatic && capture_->android);
     ImGui::BeginDisabled((Busy() && !autoReplayRunning_) || capture_->source.extension() != ".gfxr" || !ToolAvailable(android ? "adb" : "replay"));
     if (ImGui::MenuItem("Render frame")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayFrame(false, false, frame); }

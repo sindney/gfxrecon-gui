@@ -70,6 +70,17 @@ void RunCacheTests(const std::filesystem::path& root) {
     std::atomic_bool cancel{true}; failed = false;
     try { OpenCachedCapture(source, cache, "a", builder, &cancel); } catch (...) { failed = true; }
     Require(failed, "Cancelled cache operation continued");
+    // Sharing the verified digest with a converter must retain the full
+    // post-conversion guard, even for same-size writes with restored mtime.
+    const auto verified=Sha256File(source);const auto sourceTime=std::filesystem::last_write_time(source);bool receiptSeen=false,mutationRejected=false;
+    try {
+        OpenCachedCapture(source,cache,"d",[&](const std::filesystem::path& stage,const std::string& digest){
+            receiptSeen=digest==verified;std::filesystem::copy_file(source,stage/"capture.jsonl");auto capture=ReadCapture(stage/"capture.jsonl");
+            Text(source,Fixture(5));std::filesystem::last_write_time(source,sourceTime);return capture;
+        });
+    }catch(const std::exception& error){mutationRejected=std::string(error.what()).find("Capture changed")!=std::string::npos;}
+    Require(receiptSeen&&mutationRejected,"Converter digest reuse bypassed same-size mutation detection");
+    Require(!OpenCachedCapture(source,cache,"d",builder).hit,"A source mutation published a reusable index");
     Require(std::filesystem::weakly_canonical(cache).parent_path() == std::filesystem::weakly_canonical(root), "Test cleanup escaped its temporary root");
     std::filesystem::remove_all(cache); std::filesystem::remove(source); std::filesystem::remove(abc);
 }
