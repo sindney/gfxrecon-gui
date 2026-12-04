@@ -5,12 +5,19 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
 
 namespace gfx {
 using Json = nlohmann::json;
+struct DrawCounts {
+    uint64_t elements = 0;
+    std::optional<uint64_t> triangles;
+    uint32_t instances = 1;
+    bool indexed = false;
+};
 struct Event {
     uint64_t block = 0;
     uint64_t offset = 0;
@@ -23,6 +30,7 @@ struct Event {
     std::string label;
     std::shared_ptr<const Json> state;
     std::vector<uint64_t> objects;
+    std::optional<DrawCounts> drawCounts;
 };
 struct ShaderStage {
     uint64_t module = 0;

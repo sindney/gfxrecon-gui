@@ -473,6 +473,7 @@ private:
     std::chrono::steady_clock::time_point drawRequestedAt_;
     int displayedDraw_ = -1;
     int drawVisualization_=0,selectedSubdraw_=-1;
+    int preferredGlesVisualization_=0;
     Json indirectParameters_;
     std::map<int,std::vector<ResourceArtifact>> diagnosticResources_;
     std::map<int,std::string> diagnosticErrors_;

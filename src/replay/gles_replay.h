@@ -23,6 +23,7 @@ struct GlesReplayResult {
     Json subdraws = Json::object();
     Json checkpointAudit = Json::object();
     Json programCache = Json::object();
+    std::string diagnosticUnavailable;
 };
 struct GlesReplayOptions {
     bool profile = false, benchmark = false, singleThread = false, fresh = false, valuePool = true, packedArrays = true;
@@ -33,6 +34,7 @@ struct GlesReplayOptions {
     int subdraw = -1;
     bool stageProbe = false;
     int diagnostic = 0;
+    bool allowDiagnosticFallback = false;
     std::string uvVarying;
     bool checkpointAudit = false;
     bool programCache = true, preparePrograms = false, warmOnOpen = false;

@@ -392,7 +392,7 @@ void Workspace::Poll() {
             perfCapabilities_ = Json(); perfResult_ = Json(); perfValidationError_.clear(); perfPlotCache_.clear();
             panelStatuses_["Perf"] = {PanelState::Inactive, "Capture changed; probe GPU performance capabilities."};
             session_ = result.session;
-            selectedEvent_ = 0; frame_ = 1; inspectedPipeline_ = 0;drawVisualization_=0;
+            selectedEvent_ = 0; frame_ = 1; inspectedPipeline_ = 0;drawVisualization_=0;preferredGlesVisualization_=0;
             displayedDraw_ = -1; pendingDraw_ = false;
             imageView_=0;InvalidateDrawResources();validationReport_=Json();
             shaderDocuments_.clear();executionStatuses_.clear();
@@ -471,7 +471,7 @@ void Workspace::Poll() {
                 if(glesDiagnosticScope_!=result.glesScope){diagnosticResources_.clear();glesDiagnosticImages_.clear();glesDiagnosticReports_.clear();glesOriginalState_=Json::object();glesDiagnosticScope_=result.glesScope;}
                 if(result.glesMode==0||glesOriginalState_.empty()){glesOriginalState_=result.glesState;glesOriginalState_.erase("diagnostic");}
                 diagnosticResources_[result.glesMode]=result.resources;glesDiagnosticImages_[result.glesMode]=result.replayImage;
-                glesDisplayedMode_=result.glesMode;
+                drawVisualization_=glesDisplayedMode_=result.glesMode;
                 if(result.glesState.contains("diagnostic"))glesDiagnosticReports_[result.glesMode]=result.glesState.at("diagnostic");
                 diagnosticSubdraw_=result.glesSubdraw;
                 mesh_.Release();meshGeneration_=meshRequestGeneration_=0;
@@ -660,7 +660,8 @@ void Workspace::SelectExecution(size_t index, bool preview) {
     revealPipeline_=true;
     if (preview && capture_->IsGles()) {
         image_.Release(); InvalidateDrawResources();
-        imageView_=0;drawVisualization_=0; pendingFrame_=0; previewPaused_=false;
+        drawVisualization_ = capture_->events[selectedEvent_].name.find("Draw") != std::string::npos ? preferredGlesVisualization_ : 0;
+        imageView_=0;pendingFrame_=0;previewPaused_=false;
         pendingDraw_=true; drawRequestedAt_=std::chrono::steady_clock::now();
         executionStatuses_[index]={PanelState::Running,"Queued genuine GLES draw replay"};
         return;
@@ -676,8 +677,9 @@ void Workspace::SelectExecution(size_t index, bool preview) {
 void Workspace::SetDrawVisualization(int mode,int subdraw){
     if(!capture_||selectedExecution_<0||mode<0||mode>5||subdraw< -1)return;
     if(capture_->IsGles()){
-        if(selectedSubdraw_==subdraw&&drawVisualization_==mode)return;
+        if(selectedSubdraw_==subdraw&&drawVisualization_==mode){preferredGlesVisualization_=mode;return;}
         if(mode){const auto capability=glesState_.value("diagnostic_capabilities",Json::object());const auto modes=capability.value("modes",Json::array());if(std::find(modes.begin(),modes.end(),Json(mode))==modes.end()){ReportProblem("GLES diagnostic unavailable",mode==4?capability.value("uv_unavailable",capability.value("unavailable",std::string("UV metadata unavailable"))):capability.value("unavailable",std::string("Replay this draw to read its diagnostic support")),"gles-diagnostic");return;}}
+        if (drawVisualization_ != mode) preferredGlesVisualization_ = mode;
         if(imageTab_>=0&&imageTab_<int(imageTabs_.size()))pendingImageSelection_=imageTabs_[imageTab_].metadata;
         const bool sameSubdraw=selectedSubdraw_==subdraw;if(Busy())cancel_=true;selectedSubdraw_=subdraw;drawVisualization_=mode;++selectionGeneration_;
         if(sameSubdraw&&glesDiagnosticImages_.count(mode)&&diagnosticResources_.count(mode)){
@@ -921,6 +923,7 @@ void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Jso
             if (deviceReplay) {
                 const auto target = ResolveReplayTarget(ReplayMode::Android, true, serial, tools.at("adb"), &cancel_);
                 auto options=replaySettings;options.shaderOverride=effective;options.meshInstance=meshInstance;options.postVs=postVs;options.subdraw=execution>=0?subdraw:-1;options.diagnostic=diagnostic;
+                options.allowDiagnosticFallback=true;
                 return ReplayGlesTraceAndroid(*capture, selected, {tools.at("adb"), target.serial, &cancel_},
                     capture->header.value("replay_package", std::string{}), std::filesystem::u8path(tools.at("gles_retrace")), sessionsDir_.parent_path() / "replay-cache",options);
             }
@@ -931,7 +934,8 @@ void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Jso
         r.selectionGeneration = generation;
         r.glesPostVs = postVs;
         r.glesShaderApplied=applied;
-        r.glesMode=diagnostic;r.glesSubdraw=subdraw;r.glesScope=displayScope;
+        r.glesMode=deviceReplay&&!postVs&&replay.diagnosticUnavailable.empty()?diagnostic:0;
+        r.glesSubdraw=subdraw;r.glesScope=displayScope;
         if(!applied.empty()){r.glesShaderRequestKey=requestKey;r.glesShaderRequest=effective;}
         r.replayResult = true; r.replayFrame = selected.frame; r.replayImage = replay.image;
         r.replayTarget = std::string(deviceReplay ? "Owned Android EGL replay / call " : "Local glretrace / call ") + std::to_string(selected.call);
@@ -944,6 +948,8 @@ void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Jso
         }
         if (replay.timings.contains("state_cache_fallback"))
             r.message += " Replayed startup history (" + replay.timings.at("state_cache_fallback").get<std::string>() + ").";
+        if (!replay.diagnosticUnavailable.empty())
+            r.message += " Showing Original. " + replay.diagnosticUnavailable;
         if(selected.draw&&subdraw>=0){r.message+=" Subdraw "+std::to_string(subdraw)+" (preceding commands preserved).";r.replayTarget+=" / subdraw "+std::to_string(subdraw);}
         // Do not label a selected-draw output as the completed frame thumbnail.
         if (selected.draw) {

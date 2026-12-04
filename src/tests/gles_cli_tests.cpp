@@ -2,6 +2,7 @@
 #include "capture/gles_capture.h"
 #include "replay/gles_replay.h"
 #include "analysis/import.h"
+#include "analysis/index.h"
 #include "analysis/mesh.h"
 #include "analysis/image_subresources.h"
 #include "core/gles_capability.h"
@@ -344,6 +345,40 @@ void RunGlesTests(const std::filesystem::path& root) {
     const auto history=ReadCapture(historyFile);
     Require(history->frames==1 && history->events.front().frame==0 && history->executions.size()==1,"warmup frames excluded from requested executions");
     Require(SelectGlesReplay(*history,1).call==40 && SelectGlesReplay(*history,1,0).call==39,"window selections preserve non-contiguous native IDs");
+    const auto countsFile = root / "gles-draw-counts.jsonl";
+    {
+        std::ofstream out(countsFile);
+        out << Json{{"header", {{"api", "gles"}}}}.dump() << '\n';
+        uint64_t block = 0;
+        const auto call = [&](const char* name, Json args) {
+            out << Json{{"index", ++block}, {"function", {{"name", name}, {"args", args}, {"call_no", block}}}}.dump() << '\n';
+        };
+        call("glDrawElementsInstanced", {{"mode", "GL_TRIANGLES"}, {"count", 7}, {"instancecount", 3}});
+        call("glDrawArrays", {{"mode", "0x0005"}, {"count", 7}});
+        call("glMultiDrawElementsEXT", {{"mode", 4}, {"count", "{5, 5}"}, {"drawcount", 2}});
+        call("glMultiDrawArraysEXT", {{"mode", "GL_TRIANGLE_FAN"}, {"count", "&5"}, {"drawcount", 1}});
+        call("glDrawElements", {{"mode", "GL_LINES"}, {"count", 6}});
+        call("glDrawElementsIndirect", {{"mode", "GL_TRIANGLES"}, {"indirect", "0x0"}});
+        call("glDrawArrays", {{"mode", "GL_TRIANGLES"}, {"count", -3}});
+    }
+    const auto frameCounts = ReadCapture(countsFile);
+    const auto& draws = frameCounts->events;
+    Require(draws[0].drawCounts && draws[0].drawCounts->indexed && draws[0].drawCounts->elements == 7 &&
+            draws[0].drawCounts->instances == 3 && draws[0].drawCounts->triangles == 6,
+            "GLES indexed draw counts include instances and only complete triangles");
+    Require(draws[1].drawCounts && draws[1].drawCounts->triangles == 5, "GLES triangle strip counts");
+    Require(draws[2].drawCounts && draws[2].drawCounts->elements == 10 && draws[2].drawCounts->triangles == 2,
+            "GLES multi-draw counts round each subdraw independently");
+    Require(draws[3].drawCounts && draws[3].drawCounts->triangles == 3, "GLES single-record multi-draw fan count");
+    Require(draws[4].drawCounts && !draws[4].drawCounts->triangles && draws[4].drawCounts->elements == 6,
+            "GLES line draws expose element counts");
+    Require(!draws[5].drawCounts && !draws[6].drawCounts, "Unknown and invalid draw counts remain unavailable");
+    const auto countsIndex = root / "gles-draw-counts.bin";
+    WriteCaptureIndex(*frameCounts, countsIndex);
+    const auto cachedCounts = ReadCaptureIndex(countsFile, countsIndex);
+    const auto& cachedDraw = cachedCounts->events[0].drawCounts;
+    Require(cachedDraw && cachedDraw->elements == 7 && cachedDraw->triangles == 6,
+            "GLES draw counts load from an existing binary index");
     const auto contextsFile=root/"gles-context-bindings.jsonl";
     {
         std::ofstream out(contextsFile);out<<Json{{"header",{{"api","gles"}}}}.dump()<<'\n';uint64_t block=0;

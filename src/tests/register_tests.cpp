@@ -317,6 +317,24 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             ctx->SetRef("//Events");ctx->ItemClick("##event-replay-device");WaitForWorkspace(ctx,w);ctx->SetRef("//Replay device");ctx->ItemClick((std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str());ctx->ItemClick("Close");
             w.Open(std::getenv("GFXRECON_GUI_GLES_DIAGNOSTIC_FIXTURE"));WaitForWorkspace(ctx,w);w.SelectExecution(0,true);WaitForWorkspace(ctx,w);
             IM_CHECK(w.GlesState().at("mesh").at("instance_count")==2);IM_CHECK(w.GlesState().at("diagnostic_capabilities").at("modes").size()==5);
+            ctx->WindowFocus("//Events");ctx->Yield(3);
+            const auto capture = w.CurrentCapture();
+            const int eventIndex = static_cast<int>(capture->executions.at(0).event);
+            const auto& event = capture->events.at(eventIndex);
+            const auto eventLabel = std::to_string(event.block) + "  " + event.name + " (4 tris)";
+            IM_CHECK(event.drawCounts && event.drawCounts->triangles==4);
+            ctx->SetRef("//Events");ToggleSubmitted(ctx);
+            ctx->ItemInputValue("##event-filter",std::to_string(event.block).c_str());ctx->Yield(3);
+            auto* eventWindow = ctx->WindowInfo("//Events/event-list").Window;
+            IM_CHECK(eventWindow!=nullptr);
+            const auto row = ImHashStr(eventLabel.c_str(),0,ImHashData(&eventIndex,sizeof(eventIndex),eventWindow->ID));
+            ctx->MouseMove(row);ctx->SleepNoSkip(ImGui::GetStyle().HoverDelayNormal+.2f,1.0f/60);
+            const auto tooltip=VisibleUiText(ctx);
+            IM_CHECK(tooltip.find("Triangles from draw arguments: 4")!=std::string::npos);
+            IM_CHECK(tooltip.find("Indices per instance: 6")!=std::string::npos);
+            IM_CHECK(tooltip.find("Instances: 2")!=std::string::npos);
+            ctx->SetRef("//Events");ctx->ItemInputValue("##event-filter","");ToggleSubmitted(ctx);
+            w.SelectExecution(0,true);WaitForWorkspace(ctx,w);
             const int width=w.BaselineImage().Width(),height=w.BaselineImage().Height();std::vector<std::array<unsigned char,4>> original;
             for(int y=0;y<height;++y)for(int x=0;x<width;++x)original.push_back(w.BaselineImage().Pixel(x,y));
             const char* labels[]{"Original","Solid coverage","Wireframe","Depth pass & fail","UV density","Orange outline"};
@@ -343,6 +361,12 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             for(int y=0;y<height;++y)for(int x=0;x<width;++x)if(edited[size_t(y)*width+x]!=w.BaselineImage().Pixel(x,y)){IM_CHECK(false);return;}
             ImGui::SetWindowFocus("Shader");ctx->Yield(3);ctx->SetRef("//Shader");ctx->ItemClick("Reset shader");WaitForWorkspace(ctx,w);IM_CHECK(changed()==0);IM_CHECK(w.Editor().GetText()==source);
             w.SelectExecution(1,true);WaitForWorkspace(ctx,w);IM_CHECK(w.DisplayedExecution()==1&&w.DrawVisualization()==0);
+            choose(2);
+            for (const auto execution : {2, 0}) {
+                w.SelectExecution(execution,true);WaitForWorkspace(ctx,w);
+                IM_CHECK(w.DisplayedExecution()==execution&&w.DrawVisualization()==2);
+                IM_CHECK(w.GlesState().at("diagnostic").at("mode")=="wire");
+            }
         };
     }
     if(std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){

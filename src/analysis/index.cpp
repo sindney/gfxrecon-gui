@@ -127,6 +127,7 @@ std::shared_ptr<Capture> ReadCaptureIndex(const std::filesystem::path& jsonl, co
         const auto id = in.Number<uint64_t>(); ObjectInfo object; object.type = in.String(); object.name = in.String(); object.created = in.Number<uint64_t>(); object.destroyed = in.Number<uint64_t>(); object.createInfo = in.Document(); c->objects[id] = std::move(object);
     }
     if (c->events.empty() || in.stream.peek() != std::char_traits<char>::eof()) throw std::runtime_error("Incomplete or trailing index data");
+    ReadIndexedGlesDrawCounts(*c, cancel);
     return c;
 }
 } // namespace gfx

@@ -3,6 +3,30 @@
 
 namespace gfx {
 namespace {
+std::string EventTitle(const Event& event) {
+    auto title = std::to_string(event.block) + "  " + event.name;
+    if (event.drawCounts) {
+        const auto& counts = *event.drawCounts;
+        title += counts.triangles ? " (" + std::to_string(*counts.triangles) + " tris)" :
+            " (" + std::to_string(counts.elements) + (counts.indexed ? " indices)" : " vertices)");
+    }
+    return title;
+}
+
+void DrawEventDetails(const Event& event) {
+    if (!event.label.empty()) ImGui::TextUnformatted(event.label.c_str());
+    if (!event.drawCounts) return;
+    const auto& counts = *event.drawCounts;
+    ImGui::TextUnformatted(event.name.c_str());
+    ImGui::Text("%s per instance: %llu", counts.indexed ? "Indices" : "Vertices",
+        static_cast<unsigned long long>(counts.elements));
+    ImGui::Text("Instances: %u", counts.instances);
+    if (counts.triangles) {
+        ImGui::Text("Triangles from draw arguments: %llu", static_cast<unsigned long long>(*counts.triangles));
+        if (counts.indexed) ImGui::TextDisabled("Primitive restart can reduce the triangle count.");
+    }
+}
+
 std::string Scope(const Execution& execution, const Event& event, bool gles) {
     if (gles) return "FBO " + std::to_string(event.commandBuffer);
     std::string name;
@@ -77,13 +101,16 @@ void Workspace::DrawEvents() {
         while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
             const auto index = filteredRows_[row]; const auto& event = capture_->events[index];
             ImGui::PushID(static_cast<int>(index));
-            if (ImGui::Selectable((std::to_string(event.block) + "  " + event.name).c_str(), selectedEvent_ == index)) {
+            if (ImGui::Selectable(EventTitle(event).c_str(), selectedEvent_ == index)) {
                 int occurrence=-1;bool ambiguous=false;
                 if(event.draw)for(size_t i=0;i<capture_->executions.size();++i)if(capture_->executions[i].event==index&&(!frame_||capture_->executions[i].frame==static_cast<uint32_t>(frame_))){if(occurrence>=0){ambiguous=true;break;}occurrence=static_cast<int>(i);}
                 if(occurrence>=0&&!ambiguous)SelectExecution(static_cast<size_t>(occurrence),true);
                 else{SelectEvent(index);if(event.draw)status_=ambiguous?"Choose a submitted occurrence to inspect this repeated command.":"This recording has no submitted occurrence in the selected frame.";}
             }
-            if (!event.label.empty()) ImGui::SetItemTooltip("%s", event.label.c_str());
+            if ((!event.label.empty() || event.drawCounts) && ImGui::BeginItemTooltip()) {
+                DrawEventDetails(event);
+                ImGui::EndTooltip();
+            }
             ImGui::PopID();
         }
     } else {
@@ -107,17 +134,24 @@ void Workspace::DrawEvents() {
                                 while (clipper.Step()) for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
                                     const auto index = indices[row]; const auto& execution = capture_->executions[index]; const auto& event = capture_->events[execution.event];
                                     ImGui::PushID(static_cast<int>(index));
-                                    if (ImGui::Selectable((std::to_string(event.block) + "  " + event.name).c_str(), selectedExecution_ == static_cast<int>(index))) SelectExecution(index, true);
+                                    if (ImGui::Selectable(EventTitle(event).c_str(), selectedExecution_ == static_cast<int>(index))) SelectExecution(index, true);
+                                    const char* fetchStatus = nullptr;
                                     if(selectedExecution_==static_cast<int>(index)){
                                         const auto min=ImGui::GetItemRectMin(),max=ImGui::GetItemRectMax();
                                         const ImU32 colors[]={IM_COL32(128,136,144,255),IM_COL32(244,192,65,255),IM_COL32(75,196,116,255),IM_COL32(237,90,90,255),IM_COL32(238,163,58,255)};
                                         ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(max.x-10,(min.y+max.y)*.5f),3,colors[static_cast<int>(ExecutionState(index))],16);
                                         if(ImGui::IsMouseHoveringRect(ImVec2(max.x-18,min.y),max)){
-                                            const auto status=executionStatuses_.find(index);ImGui::SetTooltip("%s",status==executionStatuses_.end()?"No fetch requested":status->second.detail.c_str());
+                                            const auto status=executionStatuses_.find(index);
+                                            fetchStatus=status==executionStatuses_.end()?"No fetch requested":status->second.detail.c_str();
                                         }
                                     }
-                                    ImGui::SetItemTooltip("Recorded block %llu, CB %llu, generation %llu\nExecuted in submit %llu, frame %u\n%s",
-                                        event.block, event.commandBuffer, execution.generation, execution.submit, execution.frame, event.label.c_str());
+                                    if (ImGui::BeginItemTooltip()) {
+                                        ImGui::Text("Recorded block %llu, CB %llu, generation %llu\nExecuted in submit %llu, frame %u",
+                                            event.block, event.commandBuffer, execution.generation, execution.submit, execution.frame);
+                                        DrawEventDetails(event);
+                                        if (fetchStatus) ImGui::TextUnformatted(fetchStatus);
+                                        ImGui::EndTooltip();
+                                    }
                                     ImGui::PopID();
                                 }
                                 ImGui::TreePop();

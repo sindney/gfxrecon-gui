@@ -1,4 +1,4 @@
-#include "analysis/capture.h"
+#include "analysis/index.h"
 #include "analysis/state.h"
 
 #include <fstream>
@@ -6,9 +6,75 @@
 #include <unordered_map>
 #include <functional>
 #include <algorithm>
+#include <charconv>
+#include <limits>
 
 namespace gfx {
 namespace {
+std::optional<uint32_t> GlesCount(const Json& value) {
+    if (!value.is_number_integer()) return {};
+    const auto count = value.get<uint64_t>();
+    if (count > (std::numeric_limits<int32_t>::max)()) return {};
+    return static_cast<uint32_t>(count);
+}
+
+std::optional<DrawCounts> CountGlesDraw(const std::string& name, const Json& args) {
+    if (name.find("Indirect") != std::string::npos) return {};
+    auto count = args.value("count", Json{});
+    const bool multi = name.rfind("glMultiDraw", 0) == 0;
+    if (multi) {
+        const auto draws = GlesCount(args.value("drawcount", Json{}));
+        if (!draws) return {};
+        if (count.is_string()) {
+            auto text = count.get<std::string>();
+            // apitrace prints a one-element array as &value and longer arrays in braces.
+            if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
+                text.front() = '['; text.back() = ']';
+            } else if (!text.empty() && text.front() == '&') {
+                text.front() = '['; text.push_back(']');
+            }
+            count = Json::parse(text, nullptr, false);
+        }
+        if (*draws == 0) count = Json::array();
+        if (!count.is_array() || count.size() != *draws) return {};
+    }
+
+    DrawCounts result;
+    result.indexed = name.find("Elements") != std::string::npos;
+    if (name.find("Instanced") != std::string::npos) {
+        const auto instances = GlesCount(args.value("instancecount", args.value("primcount", Json{})));
+        if (!instances) return {};
+        result.instances = *instances;
+    }
+    const auto mode = args.value("mode", Json{});
+    auto numericMode = GlesCount(mode).value_or(0);
+    if (mode.is_string()) {
+        const auto& text = mode.get_ref<const std::string&>();
+        if (text == "GL_TRIANGLES") numericMode = 4;
+        else if (text == "GL_TRIANGLE_STRIP") numericMode = 5;
+        else if (text == "GL_TRIANGLE_FAN") numericMode = 6;
+        else if (text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0) {
+            const auto parsed = std::from_chars(text.data() + 2, text.data() + text.size(), numericMode, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) numericMode = 0;
+        }
+    }
+    if (numericMode >= 4 && numericMode <= 6) result.triangles = 0;
+    const auto add = [&](const Json& value) {
+        const auto elements = GlesCount(value);
+        if (!elements) return false;
+        result.elements += *elements;
+        if (result.triangles) *result.triangles += numericMode == 4 ? *elements / 3 : *elements - std::min(*elements, 2u);
+        return true;
+    };
+    if (multi) {
+        if (!std::all_of(count.begin(), count.end(), add)) return {};
+    } else if (!add(count)) {
+        return {};
+    }
+    if (result.triangles) *result.triangles *= result.instances;
+    return result;
+}
+
 bool ReadLine(std::istream& input, std::string& line) {
     line.clear();
     for (;;) {
@@ -68,6 +134,21 @@ Json Capture::ReadEvent(size_t i) const {
     std::string line;
     if (!ReadLine(input, line)) throw std::runtime_error("Capture record is no longer readable");
     return Json::parse(line);
+}
+void ReadIndexedGlesDrawCounts(Capture& capture, const std::atomic_bool* cancel) {
+    if (!capture.IsGles()) return;
+    std::ifstream input(capture.jsonl, std::ios::binary);
+    std::string line;
+    for (auto& event : capture.events) {
+        if (!event.draw || event.name.rfind("glDispatch", 0) == 0 || event.name.find("Indirect") != std::string::npos) continue;
+        if (cancel && cancel->load()) throw std::runtime_error("GLES draw count read cancelled");
+        input.seekg(static_cast<std::streamoff>(event.offset));
+        if (!ReadLine(input, line)) throw std::runtime_error("Indexed GLES draw record is no longer readable");
+        const auto record = Json::parse(line);
+        const auto& call = record.at("function");
+        if (const auto args = call.find("args"); args != call.end() && args->is_object())
+            event.drawCounts = CountGlesDraw(event.name, *args);
+    }
 }
 std::string Capture::SearchText(size_t index) const {
     const auto& event = events.at(index);
@@ -406,6 +487,7 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                 event.state = glState;
                 if (glDraw || glDispatch) {
                     event.draw = true;
+                    if (glDraw) event.drawCounts = CountGlesDraw(event.name, args);
                     event.label = "FBO " + std::to_string(glFbo) + " / Program " + std::to_string(glProgram) + (glMarker.empty() ? "" : " / " + glMarker);
                     if (glProgram) event.objects.push_back(glProgram);
                     Execution exec;

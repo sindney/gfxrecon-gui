@@ -17,6 +17,8 @@
 
 namespace gfx {
 namespace {
+struct DiagnosticUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
+
 void CheckReplayPackage(const std::string& package) {
     if (package.empty() || package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") != std::string::npos)
         throw std::runtime_error("usage: A valid debuggable replay package is required");
@@ -490,6 +492,14 @@ static GlesReplayResult RunGlesAndroid(const Capture& capture, const GlesReplayS
         if (process.timedOut || remoteExit == 124 ||
             (remoteExit==137&&invocationElapsed>=std::chrono::seconds(options.timeout.count()-5)))
             throw std::runtime_error("timeout: Android GLES replay exceeded its deadline");
+        constexpr std::string_view unavailablePrefix = "diagnostic_unavailable: ";
+        if (!process.Success() && options.diagnostic && options.allowDiagnosticFallback) {
+            const auto marker = process.output.find(unavailablePrefix);
+            if (marker != std::string::npos) {
+                const auto start = marker + unavailablePrefix.size();
+                throw DiagnosticUnavailable(process.output.substr(start, process.output.find_first_of("\r\n", start) - start));
+            }
+        }
         if (!process.Success() || process.output.find("no current context") != std::string::npos ||
             process.output.find("ignoring call to unavailable function") != std::string::npos ||
             process.output.find("failed to link") != std::string::npos)
@@ -580,15 +590,23 @@ GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture,const GlesReplayS
     if(!options.diagnostic)return runWithSources(options);
     if(options.stageProbe||!options.imageView.empty())throw std::runtime_error("usage: GLES diagnostics cannot combine with stage/subresource probes");
     const auto started=std::chrono::steady_clock::now();auto baselineOptions=options;baselineOptions.diagnostic=0;baselineOptions.fresh=false;baselineOptions.profile=false;baselineOptions.uvVarying.clear();
-    const auto baseline=runWithSources(baselineOptions);
+    auto baseline=runWithSources(baselineOptions);
+    const auto unavailable = [&](std::string reason) -> GlesReplayResult {
+        if (reason.empty()) reason = "This draw does not support the selected visualization.";
+        if (!options.allowDiagnosticFallback) throw std::runtime_error("diagnostic_unavailable: " + reason);
+        baseline.diagnosticUnavailable = std::move(reason);
+        return std::move(baseline);
+    };
     const auto supported=baseline.pipeline.value("diagnostic_capabilities",Json::object());
-    if(!supported.value("supported",false))throw std::runtime_error("diagnostic_unavailable: "+supported.value("unavailable",std::string("Configure the current diagnostic-capable owned runner")));
+    if(!supported.value("supported",false))return unavailable(supported.value("unavailable",std::string("Configure the current diagnostic-capable owned runner")));
     if(options.diagnostic==4&&options.uvVarying.empty()){
-        const auto modes=supported.value("modes",Json::array());if(std::find(modes.begin(),modes.end(),Json(4))==modes.end())throw std::runtime_error("diagnostic_unavailable: "+supported.value("uv_unavailable",std::string("UV basis is unavailable")));
+        const auto modes=supported.value("modes",Json::array());if(std::find(modes.begin(),modes.end(),Json(4))==modes.end())return unavailable(supported.value("uv_unavailable",std::string("UV basis is unavailable")));
     }
-    auto result=RunGlesAndroid(capture,selection,adb,package,runner,cache,options);
+    GlesReplayResult result;
+    try { result=RunGlesAndroid(capture,selection,adb,package,runner,cache,options); }
+    catch (const DiagnosticUnavailable& error) { return unavailable(error.what()); }
     const auto report=result.pipeline.at("diagnostic");const auto original=LoadImage(baseline.image),mask=LoadImage(result.image);
-    if(original.width!=mask.width||original.height!=mask.height)throw std::runtime_error("diagnostic_unavailable: Original and diagnostic attachment extents differ");
+    if(original.width!=mask.width||original.height!=mask.height)return unavailable("Original and diagnostic attachment extents differ");
     const auto key=Sha256Text(Sha256File(baseline.image)+Sha256File(result.image)+std::to_string(options.diagnostic)+"gles-overlay-v1");
     const auto directory=result.diagnostics.parent_path();const auto overlayFile=directory/("overlay-"+key+".png"),compositeFile=directory/("composite-"+key+".png");
     Image overlay{mask.width,mask.height,std::vector<uint8_t>(mask.rgba.size())},composite{original.width,original.height,std::vector<uint8_t>(original.rgba.size())};
