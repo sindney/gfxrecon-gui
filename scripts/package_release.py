@@ -19,11 +19,13 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "gfxrecon-gui"
 ARCHIVE = NAME + "-windows-x64.zip"
 CLI = "gfxrecon-cli.exe"
-PUBLIC_DOCS = ("docs/GUI.md", "docs/CLI.md", "docs/RELATIONS.md", "docs/BUILD.md", "docs/MALI_COUNTERS.md", "docs/images/inspector-wireframe.png")
+PUBLIC_DOCS = ("docs/GUI.md", "docs/CLI.md", "docs/RELATIONS.md", "docs/BUILD.md", "docs/MALI_COUNTERS.md",
+               "docs/OPENGL_ARCHITECTURE.md", "docs/images/inspector-wireframe.png")
 # astcenc ships as two CPU variants; the core picks AVX2 when supported, else SSE2 (design D9).
 ASTCENC = ("astcenc-avx2.exe", "astcenc-sse2.exe")
 ASTCENC_LICENSE = "licenses/astc-encoder.txt"
 GLES_AGENT = "libgles-agent.so"
+GLES_RETRACER = "gfx-gles-retrace"
 GLES_VALIDATOR = "apitrace.exe"
 GLES_VALIDATOR_CAPABILITY = "apitrace.exe.capabilities.json"
 GLES_VALIDATOR_SHA256 = "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46"
@@ -94,7 +96,7 @@ def release_files(stage):
         sample_file = relative.parts[0] == "samples" and path.suffix.lower() in (".gfxr", ".md", ".spv")
         if not (relative.as_posix() in required or relative.parts[0] == "licenses" or tool_file or sample_file or
                 relative.as_posix() in ("dependencies.json", "tool-versions.json", "tools/android/gpu-counter-producer", "tools/android/gfxrecon-artifact-transport",
-                    "tools/android/" + GLES_AGENT, "tools/android/" + GLES_AGENT_CAPABILITY) or
+                    "tools/android/" + GLES_AGENT, "tools/android/" + GLES_AGENT_CAPABILITY, "tools/android/" + GLES_RETRACER) or
                 (len(relative.parts) == 1 and path.suffix.lower() == ".dll")):
             raise ValueError(f"Unexpected release file: {relative}")
         files.append(path)
@@ -183,8 +185,8 @@ def bundle_tools(stage, config, runtimes):
        runner_capability.get("abi") != "arm64-v8a" or runner_capability.get("platform") != "owned-android-egl-pbuffer" or \
        runner_capability.get("source_commit") != apitrace_revision or runner_capability.get("binary_sha256") != sha256(runner):
         raise ValueError("Android GLES replay runner capability/hash mismatch")
-    shutil.copy2(runner, android / "gfx-gles-retrace")
-    shutil.copy2(runner_capability_file, android / "gfx-gles-retrace.capabilities.json")
+    shutil.copy2(runner, android / GLES_RETRACER)
+    shutil.copy2(runner_capability_file, android / (GLES_RETRACER + ".capabilities.json"))
     if config.get("gles_index"):
         indexer = Path(config["gles_index"])
         sidecar = Path(str(indexer) + ".capabilities.json")
