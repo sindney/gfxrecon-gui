@@ -68,12 +68,20 @@ rejected a same-size change to `programs.bin`. Native preparation recorded
 46.76 s across the 9,511-frame prefix and export, with 228,780,555 component
 payload bytes.
 
-The candidate runner is `build-tools/android/gfx-gles-retrace-checkpoint-programs`.
+The recorded proof used `build-tools/android/gfx-gles-retrace-checkpoint-programs`.
 Local receipts are under `build/gles-portable-programs-proof/`. Uniform values
 and locations, block bindings, program pipelines, and full-window execution
 remain open. The component manifest continues to mark the bundle incomplete.
-The standard GLES build ships the resident path. Local prototype builds stage
-the portable sources separately and enable `GFXRECON_APITRACE_PORTABLE_CHECKPOINTS`.
+The standard GLES build ships the resident path. Build the separate prototype
+runner with `GFXRECON_APITRACE_PORTABLE_CHECKPOINTS` enabled by passing
+`--portable-checkpoints` to the Android runner builder.
+
+```sh
+python scripts/build_gles_retrace.py --ndk-root /path/to/ndk/26.3.11579264 --portable-checkpoints
+```
+
+The default output is `build-tools/android/gfx-gles-retrace-portable-checkpoints`.
+Use the same runner build to export and verify a bundle.
 
 Version `gfx-gles-checkpoint-components/3` added depth/stencil storage.
 It serializes D24 and D24S8 texture slices and the current 2344×1080 EGL
