@@ -88,6 +88,11 @@ const Element& Element::Field(std::string_view name) const {
     return *found;
 }
 
+double Element::FloatValue() const {
+    Require(children.empty() && (tag == "float" || tag == "double"), "Expected a RenderDoc floating-point field");
+    return ParseNumber<double>(text);
+}
+
 Json Element::Value() const {
     if (tag == "array") {
         auto result = Json::array();
@@ -101,7 +106,7 @@ Json Element::Value() const {
         return text == "true" || text == "1";
     }
     if (tag == "float" || tag == "double") {
-        const auto value = ParseNumber<double>(text);
+        const auto value = FloatValue();
         Require(std::isfinite(value), "Non-finite RenderDoc numeric field");
         return value;
     }

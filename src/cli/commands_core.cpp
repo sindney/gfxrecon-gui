@@ -62,7 +62,8 @@ Json Doctor(Context& context, const Args& args) {
     if (!deviceError.empty()) result["device_error"] = deviceError;
     const auto decoder = InspectRdcDecoder(context.tools, context.cancel, !args.Has("no-versions"));
     result["rdc_to_trace"] = {{"decoder", decoder.path}, {"decoder_version", decoder.identity},
-                              {"decoder_verified", decoder.available}, {"frame_schema", kRdcFrameSchema}};
+                              {"decoder_verified", decoder.available},
+                              {"frame_schema_min", kMinRdcFrameSchema}, {"frame_schema_max", kMaxRdcFrameSchema}};
 #ifdef GFXRECON_RDC_CONVERTER
     result["rdc_to_trace"]["available"] = decoder.available && glesValidator.available;
 #else

@@ -7,7 +7,11 @@
 namespace gfx {
 
 constexpr const char* kRdcDecoderVersion = "1.43";
-constexpr uint32_t kRdcFrameSchema = 0x23;
+constexpr uint32_t kMinRdcFrameSchema = 0x1a;
+constexpr uint32_t kMaxRdcFrameSchema = 0x24;
+constexpr bool IsSupportedRdcFrameSchema(uint64_t schema) {
+    return schema >= kMinRdcFrameSchema && schema <= kMaxRdcFrameSchema;
+}
 
 std::filesystem::path ManagedRdcDecoderDirectory(const std::filesystem::path& settingsDir);
 

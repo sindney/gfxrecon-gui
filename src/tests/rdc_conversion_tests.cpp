@@ -5,6 +5,7 @@
 #include "core/rdc_decoder.h"
 #include "platform/process.h"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -38,17 +39,17 @@ void Number(std::string& bytes, uint64_t value, unsigned width) {
         value >>= 8;
     }
 }
-std::string CaptureHeader(unsigned driver = 9, unsigned schema = 0x23, unsigned machine = 8712) {
+std::string CaptureHeader(unsigned driver = 9, unsigned schema = 0x23, unsigned machine = 8712, unsigned container = 0x102) {
     std::string bytes("RDOC\0\0\0\0", 8);
-    Number(bytes, 0x102, 4);
-    Number(bytes, 78, 4);
+    Number(bytes, container, 4);
+    Number(bytes, container >= 0x102 ? 78 : 62, 4);
     bytes.append("1.26 abcdef", 11);
     bytes.append(5 + 8, '\0'); // producer padding and empty thumbnail
     Number(bytes, machine, 8);
     Number(bytes, driver, 4);
     Number(bytes, 9, 1);
     bytes.append("OpenGLES\0", 9);
-    bytes.append(16, '\0'); // time base
+    if (container >= 0x102) bytes.append(16, '\0'); // time base
     Number(bytes, 0, 4);
     Number(bytes, 1, 4);
     Number(bytes, 1, 8);
@@ -93,6 +94,28 @@ std::string ZipOneBlob() {
     Number(bytes, 0, 2);
     return bytes;
 }
+
+std::string BufferTextureRangeXml(unsigned size) {
+    return std::string(R"(<rdc><header><driver id="9">OpenGLES</driver><machineIdent>8712</machineIdent></header>
+<chunks version="35">
+  <chunk chunkIndex="0" name="Internal::Driver Initialisation Parameters"/>
+  <chunk chunkIndex="1" name="DeviceInitialisation"/>
+  <chunk chunkIndex="2" name="glGenBuffers"><int name="n">1</int><ResourceId name="buffer">7</ResourceId></chunk>
+  <chunk chunkIndex="3" name="glBufferData"><ResourceId name="buffer">7</ResourceId><uint name="bytesize">16</uint>
+    <buffer name="data" byteLength="0">0</buffer><enum name="usage">35044</enum></chunk>
+  <chunk chunkIndex="4" name="glGenTextures"><int name="n">1</int><ResourceId name="texture">8</ResourceId></chunk>
+  <chunk chunkIndex="5" name="glTexBufferRange"><ResourceId name="texture">8</ResourceId>
+    <enum name="target">35882</enum><enum name="internalformat">33328</enum><ResourceId name="buffer">7</ResourceId>
+    <uint name="offs">8</uint><uint name="size">)") + std::to_string(size) + R"(</uint></chunk>
+  <chunk chunkIndex="6" name="FixtureStop"/>
+  <chunk chunkIndex="7" name="Internal::Beginning of Capture"/>
+  <chunk chunkIndex="8" name="Internal::Context Configuration"><ResourceId name="FBO">9</ResourceId>
+    <struct name="InitParams"><uint name="width">8</uint><uint name="height">8</uint><uint name="multiSamples">1</uint>
+    <uint name="isSRGB">0</uint><bool name="isYFlipped">false</bool>
+    <uint name="colorBits">24</uint><uint name="depthBits">24</uint><uint name="stencilBits">8</uint></struct></chunk>
+  <chunk chunkIndex="9" name="Internal::End of Capture"/>
+</chunks></rdc>)";
+}
 } // namespace
 
 std::optional<int> RunRdcTestWorker(int argc, char** argv) {
@@ -135,6 +158,64 @@ std::optional<int> RunRdcTestWorker(int argc, char** argv) {
 
 void RunRdcConversionTests(const path& root) {
     {
+        const auto file = root / "vertex-layout-repair.json";
+        const std::string captureHash(64, 'a');
+        Json repair{{"vao", 12}, {"attribute", 10}, {"binding", 6}, {"stride", 24}, {"components", 4},
+                    {"type", 5131}, {"normalized", false}, {"integer", false}, {"relative_offset", 8},
+                    {"evidence", "Independent API recording preserves the instance layout"}};
+        Json document{{"schema", "gfxrecon-rdc-vertex-layout-repair/1"}, {"input_sha256", std::string(64, 'A')},
+                      {"repairs", Json::array({repair})}};
+        Save(file, document.dump());
+        const auto read = [&] { return ReadRdcVertexLayoutRepairs(file, captureHash); };
+        const auto parsed = read();
+        Check(parsed.size() == 1 && parsed[0].vao == 12 && parsed[0].relativeOffset == 8 &&
+              parsed[0].stride == 24, "read a capture-bound vertex-layout repair");
+        Rejected([&] { ReadRdcVertexLayoutRepairs(file, std::string(64, 'b')); }, "SHA-256 does not match");
+        document["repairs"].push_back(repair);
+        Save(file, document.dump());
+        Rejected(read, "Duplicate vertex-layout repair");
+        document["repairs"] = Json::array({repair});
+        document["repairs"][0]["relative_offset"] = -1;
+        Save(file, document.dump());
+        Rejected(read, "Expected an unsigned integer for relative_offset");
+    }
+    {
+        const rdc::Element nan{"float", "-nan", {}, {}};
+        const rdc::Element positive{"float", "inf", {}, {}};
+        const rdc::Element negative{"float", "-inf", {}, {}};
+        Check(std::isnan(nan.FloatValue()) && std::signbit(nan.FloatValue()), "parse the sign of a uniform NaN");
+        Check(std::isinf(positive.FloatValue()) && !std::signbit(positive.FloatValue()) &&
+              std::isinf(negative.FloatValue()) && std::signbit(negative.FloatValue()), "parse both uniform infinities");
+        for (const auto* value : {&nan, &positive, &negative})
+            Rejected([&] { value->Value(); }, "Non-finite RenderDoc numeric field");
+    }
+    {
+        const auto staged = root / "texture-buffer-range";
+        std::filesystem::create_directory(staged);
+        Save(staged / "capture.zip", ZipOneBlob());
+        const Json profile{{"machine_ident", 8712}, {"frame_schema", 0x23}};
+        auto lower = [&] { LowerRdcFrame(staged, profile, std::chrono::steady_clock::now() + 5s, nullptr); };
+        Save(staged / "capture.zip.xml", BufferTextureRangeXml(8));
+        Rejected(lower, "Chunk 6 (FixtureStop): Unsupported executable command");
+        Save(staged / "capture.zip.xml", BufferTextureRangeXml(9));
+        Rejected(lower, "Buffer texture range exceeds its backing allocation");
+
+        auto mapped = BufferTextureRangeXml(8);
+        const auto start = mapped.find("<chunk chunkIndex=\"5\"");
+        const auto finish = mapped.find("<chunk chunkIndex=\"6\"", start);
+        mapped.replace(start, finish - start, R"(<chunk chunkIndex="5" name="glUnmapBuffer">
+  <ResourceId name="buffer">7</ResourceId><uint name="offset">4</uint><uint name="length">6</uint>
+  <uint name="diffStart">2</uint><uint name="diffEnd">3</uint>
+  <buffer name="MapWrittenData" byteLength="1">0</buffer></chunk>
+  )");
+        Save(staged / "capture.zip.xml", mapped);
+        Rejected(lower, "Chunk 6 (FixtureStop): Unsupported executable command");
+        const std::string goodEnd = "name=\"diffEnd\">3";
+        mapped.replace(mapped.find(goodEnd), goodEnd.size(), "name=\"diffEnd\">7");
+        Save(staged / "capture.zip.xml", mapped);
+        Rejected(lower, "Mapped buffer write exceeds its recorded range or allocation");
+    }
+    {
         const auto settings = root / "decoder-settings";
         const auto managed = ManagedRdcDecoderDirectory(settings) / "renderdoccmd.exe";
         std::filesystem::create_directories(managed.parent_path());
@@ -169,8 +250,18 @@ void RunRdcConversionTests(const path& root) {
           profile.at("producer") == "1.26 abcdef", "container, producer and schema are independent");
     Save(input, CaptureHeader(3));
     Rejected([&] { ProbeAndroidGlesRdc(input); }, "capture API");
-    Save(input, CaptureHeader(9, 0x24));
-    Rejected([&] { ProbeAndroidGlesRdc(input); }, "frame schema");
+    for (unsigned schema = kMinRdcFrameSchema; schema <= kMaxRdcFrameSchema; ++schema) {
+        for (unsigned container = 0x100; container <= 0x102; ++container) {
+            Save(input, CaptureHeader(9, schema, 8712, container));
+            const auto detected = ProbeAndroidGlesRdc(input);
+            Check(detected.at("frame_schema") == schema && detected.at("container_version") == container,
+                  "the supported frame schemas are independent of the RDC container");
+        }
+    }
+    for (const auto schema : {0x19u, 0x25u}) {
+        Save(input, CaptureHeader(9, schema));
+        Rejected([&] { ProbeAndroidGlesRdc(input); }, "frame schema");
+    }
     Save(input, CaptureHeader(9, 0x23, 2));
     Rejected([&] { ProbeAndroidGlesRdc(input); }, "capture platform");
     Save(input, CaptureHeader().substr(0, 95));

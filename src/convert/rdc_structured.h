@@ -13,6 +13,7 @@ struct Element {
 
     std::string_view Attribute(std::string_view key) const;
     const Element& Field(std::string_view name) const;
+    double FloatValue() const;
     Json Value() const;
 };
 

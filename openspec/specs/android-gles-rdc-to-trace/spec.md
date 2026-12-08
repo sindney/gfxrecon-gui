@@ -7,15 +7,19 @@ apitrace file for replay and inspection in the Inspector CLI and GUI.
 
 ## Requirements
 ### Requirement: Bounded Android GLES RDC conversion
-The Inspector CLI SHALL provide a one-shot, file-based command for a supported single-frame Android OpenGLES RDC. The initial input profile SHALL be explicitly versioned, including GL frame schema `0x23` and a supported decoder identity. Conversion SHALL NOT require a connected device, a long-lived RenderDoc session, or startup trace history.
+The Inspector CLI SHALL provide a one-shot, file-based command for a supported single-frame Android OpenGLES RDC. The input profile SHALL accept binary RDC container versions `0x100` through `0x102` and GL frame schemas `0x1A` through `0x24`, inclusive, using the supported decoder identity. Conversion SHALL NOT require a connected device, a long-lived RenderDoc session, or startup trace history.
 
 #### Scenario: Decode a supported Android capture offline
-- **WHEN** a supported Android OpenGLES schema `0x23` RDC and a compatible configured decoder are available
+- **WHEN** a supported Android OpenGLES RDC in the supported range and a compatible configured decoder are available
 - **THEN** the CLI converts one complete captured frame without device or network I/O and reports the decoded API, frame schema, and decoder identity
 
 #### Scenario: Decoder or input profile is unsupported
 - **WHEN** the configured decoder is unavailable or incompatible, or the input uses an unsupported API, platform, or frame schema
 - **THEN** the CLI reports the failed capability or input classification and does not publish an output trace
+
+#### Scenario: Convert a legacy capture or a capture with RenderDoc annotations
+- **WHEN** an otherwise supported frame uses legacy context, framebuffer, or resource records or contains RenderDoc annotations
+- **THEN** conversion restores the captured GLES state using the rules for the source schema and emits only the captured GPU work in the trace
 
 ### Requirement: Explicit portable decoder setup
 The Windows CLI SHALL offer a separate setup command for the supported RenderDoc release. Setup SHALL verify the downloaded archive and verify the decoder version before publishing the portable tool directory. Conversion SHALL remain offline and SHALL continue to accept an explicitly configured compatible decoder.
@@ -30,6 +34,18 @@ The converter SHALL emit an ordinary EGL/GLES apitrace v6 `.trace` with the nece
 #### Scenario: Convert a real Android frame with intermediate dependencies
 - **WHEN** the covered frame has an offscreen pass followed by dependent draws and final presentation
 - **THEN** the output replays the original ordered draw work and preserves dependent attachment contents instead of substituting an image, omitting a pass, or emitting only selected draws
+
+#### Scenario: Sample a buffer texture
+- **WHEN** a supported frame binds a buffer texture backed by an entire buffer or a recorded range
+- **THEN** the native trace attaches the original buffer with the recorded format and byte range, and ordered buffer writes remain visible through that attachment
+
+#### Scenario: Resolve a missing vertex attribute offset
+- **WHEN** a draw enables a vertex attribute whose captured offset is a placeholder and a recorded format or SHA-256-bound repair supplies a matching offset
+- **THEN** the converter restores the offset immediately before the draw, emits a warning, and records the repair's provenance in the conversion receipt
+
+#### Scenario: Reject an unresolved or mismatched vertex layout
+- **WHEN** a used placeholder lacks a matching format and repair, or a supplied repair fails its capture fingerprint or layout check
+- **THEN** conversion reports the missing or mismatched state before publishing a trace
 
 #### Scenario: Inspect the derivative in the standard clients
 - **WHEN** the generated `.trace` is opened by itself in Inspector CLI or GUI

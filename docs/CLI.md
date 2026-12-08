@@ -773,8 +773,9 @@ the timings describe that replay.
 
 ### Convert an Android GLES RenderDoc frame
 
-The Windows Inspector build accepts one Android OpenGLES frame with RenderDoc
-frame schema `0x23`. Run `gfxrecon-cli setup renderdoc` once to download and
+The Windows Inspector build accepts single-frame Android OpenGLES RDCs with
+frame schemas **`0x1A` through `0x24`**, inclusive, and binary RDC containers
+`0x100` through `0x102`. Run `gfxrecon-cli setup renderdoc` once to download and
 verify the official Windows x64 portable ZIP. Inspector installs the bundle
 under `tools/renderdoc/1.43` in its settings directory. The same
 `--settings-dir` makes the installed decoder available to later commands.
@@ -787,7 +788,9 @@ RenderDoc 1.43 executable. This takes precedence over the managed copy. Keep
 the portable bundle together so the executable can load its DLLs. Run
 `gfxrecon-cli doctor` to verify the decoder and the apitrace 14.0 validator.
 The conversion receipt reports the capture producer version and frame schema
-separately.
+separately. These schema numbers are independent of the OpenGL ES API and
+the RenderDoc release that recorded the capture. `doctor` reports the range
+as `frame_schema_min` and `frame_schema_max`.
 
 ```text
 gfxrecon-cli setup renderdoc
@@ -811,12 +814,83 @@ trace. Install that APK on the selected device. The CLI also accepts
 The covered profile uses one EGL context, retained vertex and fragment GLSL,
 indexed draws, and the resource layouts and GL commands exercised by the
 Android fixture and game-map capture. Replay requires a GPU and driver that
-support the recorded GLES operations and formats. The converter reports the
-failing phase for unsupported state, malformed input, missing data and timeout.
+support the recorded GLES operations and formats. The converter preserves
+GLES buffer textures, including whole-buffer and ranged attachments, on
+targets that support them. Multisampled and multiview render targets are
+outside this profile. The converter restores legacy framebuffer and uniform
+state when the capture supplies it. RenderDoc `0x24` annotations are omitted
+from the trace. Floating-point uniforms retain NaN and infinity values.
+RenderDoc's XML export describes NaNs without their original payload bits.
+The converter applies recorded mapped-buffer writes to their original byte
+ranges. Zero-timeout client fence polls with no flush flag are omitted.
+Blocking and flushing waits require additional synchronization support.
+If RenderDoc replaced a vertex attribute offset with a placeholder,
+conversion can restore it from a matching recorded format call. A draw
+that needs an unresolved offset requires a capture-specific repair.
+The converter reports the failing phase for unsupported state, malformed
+input, missing data and timeout.
 Choose a new output filename if the trace or receipt already exists. After a
 forced interruption, the trace can be used if publication completed and its
 hash matches the receipt. Retry under a new output name if an orphaned receipt
 blocks the original path.
+
+#### Repair a missing vertex attribute offset
+
+Pass `--vertex-layout-repair FILE.json` to `convert rdc-to-trace` when
+independent evidence supplies the offset. Use the input RDC's SHA-256 and the
+attribute format and buffer binding at the draw that needs the repair.
+
+```json
+{
+  "schema": "gfxrecon-rdc-vertex-layout-repair/1",
+  "input_sha256": "<SHA-256 of the original RDC>",
+  "repairs": [
+    {
+      "vao": 12,
+      "attribute": 4,
+      "binding": 2,
+      "stride": 24,
+      "components": 4,
+      "type": 5131,
+      "normalized": false,
+      "integer": false,
+      "relative_offset": 8,
+      "evidence": "An independent API trace records this instance layout."
+    }
+  ]
+}
+```
+
+The converter checks the file hash, placeholder, format, binding and stride.
+It applies the repair before the first draw that needs it. Applied repairs
+produce a warning on stderr and are recorded in `mapping.vertex_layout_repairs`
+in the conversion receipt. Unused or mismatched repairs fail conversion.
+The output trace contains the repaired state for standalone replay.
+
+#### Replay correctness on Android
+
+In one legacy instanced frame, RenderDoc stored `0xDEADBEEF` in place of a
+vertex attribute's relative offset of 8 bytes when its buffer binding was
+empty at capture start. Native RenderDoc replay used offset zero. Restoring
+the layout recovered the instance geometry.
+
+Each replay ran on the same Android test phone and was compared against the
+lossless backbuffer image stored in the RDC at capture time. The legacy image
+samples its framebuffer at 2048 × 927 and came from a different GPU. The
+fresh 224-draw game-map frame was captured on the replay phone and compared at
+its full 1920 × 880 resolution. Pixel thresholds use the largest absolute
+difference across the three 8-bit RGB channels.
+
+| Capture | Replay | Exact | Within 4 levels | Above 32 levels |
+| --- | --- | ---: | ---: | ---: |
+| Legacy instanced frame | Native RenderDoc | 9.90% | 58.67% | 33.28% |
+| Legacy instanced frame | Converted trace before repair | 9.03% | 51.82% | 39.70% |
+| Legacy instanced frame | Converted trace after repair | 14.18% | 92.54% | 0.37% |
+| Fresh game-map frame | Native RenderDoc | 39.66% | 86.49% | 4.35% |
+| Fresh game-map frame | Converted trace | 39.66% | 86.49% | 4.35% |
+
+On the fresh frame, the two replays differed at 23 of 1,689,600 pixels, each
+by one level at most. Both replays show the same gap to the capture-time image.
 
 ### GLES application shader source associations
 

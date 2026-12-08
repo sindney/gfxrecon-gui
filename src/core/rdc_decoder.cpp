@@ -99,7 +99,7 @@ Json ProbeAndroidGlesRdc(const std::filesystem::path& source) {
     RdcHeaderReader reader(source);
     Require(reader.Bytes(8) == std::string("RDOC\0\0\0\0", 8), "Invalid RDC file magic");
     const auto container = reader.Number(4);
-    Require(container == 0x102, "Unsupported RenderDoc container version (expected 0x102)");
+    Require(container >= 0x100 && container <= 0x102, "Unsupported RenderDoc container version (expected 0x100 through 0x102)");
     const auto headerBytes = reader.Number(4);
     const auto producer = reader.Text(16);
     reader.Skip(4); // thumbnail dimensions
@@ -109,7 +109,7 @@ Json ProbeAndroidGlesRdc(const std::filesystem::path& source) {
     const auto machine = reader.Number(8);
     const auto driver = reader.Number(4);
     const auto api = reader.Text(static_cast<size_t>(reader.Number(1)));
-    reader.Skip(16); // capture time base
+    if (container >= 0x102) reader.Skip(16); // capture time base
     Require(reader.Offset() == headerBytes, "Invalid RDC header extent");
     Require((machine & 0xff) == 8, "Unsupported capture platform (expected Android)");
     Require(driver == 9 && api == "OpenGLES", "Unsupported capture API (expected OpenGLES)");
@@ -132,7 +132,7 @@ Json ProbeAndroidGlesRdc(const std::filesystem::path& source) {
         if (sectionNames.size() == 1 || type == 1) {
             Require(sectionNames.size() == 1 && type == 1 && name == "renderdoc/internal/framecapture",
                     "Invalid RDC frame capture section");
-            Require(version == kRdcFrameSchema, "Unsupported OpenGLES frame schema (expected 0x23)");
+            Require(IsSupportedRdcFrameSchema(version), "Unsupported OpenGLES frame schema (expected 0x1A through 0x24)");
             frameSchema = version;
         }
         reader.Skip(storedBytes);

@@ -230,10 +230,15 @@ Json ConvertRdc(Context& context, const Args& args) {
         if (ProbeAndroidGlesRdc(stagedRdc) != profile) throw std::runtime_error("Input metadata changed during staging");
         const auto inputHash = Sha256File(stagedRdc, context.cancel);
         const auto inputBytes = std::filesystem::file_size(stagedRdc);
+        std::vector<RdcVertexLayoutRepair> vertexRepairs;
+        if (args.Has("vertex-layout-repair")) {
+            next("repair");
+            vertexRepairs = ReadRdcVertexLayoutRepairs(std::filesystem::u8path(args.Get("vertex-layout-repair")), inputHash);
+        }
         next("decode");
         ExportRdc(decoder, stagedRdc, Remaining(deadline, context.cancel), context.cancel);
         next("lower");
-        const auto map = LowerRdcFrame(staging.directory, profile, deadline, context.cancel);
+        const auto map = LowerRdcFrame(staging.directory, profile, deadline, context.cancel, vertexRepairs);
         const auto stagedTrace = staging.directory / "output.trace";
         const auto traceBytes = std::filesystem::file_size(stagedTrace);
         if (!traceBytes || traceBytes > 640ull * 1024 * 1024) throw std::runtime_error("Native trace size exceeds bounds");
@@ -289,6 +294,7 @@ void RegisterConvertCommands() {
         {}, {{"version", "VER", "Supported RenderDoc version (default 1.43)"}}, SetupRenderDoc});
     Register({"convert", "rdc-to-trace", "Convert one supported Android OpenGLES RenderDoc frame to a standalone apitrace",
         {}, {{"input", "FILE", "Android OpenGLES RenderDoc capture", false, true},
-             {"output", "FILE", "New .trace path in an existing directory", false, true}}, ConvertRdc});
+             {"output", "FILE", "New .trace path in an existing directory", false, true},
+             {"vertex-layout-repair", "FILE", "SHA-256-bound JSON repairs for missing vertex offsets"}}, ConvertRdc});
 }
 } // namespace gfx::cli
