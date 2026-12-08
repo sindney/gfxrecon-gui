@@ -362,7 +362,8 @@ void RegisterGlesCommands() {
                             const auto file=std::filesystem::u8path(args.Get("shader-override"));if(std::filesystem::file_size(file)>4*1024*1024)throw Usage("GLES shader override exceeds 4 MiB");
                             std::ifstream input(file);options.shaderOverride=Json::parse(input);
                         }
-                        return ReplayGlesTraceAndroid(capture, selection, device, args.Get("package", capture.header.value("replay_package", std::string{})),
+                        const auto packageOverride = args.Has("package") ? std::optional<std::string>{args.Get("package")} : std::nullopt;
+                        return ReplayGlesTraceAndroid(capture, selection, device, packageOverride,
                             std::filesystem::u8path(ToolPath(context, "gles_retrace")), context.ReplayCache(),
                             options);
                     }

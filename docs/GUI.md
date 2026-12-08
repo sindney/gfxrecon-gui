@@ -357,6 +357,7 @@ files are retained for diagnosis and are not imported as completed captures.
 Use the Events phone button, immediately after the clock button, to select the
 replay device. Its tooltip shows the selected target. Choose Automatic, the local
 GPU, or an authorized Android phone; opening the dialog refreshes connected phones.
+Automatic uses Android for OpenGL ES traces, including standalone converted traces.
 Device selection is shared by normal replay and Perf.
 
 **File > Settings > General** holds theme, replay options (draw views, memory

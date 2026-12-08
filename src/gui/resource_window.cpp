@@ -125,7 +125,7 @@ void Workspace::SelectGlesImageView(uint32_t mip,uint32_t layer,uint32_t face,ui
     const auto replaySettings=GlesReplaySettings();
     Start("Reading GLES texture subresource",[this,capture,tools,serial,generation,viewGeneration,selection,view,key,mip,overrides,subdraw,replaySettings]{
         const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);auto options=replaySettings;options.imageView=view;options.shaderOverride=overrides;options.subdraw=subdraw;
-        const auto replay=ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},capture->header.value("replay_package",std::string{}),
+        const auto replay=ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},std::nullopt,
             std::filesystem::u8path(tools.at("gles_retrace")),sessionsDir_.parent_path()/"replay-cache",options);
         for(const auto& asset:replay.resources)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){
             WorkspaceResult result;result.selectionGeneration=generation;result.imageViewGeneration=viewGeneration;result.mipResource=asset;

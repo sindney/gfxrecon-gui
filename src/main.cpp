@@ -190,7 +190,8 @@ int main(int argc, char** argv) {
     ImGuiTestEngine_GetIO(engine).ConfigLogToTTY = true;
     ImGuiTestEngine_GetIO(engine).ConfigVerboseLevel = ImGuiTestVerboseLevel_Info;
     ImGuiTestEngine_GetIO(engine).ConfigRunSpeed = ImGuiTestRunSpeed_Fast;
-    if(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME")||std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")){
+    if(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME")||std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")||
+       std::getenv("GFXRECON_GUI_RDC_FIXTURE")){
         ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning=180.0f;
         ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest=600.0f;
     }

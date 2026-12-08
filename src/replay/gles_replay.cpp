@@ -23,6 +23,22 @@ void CheckReplayPackage(const std::string& package) {
     if (package.empty() || package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") != std::string::npos)
         throw std::runtime_error("usage: A valid debuggable replay package is required");
 }
+std::string ResolveGlesReplayPackage(const Capture& capture, const AdbConnection& adb,
+                                    const std::optional<std::string>& packageOverride) {
+    if (packageOverride) return *packageOverride;
+    const auto captured = capture.header.value("replay_package", std::string{});
+    if (!captured.empty()) return captured;
+
+    const std::string owned = "com.lunarg.gfxreconstruct.replay";
+    const auto access = adb.Run({"shell", AndroidCommand({"run-as", owned, "id"})}, {}, {}, false,
+                                std::chrono::seconds(10));
+    if (access.cancelled) throw std::runtime_error("cancelled: Android GLES replay was cancelled");
+    if (!access.Success() || access.output.find("uid=") == std::string::npos)
+        throw std::runtime_error("replay_package_unavailable: Install Inspector's bundled debuggable "
+                                 "replay-debug.apk on the selected device, or pass --package with a debuggable app in the CLI. "
+                                 + access.output);
+    return owned;
+}
 std::string RecoverRunsScript(const std::string& root) {
     return "set -e; mkdir -p " + QuoteAndroidArgument(root + "/runs") +
         "; for replay_run in " + QuoteAndroidArgument(root + "/runs") + "/*; do test -d \"$replay_run\" || continue; "
@@ -569,8 +585,9 @@ static GlesReplayResult RunGlesAndroid(const Capture& capture, const GlesReplayS
         throw;
     }
 }
-GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture,const GlesReplaySelection& selection,const AdbConnection& adb,const std::string& package,
+GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture,const GlesReplaySelection& selection,const AdbConnection& adb,const std::optional<std::string>& packageOverride,
                                       const std::filesystem::path& runner,const std::filesystem::path& cache,const GlesReplayOptions& options){
+    const auto package = ResolveGlesReplayPackage(capture, adb, packageOverride);
     auto runWithSources=[&](const GlesReplayOptions& request){
         const auto started=std::chrono::steady_clock::now();
         auto result=RunGlesAndroid(capture,selection,adb,package,runner,cache,request);

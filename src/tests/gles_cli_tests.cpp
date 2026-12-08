@@ -61,6 +61,26 @@ struct MemoryChannel final : JdwpChannel {
 } // namespace
 void RunGlesTests(const std::filesystem::path& root) {
     {
+        Capture capture;
+        unsigned probes = 0;
+        const AdbConnection adb{"adb", "fixture", nullptr,
+            [&](const ProcessRequest& request, const std::atomic_bool*) {
+                ++probes;
+                Require(request.arguments.size() == 4 && request.arguments[3].find("com.lunarg.gfxreconstruct.replay") != std::string::npos,
+                        "Bare trace replay probes the bundled package on the selected device");
+                return ProcessResult{1, "run-as: package not installed"};
+            }};
+        Require(Rejects([&] { ReplayGlesTraceAndroid(capture, {}, adb, std::nullopt, {}, root); }, "replay_package_unavailable"),
+                "Bare trace replay reports how to install its missing Android package");
+        Require(probes == 1, "The package check occurs exactly once");
+        Require(Rejects([&] { ReplayGlesTraceAndroid(capture, {}, adb, std::string("custom.debug"), {}, root); }, "missing_initial_state"),
+                "Explicit replay package takes precedence");
+        capture.header["replay_package"] = "recorded.app";
+        Require(Rejects([&] { ReplayGlesTraceAndroid(capture, {}, adb, std::nullopt, {}, root); }, "missing_initial_state"),
+                "Recorded package takes precedence over the fallback");
+        Require(probes == 1, "An explicit or manifest package skips the fallback probe");
+    }
+    {
         using namespace gfx::gles_agent::source_policy;
         const std::string raw="GL_EXT_a GL_OES_get_program_binary GL_EXT_b GL_ARB_get_program_binary";
         Require(Filter(raw)=="GL_EXT_a GL_EXT_b","Source-retention extension strings preserve all unrelated capabilities");

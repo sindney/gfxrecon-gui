@@ -9,6 +9,15 @@
 
 namespace gfx {
 namespace {
+bool StagedFileLimitExceeded(const ProcessRequest& request) {
+    for (const auto& [file, limit] : request.stagedFileLimits) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(file, error);
+        if (!error && size > limit) return true;
+    }
+    return false;
+}
+
 class ProcessOutputLines {
 public:
     explicit ProcessOutputLines(const ProcessRequest& request) : callback_(request.onOutputLine) {}
@@ -266,7 +275,8 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
         if (!terminated) {
             result.cancelled = cancel && cancel->load();
             result.timedOut = r.timeout.count() > 0 && std::chrono::steady_clock::now() - started >= r.timeout;
-            if (result.cancelled || result.timedOut) {
+            result.fileLimitExceeded = StagedFileLimitExceeded(r);
+            if (result.cancelled || result.timedOut || result.fileLimitExceeded) {
                 TerminateJobObject(job.value, 1);
                 terminated = true;
             }
@@ -282,6 +292,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     DWORD code = 0;
     GetExitCodeProcess(process.value, &code);
     result.exitCode = static_cast<int>(code);
+    result.fileLimitExceeded = result.fileLimitExceeded || StagedFileLimitExceeded(r);
     return result;
 }
 } // namespace gfx
@@ -463,7 +474,8 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
         if (!exited && !terminated) {
             result.cancelled = cancel && cancel->load();
             result.timedOut = r.timeout.count() > 0 && now - started >= r.timeout;
-            if (result.cancelled || result.timedOut) { kill(-pid, SIGKILL); terminated = true; }
+            result.fileLimitExceeded = StagedFileLimitExceeded(r);
+            if (result.cancelled || result.timedOut || result.fileLimitExceeded) { kill(-pid, SIGKILL); terminated = true; }
         }
         if (exited && !eof && now - exitedAt >= std::chrono::milliseconds(100)) {
             kill(-pid, SIGKILL);
@@ -472,6 +484,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
         if (!exited || !eof) { pollfd fd{pipe.read, POLLIN, 0}; poll(&fd, 1, 10); }
     }
     result.exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    result.fileLimitExceeded = result.fileLimitExceeded || StagedFileLimitExceeded(r);
     return result;
 }
 } // namespace gfx

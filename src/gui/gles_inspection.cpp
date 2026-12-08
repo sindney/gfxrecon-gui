@@ -158,7 +158,7 @@ void Workspace::EditGlesShader(int operation){
     const auto replaySettings=GlesReplaySettings();
     Start("Compiling GLES shader on device",[this,capture,tools,serial,generation,key,source,selection,request,replaySettings]{
         const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);auto options=replaySettings;options.shaderOverride=request;
-        ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},capture->header.value("replay_package",std::string{}),
+        ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},std::nullopt,
             std::filesystem::u8path(tools.at("gles_retrace")),sessionsDir_.parent_path()/"replay-cache",options);
         WorkspaceResult result;result.selectionGeneration=generation;result.glesShaderCompile=true;result.glesShaderDocument=key;result.glesShaderCompiledText=source;
         result.message="GLES candidate compiled and linked on the replay device; Apply replays the selected draw.";return result;

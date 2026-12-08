@@ -771,6 +771,53 @@ helper cannot be used (or its configured path is empty).
 `integrity`, `raw_bytes` and `wire_bytes`. Every request performs a real replay;
 the timings describe that replay.
 
+### Convert an Android GLES RenderDoc frame
+
+The Windows Inspector build accepts one Android OpenGLES frame with RenderDoc
+frame schema `0x23`. Run `gfxrecon-cli setup renderdoc` once to download and
+verify the official Windows x64 portable ZIP. Inspector installs the bundle
+under `tools/renderdoc/1.43` in its settings directory. The same
+`--settings-dir` makes the installed decoder available to later commands.
+The setup command downloads the decoder. Conversion runs offline, and
+Inspector replays the resulting trace without RenderDoc.
+[RenderDoc 1.43 Windows x64 ZIP](https://renderdoc.org/stable/1.43/RenderDoc_1.43_64.zip)
+
+You can also point `renderdoccmd` in `gfxrecon_tools.json` at an existing
+RenderDoc 1.43 executable. This takes precedence over the managed copy. Keep
+the portable bundle together so the executable can load its DLLs. Run
+`gfxrecon-cli doctor` to verify the decoder and the apitrace 14.0 validator.
+The conversion receipt reports the capture producer version and frame schema
+separately.
+
+```text
+gfxrecon-cli setup renderdoc
+gfxrecon-cli convert rdc-to-trace --input capture.rdc --output frame.trace
+gfxrecon-cli replay gles --capture frame.trace --device
+gfxrecon-cli replay gles --capture frame.trace --device --execution 0
+```
+
+Conversion writes a standalone apitrace v6 file and an optional
+`frame.trace.conversion.json` provenance receipt. The receipt records input and
+output hashes, timings, the synthesized setup boundary, and the mapping from
+RenderDoc chunks to native call IDs. Pass a mapped ID to `replay gles --call`
+to inspect that draw.
+
+For GUI replay, open the trace with **Automatic** or select a phone under
+**Replay device**. Automatic uses Android for standalone GLES traces.
+The GUI and CLI use Inspector's bundled debuggable `replay-debug.apk` for a bare
+trace. Install that APK on the selected device. The CLI also accepts
+`--package PKG` to select a different debuggable package.
+
+The covered profile uses one EGL context, retained vertex and fragment GLSL,
+indexed draws, and the resource layouts and GL commands exercised by the
+Android fixture and game-map capture. Replay requires a GPU and driver that
+support the recorded GLES operations and formats. The converter reports the
+failing phase for unsupported state, malformed input, missing data and timeout.
+Choose a new output filename if the trace or receipt already exists. After a
+forced interruption, the trace can be used if publication completed and its
+hash matches the receipt. Retry under a new output name if an orphaned receipt
+blocks the original path.
+
 ### GLES application shader source associations
 
 `replay gles --device --call 23501181` selects an exact indexed native draw ID, as an alternative to `--execution`. Source companions under `<trace>.sources/<trace-sha>/program-sources.json` are used automatically by owned runners with `program_sources_protocol:1`; their content participates in replay cache identity.

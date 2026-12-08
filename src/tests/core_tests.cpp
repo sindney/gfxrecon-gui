@@ -57,6 +57,10 @@ void RunExportTests(const std::filesystem::path& root);
 void RunImageDecodeTests(const std::filesystem::path& root);
 void RunCliTests(const std::filesystem::path& root);
 void RunGlesTests(const std::filesystem::path& root);
+#ifdef GFXRECON_RDC_CONVERTER
+std::optional<int> RunRdcTestWorker(int argc, char** argv);
+void RunRdcConversionTests(const std::filesystem::path& root);
+#endif
 void RunGlesFakeDeviceTests(const std::filesystem::path& root);
 void RunReplayCliTests(const std::filesystem::path& root);
 void GpuMeasurementTests(const std::filesystem::path& root);
@@ -468,6 +472,9 @@ void ProcessTests(const std::string& self, const std::filesystem::path& dir) {
 }
 }
 int main(int argc, char** argv) {
+#ifdef GFXRECON_RDC_CONVERTER
+    if (const auto result = gfx::tests::RunRdcTestWorker(argc, argv)) return *result;
+#endif
 #ifdef _WIN32
     // The Windows CRT narrow argv uses the local code page; process APIs and
     // the application's path contract use UTF-8 instead.
@@ -702,6 +709,14 @@ int main(int argc, char** argv) {
     const auto dir = std::filesystem::temp_directory_path() / ("gfx-gui-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
         std::filesystem::create_directories(dir);
+#ifdef GFXRECON_RDC_CONVERTER
+        if (argc == 2 && std::string(argv[1]) == "--rdc-conversion-tests") {
+            gfx::tests::RunRdcConversionTests(dir);
+            std::filesystem::remove_all(dir);
+            std::cout << "RDC decoder and publication contract checks passed\n";
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string(argv[1]) == "--image-display-tests") {
             gfx::tests::ImageDisplayTests(dir);
             gfx::tests::ImageDisplayOutlineTests(dir);

@@ -1,5 +1,6 @@
 #include "core/tools.h"
 #include "core/log.h"
+#include "core/rdc_decoder.h"
 #include "platform/process.h"
 
 #include <fstream>
@@ -49,7 +50,8 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
     const std::pair<const char*, const char*> defaults[] = {
         {"convert", "gfxrecon-convert"}, {"info", "gfxrecon-info"}, {"extract", "gfxrecon-extract"}, {"optimize", "gfxrecon-optimize"},
         {"replay", "gfxrecon-replay"}, {"adb", "adb"}, {"compiler", "glslangValidator"},
-        {"disassembler", "spirv-dis"}, {"assembler", "spirv-as"}, {"validator", "spirv-val"}};
+        {"disassembler", "spirv-dis"}, {"assembler", "spirv-as"}, {"validator", "spirv-val"},
+        {"renderdoccmd", "renderdoccmd"}};
     auto bundled = exeDir / "tools";
 #ifdef __APPLE__
     if (exeDir.filename() == "MacOS" && exeDir.parent_path().filename() == "Contents")
@@ -60,6 +62,11 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
         const auto file = bundled / (std::string(executable) + suffix);
         tools[key] = std::filesystem::is_regular_file(file) ? file.u8string() : FindExecutablePath(executable);
     }
+#ifdef _WIN32
+    const auto managedRenderDoc = ManagedRdcDecoderDirectory(dir) / "renderdoccmd.exe";
+    if (std::filesystem::is_regular_file(managedRenderDoc))
+        tools["renderdoccmd"] = managedRenderDoc.u8string();
+#endif
     tools["astcenc"] = ResolveAstcenc(bundled);
     tools["layer"] = hasBundle ? (bundled / "layer").u8string() : "";
     tools["validation_layer"] = hasBundle ? (bundled / "validation").u8string() : "";
@@ -85,8 +92,13 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
         try {
             std::ifstream input(file, std::ios::binary);
             const auto config = nlohmann::json::parse(input);
-            for (auto it = config.begin(); it != config.end(); ++it)
-                if (tools.count(it.key()) && it.value().is_string()) tools[it.key()] = it.value().get<std::string>();
+            for (auto it = config.begin(); it != config.end(); ++it) {
+                if (!tools.count(it.key()) || !it.value().is_string()) continue;
+                const auto& value = it.value().get_ref<const std::string&>();
+                // Older portable settings may have saved an empty decoder path.
+                if (it.key() == "renderdoccmd" && value.empty()) continue;
+                tools[it.key()] = value;
+            }
         } catch (const std::exception& e) { LOGW("tools") << e.what(); }
     }
     return tools;
@@ -114,9 +126,9 @@ std::map<std::string, std::string> ProbeToolVersions(const ToolMap& tools, std::
         }
         ready[name] = false;
         if (path.empty()) { versions[name] = "Not configured"; continue; }
-        ProcessRequest request{path, {name == "adb" ? "version" : name == "apitrace" ? "version" : name == "astcenc" ? "-version" : "--version"}};
+        ProcessRequest request{path, {name == "adb" || name == "apitrace" || name == "renderdoccmd" ? "version" : name == "astcenc" ? "-version" : "--version"}};
         request.allowChildServices = name == "adb";
-        if (name == "astcenc") request.timeout = std::chrono::seconds(15);
+        if (name == "astcenc" || name == "renderdoccmd") request.timeout = std::chrono::seconds(15);
         const auto result = RunProcess(request, cancel);
         if (result.Success()) { versions[name] = result.output; ready[name] = true; }
         else versions[name] = result.cancelled ? "Operation cancelled" : result.timedOut ? "Tool timed out" :

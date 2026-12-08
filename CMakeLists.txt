@@ -238,6 +238,7 @@ set(CORE_SOURCES
     src/core/settings.cpp
     src/core/gles_capability.cpp
     src/core/tools.cpp
+    src/core/rdc_decoder.cpp
     src/core/image_io.cpp
     src/core/image_decode.cpp
     src/platform/process.cpp
@@ -421,10 +422,12 @@ set(CLI_SOURCES
     src/cli/commands_replay.cpp
     src/cli/commands_capture.cpp
     src/cli/commands_gles.cpp
+    src/cli/commands_convert.cpp
 )
 add_library(gfxrecon_cli_lib STATIC ${CLI_SOURCES})
 target_link_libraries(gfxrecon_cli_lib PUBLIC gfxrecon_core)
 target_include_directories(gfxrecon_cli_lib PRIVATE thirdparty/gfxreconstruct/external/stb)
+include(cmake/rdc.cmake)
 add_executable(gfxrecon_cli src/cli/main.cpp)
 add_dependencies(gfxrecon_cli gfxrecon_astcenc)
 set_target_properties(gfxrecon_cli PROPERTIES OUTPUT_NAME gfxrecon-cli)
@@ -444,6 +447,11 @@ add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_t
 target_include_directories(gfxrecon_core_tests PRIVATE src thirdparty/ImGuiColorTextEdit thirdparty/json/include)
 target_link_libraries(gfxrecon_core_tests PRIVATE gfxrecon_cli_lib gfxrecon_core imgui Threads::Threads spirv-cross-glsl)
 target_link_libraries(gfxrecon_core_tests PRIVATE gfxrecon_sqlite)
+if(TARGET gfxrecon_rdc_writer)
+    target_sources(gfxrecon_core_tests PRIVATE src/tests/rdc_conversion_tests.cpp)
+    target_compile_definitions(gfxrecon_core_tests PRIVATE GFXRECON_RDC_CONVERTER)
+    add_test(NAME rdc_conversion COMMAND gfxrecon_core_tests --rdc-conversion-tests)
+endif()
 if(MSVC)
     target_compile_options(gfxrecon_core_tests PRIVATE /utf-8)
     target_compile_definitions(gfxrecon_core_tests PRIVATE NOMINMAX)

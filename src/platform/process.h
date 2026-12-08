@@ -27,6 +27,8 @@ struct ProcessRequest {
     // Optional progress callback for bounded lines from the captured output pipe.
     // It may run on the pipe reader thread and completes before RunProcess returns.
     std::function<void(std::string_view)> onOutputLine;
+    // Stop a worker if any staged artifact crosses its byte budget.
+    std::map<std::filesystem::path, uintmax_t> stagedFileLimits;
 };
 struct ProcessResult {
     int exitCode = -1;
@@ -34,7 +36,8 @@ struct ProcessResult {
     bool cancelled = false;
     bool timedOut = false;
     bool outputTruncated = false;
-    bool Success() const { return exitCode == 0 && !cancelled && !timedOut; }
+    bool fileLimitExceeded = false;
+    bool Success() const { return exitCode == 0 && !cancelled && !timedOut && !fileLimitExceeded; }
 };
 // Throws on launch/setup failure. Never invokes a command shell.
 ProcessResult RunProcess(const ProcessRequest& request, const std::atomic_bool* cancel = nullptr);

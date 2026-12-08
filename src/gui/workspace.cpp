@@ -918,14 +918,14 @@ void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Jso
 #else
         const auto retrace = std::filesystem::u8path(exe).parent_path() / "glretrace";
 #endif
-        const bool deviceReplay = mode == ReplayMode::Android || (mode == ReplayMode::Automatic && (capture->header.contains("replay")||!capture->header.value("replay_package",std::string{}).empty()));
+        const bool deviceReplay = mode != ReplayMode::Local;
         const auto replay = [&] {
             if (deviceReplay) {
                 const auto target = ResolveReplayTarget(ReplayMode::Android, true, serial, tools.at("adb"), &cancel_);
                 auto options=replaySettings;options.shaderOverride=effective;options.meshInstance=meshInstance;options.postVs=postVs;options.subdraw=execution>=0?subdraw:-1;options.diagnostic=diagnostic;
                 options.allowDiagnosticFallback=true;
                 return ReplayGlesTraceAndroid(*capture, selected, {tools.at("adb"), target.serial, &cancel_},
-                    capture->header.value("replay_package", std::string{}), std::filesystem::u8path(tools.at("gles_retrace")), sessionsDir_.parent_path() / "replay-cache",options);
+                    std::nullopt, std::filesystem::u8path(tools.at("gles_retrace")), sessionsDir_.parent_path() / "replay-cache",options);
             }
             if(!effective.empty())throw std::runtime_error("GLES shader edits require the owned Android replay backend");
             return ReplayGlesTrace(*capture, selected, retrace, sessionsDir_.parent_path() / "replay-cache", &cancel_);
@@ -1432,7 +1432,7 @@ void Workspace::RefreshDevices() {
 }
 std::string Workspace::ReplayDeviceLabel() const {
     if(replayMode_==ReplayMode::Local)return LocalReplayLabel();
-    const bool android=replayMode_==ReplayMode::Android||(capture_&&capture_->android);
+    const bool android = replayMode_ == ReplayMode::Android || (capture_ && (capture_->IsGles() || capture_->android));
     std::string selected=LocalReplayLabel();
     if(android){
         auto serial=androidSerial_;

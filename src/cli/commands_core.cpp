@@ -1,5 +1,6 @@
 #include "cli/cli.h"
 #include "core/gles_capability.h"
+#include "core/rdc_decoder.h"
 #include "core/tools.h"
 #include "replay/replay.h"
 #include "platform/adb.h"
@@ -59,6 +60,16 @@ Json Doctor(Context& context, const Args& args) {
                               {"available", ready["validation_layer"]}}},
         {"caches", {{"capture_index", context.CaptureCache().u8string()}, {"replay", context.ReplayCache().u8string()}}}};
     if (!deviceError.empty()) result["device_error"] = deviceError;
+    const auto decoder = InspectRdcDecoder(context.tools, context.cancel, !args.Has("no-versions"));
+    result["rdc_to_trace"] = {{"decoder", decoder.path}, {"decoder_version", decoder.identity},
+                              {"decoder_verified", decoder.available}, {"frame_schema", kRdcFrameSchema}};
+#ifdef GFXRECON_RDC_CONVERTER
+    result["rdc_to_trace"]["available"] = decoder.available && glesValidator.available;
+#else
+    result["rdc_to_trace"]["available"] = false;
+    result["rdc_to_trace"]["reason"] = "This build does not include the Windows RDC converter";
+#endif
+    if (!decoder.reason.empty()) result["rdc_to_trace"]["decoder_reason"] = decoder.reason;
     return result;
 }
 } // namespace

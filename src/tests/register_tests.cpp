@@ -523,6 +523,43 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             }
         };
     }
+    if (std::getenv("GFXRECON_GUI_RDC_FIXTURE") && std::getenv("GFXRECON_GUI_RDC_GAME_MAP") &&
+        std::getenv("GFXRECON_GUI_GLES_SERIAL")) {
+        t = IM_REGISTER_TEST(engine, "gles", "converted bare GLES traces automatically replay on Android");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            const std::string serial = std::getenv("GFXRECON_GUI_GLES_SERIAL");
+            ReplayDeviceAction(ctx, w, (serial + " (device)").c_str(), false);
+            w.SetReplayMode(gfx::ReplayMode::Automatic);
+            for (const auto& [variable, drawCount] : {std::pair{"GFXRECON_GUI_RDC_FIXTURE", 17u},
+                                                       std::pair{"GFXRECON_GUI_RDC_GAME_MAP", 172u}}) {
+                w.Open(std::getenv(variable));
+                IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && !w.HasPendingWork() && w.CurrentCapture() &&
+                                                            w.BaselineImage().Width() > 0; }, 90));
+                const auto capture = w.CurrentCapture();
+                IM_CHECK(capture->IsGles() && capture->frames == 1 && !capture->header.contains("replay_package"));
+                IM_CHECK(w.ReplayDeviceLabel().find("Android " + serial) != std::string::npos);
+                IM_CHECK_EQ(capture->executions.size(), drawCount);
+                w.SelectExecution(0, true);
+                WaitForWorkspace(ctx, w);
+                IM_CHECK(!w.GlesState().empty());
+                const auto& program = w.GlesState().at("program");
+                IM_CHECK(program.value("source_available", false));
+                for (const auto& stage : program.at("stages"))
+                    IM_CHECK(!stage.value("source", std::string{}).empty());
+                bool output = false;
+                for (const auto& resource : w.Resources()) output |= resource.metadata.value("category", "") == "output";
+                IM_CHECK(output);
+                ImGui::SetWindowFocus("Pipeline");
+                ctx->Yield(3);
+                ctx->SetRef("//Pipeline");
+                ctx->ItemClick("**/VTX");
+                ctx->ItemClick("**/Mesh");
+                IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && w.Mesh().InputVertexCount() > 0; }, 30));
+            }
+        };
+    }
     if(std::getenv("GFXRECON_GUI_GLES_GAMEPLAY_SAMPLE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
         t=IM_REGISTER_TEST(engine,"gles","real gameplay frame and retained GLSL inspection");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
@@ -2203,12 +2240,13 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             ctx->SetRef("//Shader");
             wait();
             IM_CHECK(workspace.Editor().GetText().find("#version")!=std::string::npos);
-            ctx->ComboClick("##representation/SPIR-V assembly");
+            IM_CHECK(ComboDiscovered(ctx, "##representation", "SPIR-V assembly"));
             IM_CHECK(workspace.Editor().GetText().find("OpEntryPoint") != std::string::npos);
-            ctx->ComboClick("##representation/Debug metadata");
+            IM_CHECK(ComboDiscovered(ctx, "##representation", "Debug metadata"));
             IM_CHECK(workspace.Editor().GetText().find("binary_sha256") != std::string::npos);
             IM_CHECK(workspace.Editor().IsReadOnly());
-            ctx->ComboClick("##representation/Reconstructed GLSL");
+            IM_CHECK(ComboDiscovered(ctx, "##representation", "Reconstructed GLSL"));
+            IM_CHECK(workspace.Editor().GetText().find("#version") != std::string::npos);
             ctx->SetRef("//Shader"); ctx->ItemClick("Edit");
             auto* window = EditorWindow();
             IM_CHECK(window != nullptr);

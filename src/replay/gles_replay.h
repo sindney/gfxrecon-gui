@@ -3,6 +3,7 @@
 #include "platform/process.h"
 #include "platform/adb.h"
 #include "analysis/resources.h"
+#include <optional>
 
 namespace gfx {
 // A replay selector is an apitrace call number, never a GFXReconstruct block ID.
@@ -52,7 +53,7 @@ GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelecti
                                const std::atomic_bool* cancel = nullptr);
 // Our Android EGL pbuffer runner executes on the selected device, not a RenderDoc server.
 GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture, const GlesReplaySelection& selection,
-                                      const AdbConnection& adb, const std::string& package,
+                                      const AdbConnection& adb, const std::optional<std::string>& packageOverride,
                                       const std::filesystem::path& runner, const std::filesystem::path& cache,
                                       const GlesReplayOptions& options = {});
 // Explicitly release our app-private input cache; host replay outputs remain available.
