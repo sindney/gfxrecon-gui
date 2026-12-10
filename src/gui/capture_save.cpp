@@ -27,7 +27,7 @@ void Workspace::RequestCaptureSave(const std::filesystem::path& file,bool saveAs
     if(!std::filesystem::is_regular_file(previous,pathError))previous=source;
     if(saveAs) {
         const bool isTrace=source.extension()==".trace";
-        const auto chosen=tpl::SaveFileDialog(isTrace?"apitrace GLES capture":"GFXReconstruct capture",isTrace?"trace":"gfxr",previous.filename().u8string().c_str(),previous.parent_path().u8string().c_str());
+        const auto chosen=tpl::SaveFileDialog(isTrace?"OpenGL apitrace capture":"GFXReconstruct capture",isTrace?"trace":"gfxr",previous.filename().u8string().c_str(),previous.parent_path().u8string().c_str());
         if(!chosen)return;
         destination=std::filesystem::u8path(*chosen);
     }

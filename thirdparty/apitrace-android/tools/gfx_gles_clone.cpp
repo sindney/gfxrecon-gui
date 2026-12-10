@@ -9,7 +9,9 @@
 namespace gfxgles {
 namespace {
 using Json=nlohmann::json;
+#ifndef GFXRECON_DESKTOP_GL_INSPECTION
 GLuint retainedOverride=0;
+#endif
 void clear(){while(glGetError()!=GL_NO_ERROR){}}
 GLenum stage(const std::string& name){return name=="vertex"?GL_VERTEX_SHADER:name=="fragment"?GL_FRAGMENT_SHADER:0;}
 bool copyUniform(GLuint original,GLint from,GLint to,GLenum type){
@@ -98,6 +100,7 @@ unsigned cloneProgram(const Json& info,const Json& edits,bool positions,std::str
     }
     glUseProgram(old);clear();if(!error.empty()){glDeleteProgram(result);return 0;}return result;
 }
+#ifndef GFXRECON_DESKTOP_GL_INSPECTION
 void finishShaderOverride(){if(retainedOverride){glUseProgram(0);glDeleteProgram(retainedOverride);retainedOverride=0;}}
 void applyShaderOverride(Json& state){
     const auto* file=std::getenv("GFX_GLES_SHADER_OVERRIDE");if(!file)return;
@@ -155,4 +158,5 @@ void probeBinaryVertexStage(Json& state){
     }
     report["error"]=error;glBindProgramPipeline(oldPipeline);glUseProgram(oldProgram);if(pipeline)glDeleteProgramPipelines(1,&pipeline);if(fragment)glDeleteProgram(fragment);if(control)glDeleteProgram(control);if(vertex)glDeleteProgram(vertex);clear();report["elapsed_ms"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();state["binary_stage_probe"]=report;
 }
+#endif
 }

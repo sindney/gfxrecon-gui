@@ -78,7 +78,7 @@ bool Workspace::PrepareGlesShaderDocument(){
     if(inserted)document={source,source,"","",programKey,glesShaderStage_};
     const bool changed=glesShaderDocumentKey_!=key;
     if(changed){
-        glesShaderDocumentKey_=key;representation_=source.empty()?packaged.empty()?3:2:0;readOnly_=document.readOnly;
+        glesShaderDocumentKey_=key;representation_=source.empty()?packaged.empty()?3:2:0;readOnly_=capture_->IsDesktopGl()||document.readOnly;
         glsl_=document.text;originalGlsl_=document.original;capturedSource_=packaged;exportedGlsl_.clear();originalAssembly_.clear();
         resetShaderScroll_=true;
     }
@@ -87,7 +87,7 @@ bool Workspace::PrepareGlesShaderDocument(){
         glesShaderInterfaceKey_=interfaceKey;Json interface=Json::object();
         for(const auto* field:{"attributes","uniforms","uniform_blocks","storage_blocks","outputs"})interface[field]=effective.value(field,Json::array());
         assembly_=originalAssembly_=interface.dump(2);
-        shaderMetadata_=Json{{"api","gles"},{"native_call",glesState_.at("call")},{"stage",glesShaderStage_},{"captured_program",summary(program)},{"effective_program",summary(effective)}}.dump(2);
+        shaderMetadata_=Json{{"api",glesState_.at("api")},{"native_call",glesState_.at("call")},{"stage",glesShaderStage_},{"captured_program",summary(program)},{"effective_program",summary(effective)}}.dump(2);
     }
     shader_.stage=glesShaderStage_;shader_.entry="main";shader_.module=shader&&shader->contains("trace_shader")&&shader->at("trace_shader").is_number()?shader->at("trace_shader").get<uint64_t>():0;
     shaderPath_=capture_->source.u8string();shaderSelectionGeneration_=selectionGeneration_;

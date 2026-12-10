@@ -88,6 +88,7 @@ void Workspace::Init(const std::filesystem::path& dir) {
             androidSerial_ = saved.value("android_serial", std::string{});
             captureMode_ = saved.value("capture_mode", 0) == 1 ? 1 : 0;
             captureApi_ = saved.value("capture_api", 0) == 1 ? 1 : 0;
+            captureDesktopGl_ = saved.value("capture_desktop_gl", false);
             glesFullHistory_ = saved.value("gles_full_history", true);
             glesRetainShaderSources_ = saved.value("gles_retain_shader_sources",true);
             glesProgramCache_=saved.value("gles_program_cache",true);glesCompilerWorkers_=saved.value("gles_compiler_workers",8)==4?4:8;
@@ -133,7 +134,8 @@ void Workspace::SaveConfiguration() const {
     WriteText(settingsDir_ / "gfxrecon_tools.json", Json(tools_).dump(2));
     WriteText(settingsDir_ / "gfxrecon_preferences.json", Json{{"replay_mode", static_cast<int>(replayMode_)}, {"android_serial", androidSerial_}, {"optimize_replay",optimizeReplay_},{"validation_replay",validationReplay_},{"phone_screen_off",phoneScreenOff_},
         {"full_draw_replay",fullDrawReplay_}, {"memory_translation", memoryTranslation_},
-        {"capture_mode", captureMode_}, {"capture_api", captureApi_}, {"capture_package", capturePackage_}, {"capture_arguments", captureArguments_},
+        {"capture_mode", captureMode_}, {"capture_api", captureApi_}, {"capture_desktop_gl", captureDesktopGl_},
+        {"capture_package", capturePackage_}, {"capture_arguments", captureArguments_},
         {"gles_full_history", glesFullHistory_}, {"gles_retain_shader_sources",glesRetainShaderSources_},
         {"gles_history_disk_mib", glesHistoryMiB_}, {"gles_history_time_seconds", glesHistorySeconds_},
         {"gles_program_cache",glesProgramCache_},{"gles_compiler_workers",glesCompilerWorkers_},
@@ -380,7 +382,7 @@ void Workspace::Poll() {
             if(validationReport_.is_object()&&validationReport_.value("status",std::string{})=="running")validationReport_={{"status","unavailable"},{"enabled",false},{"message",result.message}};
         }
         if(result.failed){if(!result.validationReport.is_null()){validationReport_=std::move(result.validationReport);resourceTab_=2;resourceTabRequest_=true;focusResources_=true;}status_=result.message;jobFailed_=true;CompleteOperation(PanelState::Failed,status_);LOGE("replay")<<status_;if(!result.unlockRequired)ReportProblem(jobName_,status_);return;}
-        if (result.drawPreview && !validationReplay_ && !(capture_ && capture_->IsGles())) { CacheInspection(result); displayedInspectionKey_ = result.inspectionCacheKey; }
+        if (result.drawPreview && !validationReplay_ && !(capture_ && capture_->IsGlTrace())) { CacheInspection(result); displayedInspectionKey_ = result.inspectionCacheKey; }
         if (result.capture) {
             mesh_.Release(); meshGeneration_ = meshRequestGeneration_ = 0; meshInstance_ = 0;
             focusFrames_ = !captureInProgress_;
@@ -392,7 +394,7 @@ void Workspace::Poll() {
             perfCapabilities_ = Json(); perfResult_ = Json(); perfValidationError_.clear(); perfPlotCache_.clear();
             panelStatuses_["Perf"] = {PanelState::Inactive, "Capture changed; probe GPU performance capabilities."};
             session_ = result.session;
-            selectedEvent_ = 0; frame_ = 1; inspectedPipeline_ = 0;drawVisualization_=0;preferredGlesVisualization_=0;
+            selectedEvent_ = 0; frame_ = 1; inspectedPipeline_ = 0;drawVisualization_=0;preferredGlVisualization_=0;
             displayedDraw_ = -1; pendingDraw_ = false;
             imageView_=0;InvalidateDrawResources();validationReport_=Json();
             shaderDocuments_.clear();executionStatuses_.clear();
@@ -439,23 +441,19 @@ void Workspace::Poll() {
         if (result.liveSession) { liveCapture_ = std::move(result.liveSession); }
         if (result.glesSession) { glesSession_ = std::move(result.glesSession); glesHistoryConsumed_ = false; }
         if (result.glesSessionEnded) { glesSession_.reset(); }
-        if (!result.replayImage.empty() && !result.meshPreview && (!result.drawPreview || (capture_ && capture_->IsGles()))) {
-            if (result.replayImage.extension() == ".png") image_.LoadPng(result.replayImage);
-            else {
-                const auto primary=std::find_if(result.resources.begin(),result.resources.end(),[&](const auto& asset){return asset.file==result.replayImage;});
-                if(capture_&&capture_->IsGles()&&primary!=result.resources.end())image_.LoadBmp(result.replayImage,primary->metadata.value("aspect",std::string{}),ImageDisplayFormat(primary->metadata));
-                else image_.LoadBmp(result.replayImage);
-            }
+        if (!result.replayImage.empty() && !result.meshPreview && (!result.drawPreview || (capture_ && capture_->IsGlTrace()))) {
+            LoadReplayImage(result.replayImage, result.resources, result.depthPreview);
         }
         if(!result.indirectParameters.is_null())indirectParameters_=std::move(result.indirectParameters);
         if (result.replayResult) {
-            if (result.drawPreview && capture_ && capture_->IsGles()) {
+            const bool glDrawPreview = result.drawPreview && capture_ && capture_->IsGlTrace();
+            if (glDrawPreview) {
                 imageView_ = 0;
                 if (!result.glesPostVs) focusImage_ = true;
                 executionStatuses_[static_cast<size_t>(result.dumpExecution)] = {PanelState::Success, result.message};
             }
             if (!automatic && !result.meshPreview && !result.drawPreview) focusImage_ = true;
-            if (result.drawPreview) { displayedDraw_ = result.dumpExecution; }
+            if (result.drawPreview) { displayedDraw_ = result.dumpExecution; displayedDepthPreview_ = result.depthPreview; }
             else if (!result.meshPreview) displayedDraw_ = -1;
             lastReplayTarget_ = std::move(result.replayTarget);
             if (result.overrides != activeOverrides_) {
@@ -467,11 +465,11 @@ void Workspace::Poll() {
             }
             activeOverrides_ = std::move(result.overrides);
             hasComparison_ = !result.modifiedImage.empty();
-            if(result.drawPreview&&capture_&&capture_->IsGles()){
+            if (glDrawPreview) drawVisualization_ = glesDisplayedMode_ = result.glesMode;
+            if(glDrawPreview&&(capture_->IsGles()||!result.glesState.empty())){
                 if(glesDiagnosticScope_!=result.glesScope){diagnosticResources_.clear();glesDiagnosticImages_.clear();glesDiagnosticReports_.clear();glesOriginalState_=Json::object();glesDiagnosticScope_=result.glesScope;}
                 if(result.glesMode==0||glesOriginalState_.empty()){glesOriginalState_=result.glesState;glesOriginalState_.erase("diagnostic");}
                 diagnosticResources_[result.glesMode]=result.resources;glesDiagnosticImages_[result.glesMode]=result.replayImage;
-                drawVisualization_=glesDisplayedMode_=result.glesMode;
                 if(result.glesState.contains("diagnostic"))glesDiagnosticReports_[result.glesMode]=result.glesState.at("diagnostic");
                 diagnosticSubdraw_=result.glesSubdraw;
                 mesh_.Release();meshGeneration_=meshRequestGeneration_=0;
@@ -486,7 +484,7 @@ void Workspace::Poll() {
                 drawHasInputs_=true;diagnosticExecution_=result.dumpExecution;imageShownGeneration_=selectionGeneration_;
                 ResetImageDocuments();
             }
-            if(result.dumpExecution>=0 && !(capture_ && capture_->IsGles())){
+            if(result.dumpExecution>=0 && !(capture_ && capture_->IsGlTrace())){
                 resources_=std::move(result.resources);dumpBlock_=result.dumpBlock;dumpExecution_=result.dumpExecution;imageView_=1;
                 diagnosticResources_=std::move(result.diagnosticResources);diagnosticErrors_=std::move(result.diagnosticErrors);uvDetail_=std::move(result.uvDetail);
                 diagnosticExecution_=result.dumpExecution;diagnosticSubdraw_=selectedSubdraw_;
@@ -572,7 +570,7 @@ void Workspace::Poll() {
         jobFailed_ = !cancel_;
         // A failed diagnostic leaves the previous pixels visible. Keep their
         // mode label accurate, including cancellation during a mode switch.
-        if(capture_&&capture_->IsGles()&&jobName_=="Replaying GLES draw"&&!pendingDraw_)drawVisualization_=glesDisplayedMode_;
+        if(capture_&&capture_->IsGlTrace()&&(jobName_=="Replaying GLES draw"||jobName_=="Replaying OpenGL draw")&&!pendingDraw_)drawVisualization_=glesDisplayedMode_;
         status_ = e.what(); captureError_ = status_;
         if(validationReport_.is_object()&&validationReport_.value("status",std::string{})=="running")validationReport_={{"status","failed"},{"message",status_}};
         CompleteOperation(cancel_ ? PanelState::Inactive : PanelState::Failed, status_);
@@ -658,12 +656,12 @@ void Workspace::SelectExecution(size_t index, bool preview) {
     selectedExecution_ = static_cast<int>(index);
     revealExecution_ = true;
     revealPipeline_=true;
-    if (preview && capture_->IsGles()) {
+    if (preview && capture_->IsGlTrace()) {
         image_.Release(); InvalidateDrawResources();
-        drawVisualization_ = capture_->events[selectedEvent_].name.find("Draw") != std::string::npos ? preferredGlesVisualization_ : 0;
+        drawVisualization_ = capture_->events[selectedEvent_].name.find("Draw") != std::string::npos ? preferredGlVisualization_ : 0;
         imageView_=0;pendingFrame_=0;previewPaused_=false;
         pendingDraw_=true; drawRequestedAt_=std::chrono::steady_clock::now();
-        executionStatuses_[index]={PanelState::Running,"Queued genuine GLES draw replay"};
+        executionStatuses_[index]={PanelState::Running,"Queued OpenGL draw replay"};
         return;
     }
     if (preview && !CaptureSessionActive() && capture_->source.extension() == ".gfxr") {
@@ -676,20 +674,29 @@ void Workspace::SelectExecution(size_t index, bool preview) {
 }
 void Workspace::SetDrawVisualization(int mode,int subdraw){
     if(!capture_||selectedExecution_<0||mode<0||mode>5||subdraw< -1)return;
-    if(capture_->IsGles()){
-        if(selectedSubdraw_==subdraw&&drawVisualization_==mode){preferredGlesVisualization_=mode;return;}
-        if(mode){const auto capability=glesState_.value("diagnostic_capabilities",Json::object());const auto modes=capability.value("modes",Json::array());if(std::find(modes.begin(),modes.end(),Json(mode))==modes.end()){ReportProblem("GLES diagnostic unavailable",mode==4?capability.value("uv_unavailable",capability.value("unavailable",std::string("UV metadata unavailable"))):capability.value("unavailable",std::string("Replay this draw to read its diagnostic support")),"gles-diagnostic");return;}}
-        if (drawVisualization_ != mode) preferredGlesVisualization_ = mode;
+    if(capture_->IsGlTrace()){
+        const bool device=capture_->IsGles();
+        if(!device&&subdraw>=0)return;
+        if (selectedSubdraw_ == subdraw && drawVisualization_ == mode) {
+            preferredGlVisualization_ = mode;
+            return;
+        }
+        if(mode){const auto capability=glesState_.value("diagnostic_capabilities",Json::object());const auto modes=capability.value("modes",Json::array());if(std::find(modes.begin(),modes.end(),Json(mode))==modes.end()){ReportProblem("OpenGL diagnostic unavailable",mode==4?capability.value("uv_unavailable",capability.value("unavailable",std::string("UV metadata unavailable"))):capability.value("unavailable",std::string("Replay this draw to read its diagnostic support")),"gles-diagnostic");return;}}
+        if (drawVisualization_ != mode) preferredGlVisualization_ = mode;
         if(imageTab_>=0&&imageTab_<int(imageTabs_.size()))pendingImageSelection_=imageTabs_[imageTab_].metadata;
         const bool sameSubdraw=selectedSubdraw_==subdraw;if(Busy())cancel_=true;selectedSubdraw_=subdraw;drawVisualization_=mode;++selectionGeneration_;
         if(sameSubdraw&&glesDiagnosticImages_.count(mode)&&diagnosticResources_.count(mode)){
             resources_=diagnosticResources_.at(mode);glesState_=glesOriginalState_;if(mode&&glesDiagnosticReports_.count(mode))glesState_["diagnostic"]=glesDiagnosticReports_.at(mode);
-            const auto file=glesDiagnosticImages_.at(mode);if(file.extension()==".png")image_.LoadPng(file);else{const auto primary=std::find_if(resources_.begin(),resources_.end(),[&](const auto& asset){return asset.file==file;});image_.LoadBmp(file,primary==resources_.end()?std::string{}:primary->metadata.value("aspect",std::string{}),primary==resources_.end()?std::string{}:ImageDisplayFormat(primary->metadata));}
-            glesDisplayedMode_=mode;ResetImageDocuments();imageShownGeneration_=selectionGeneration_;pendingDraw_=false;status_="Loaded cached GLES display mode; original resource samples retained.";return;
+            const auto& file=glesDiagnosticImages_.at(mode);
+            const auto primary=std::find_if(resources_.begin(),resources_.end(),[&](const auto& asset){return asset.file==file;});
+            if(!device)displayedDepthPreview_=primary!=resources_.end()&&primary->metadata.value("aspect",std::string{})=="DEPTH";
+            if(!file.empty())LoadReplayImage(file, resources_, displayedDepthPreview_);
+            glesDisplayedMode_=mode;ResetImageDocuments();imageShownGeneration_=selectionGeneration_;pendingDraw_=false;
+            status_="Loaded cached OpenGL display mode.";return;
         }
         if(!sameSubdraw)InvalidateDrawResources();
         pendingDraw_=true;previewPaused_=false;imageView_=0;drawRequestedAt_=std::chrono::steady_clock::now();
-        executionStatuses_[selectedExecution_]={PanelState::Running,"Queued genuine GLES display/subdraw replay"};return;
+        executionStatuses_[selectedExecution_]={PanelState::Running,"Queued OpenGL diagnostic replay"};return;
     }
     if(drawVisualization_==mode&&selectedSubdraw_==subdraw)return;
     if(imageTab_>=0&&imageTab_<int(imageTabs_.size()))pendingImageSelection_=imageTabs_[imageTab_].metadata;
@@ -749,7 +756,7 @@ void Workspace::ShowShaderDocument(const WorkspaceResult& document,bool focus){
             if(focus){focusShader_=true;resourceTab_=0;resourceTabRequest_=true;}
 }
 void Workspace::LoadShader(const ShaderStage& stage) {
-    if(capture_&&capture_->IsGles()){
+    if(capture_&&capture_->IsGlTrace()){
         glesShaderStage_=inspection::StageName(stage.stage);glesShaderDocumentKey_.clear();focusShader_=true;return;
     }
 
@@ -758,29 +765,6 @@ void Workspace::LoadShader(const ShaderStage& stage) {
     const auto cached=shaderDocuments_.find(ShaderKey(stage));
     if(cached!=shaderDocuments_.end()){if(Busy()&&autoReplayRunning_&&jobExecution_<0)cancel_=true;ShowShaderDocument(*cached->second,true);return;}
     if(Busy()&&autoReplayRunning_&&jobExecution_==selectedExecution_){focusShader_=true;return;}
-    if (capture_ && capture_->IsGles()) {
-        WorkspaceResult doc;
-        doc.shader = true;
-        doc.shaderInfo = stage;
-        const auto obj = capture_->objects.find(stage.module);
-        const std::string src = (obj != capture_->objects.end() && obj->second.createInfo.is_object())
-            ? obj->second.createInfo.value("source", std::string{}) : std::string{};
-        if (!src.empty()) {
-            doc.text = src;
-            doc.capturedSource = src;
-            doc.shaderMetadata = obj->second.createInfo.dump(2);
-            doc.message = "Loaded GLSL source recorded in the OpenGL ES trace (glShaderSource).";
-        } else {
-            doc.text = "// OpenGL ES Program " + std::to_string(stage.module) +
-                "\n// GLSL source was not recorded in this trace window (the program was compiled before the on-demand trigger or loaded via glProgramBinary).\n";
-            doc.message = "Program " + std::to_string(stage.module) + " has no GLSL source in this trace slice.";
-        }
-        doc.shaderEditLimitation = "Shader replacement is not supported for OpenGL ES apitrace captures.";
-        shaderDocuments_[ShaderKey(stage)] = std::make_shared<WorkspaceResult>(doc);
-        ShowShaderDocument(doc, true);
-        status_ = doc.message;
-        return;
-    }
     const auto path = session_ / "shaders" / ("sh" + std::to_string(stage.module));
     if (!std::filesystem::is_regular_file(path)) {
         status_ = "No extracted binary for this module. Inline/library paths are not enabled.";
@@ -890,6 +874,52 @@ void Workspace::DrawReplayUnlock(){
     if(ImGui::Button("Continue inspecting")){blockedReplay_.reset();ImGui::CloseCurrentPopup();}
     ImGui::EndPopup();
 }
+void Workspace::LoadReplayImage(const std::filesystem::path& file,
+                                const std::vector<ResourceArtifact>& resources, bool depthPreview) {
+    const auto primary=std::find_if(resources.begin(),resources.end(),[&](const auto& asset){return asset.file==file;});
+    const auto metadata=primary==resources.end()?Json::object():primary->metadata;
+    const auto aspect=metadata.value("aspect",depthPreview?std::string("DEPTH"):std::string{});
+    if (file.extension() == ".png")
+        image_.LoadPng(file,ImageDisplayFormat(metadata),aspect,metadata.value("readback_format",std::string{}));
+    else image_.LoadBmp(file,aspect,ImageDisplayFormat(metadata));
+}
+
+void Workspace::ReplayOpenGlFrame(uint32_t frame, int execution) {
+    const auto capture = capture_;
+    const auto apitrace = tools_.at("apitrace");
+    const auto generation = selectionGeneration_;
+    const auto diagnostic = execution >= 0 ? drawVisualization_ : 0;
+    const auto name = execution >= 0 ? "Replaying OpenGL draw" : "Replaying OpenGL frame";
+    Start(name, [this, capture, apitrace, frame, execution, generation, diagnostic] {
+        const auto selection = SelectGlesReplay(*capture, frame, execution);
+        const auto result = ReplayGlesTrace(*capture, selection, FindGlRetrace(apitrace),
+                                          sessionsDir_.parent_path() / "replay-cache", &cancel_, diagnostic, true);
+        WorkspaceResult replay;
+        replay.selectionGeneration = generation;
+        replay.replayResult = true;
+        replay.replayFrame = selection.frame;
+        replay.replayImage = result.image;
+        replay.replayTarget = "Local glretrace / call " + std::to_string(selection.call);
+        replay.message = std::string(result.depthPreview ? "OpenGL depth preview for call " : "OpenGL preview for call ") + std::to_string(selection.call);
+        if (!result.diagnosticUnavailable.empty())
+            replay.message += ". Showing Original. " + result.diagnosticUnavailable;
+        if (selection.draw) {
+            replay.glesMode = result.diagnosticUnavailable.empty() ? diagnostic : 0;
+            if (result.pipeline.empty())
+                replay.message += ". Full draw inspection requires the Inspector glretrace and an OpenGL 3.3 or newer replay context.";
+            replay.drawPreview = true;
+            replay.dumpExecution = execution;
+            replay.depthPreview = result.depthPreview;
+            replay.dumpBlock = capture->events.at(capture->executions.at(execution).event).block;
+            replay.glesState = result.pipeline;
+            replay.resources = result.resources;
+            replay.glesScope = std::to_string(selection.call);
+        }
+        return replay;
+    }, execution >= 0 ? JobKind::Dump : JobKind::Replay, execution >= 0 ? 0 : frame);
+    if (execution >= 0 && Busy() && jobName_ == name) jobExecution_ = execution;
+}
+
 void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Json& shaderOverride,const std::map<std::string,std::string>& applied,bool postVs) {
     if (!capture_ || !capture_->IsGles()) return;
     if(postVs)drawVisualization_=0;
@@ -1237,9 +1267,10 @@ void Workspace::ApplyCandidate() {
     }, JobKind::Replay, frame);
 }
 void Workspace::DrawShader() {
-    const bool gles=capture_&&capture_->IsGles();const bool glesCurrent=gles&&PrepareGlesShaderDocument();
+    const bool gles=capture_&&capture_->IsGlTrace();const bool glesCurrent=gles&&PrepareGlesShaderDocument();
+    const bool glesEditing=capture_&&capture_->IsGles();
     auto glesDocument=glesShaderDocuments_.find(glesShaderDocumentKey_);
-    bool glesEditable=glesCurrent&&glesDocument!=glesShaderDocuments_.end()&&!glesDocument->second.original.empty()&&shaderEditLimitation_.empty();
+    bool glesEditable=glesEditing&&glesCurrent&&glesDocument!=glesShaderDocuments_.end()&&!glesDocument->second.original.empty()&&shaderEditLimitation_.empty();
     if (focusShader_) { ImGui::SetNextWindowFocus(); focusShader_ = false; }
     const bool visible = ImGui::Begin("Shader");
     if (!visible) { ImGui::End(); return; }
@@ -1260,7 +1291,7 @@ void Workspace::DrawShader() {
         if(ImGui::BeginCombo("##shader-stage",current.c_str())){
             for(const auto& stage:choices){const auto label=inspection::StageName(stage.stage);if(ImGui::Selectable(label.c_str(),label==current)){LoadShader(stage);changedStage=true;}}ImGui::EndCombo();
         }
-        if(gles&&changedStage){PrepareGlesShaderDocument();glesDocument=glesShaderDocuments_.find(glesShaderDocumentKey_);glesEditable=glesDocument!=glesShaderDocuments_.end()&&!glesDocument->second.original.empty()&&shaderEditLimitation_.empty();}
+        if(gles&&changedStage){PrepareGlesShaderDocument();glesDocument=glesShaderDocuments_.find(glesShaderDocumentKey_);glesEditable=glesEditing&&glesDocument!=glesShaderDocuments_.end()&&!glesDocument->second.original.empty()&&shaderEditLimitation_.empty();}
         ImGui::SameLine();if(gles)ImGui::TextDisabled("%s | %s",glesShaderObjectLabel_.c_str(),shader_.entry.c_str());else ImGui::TextDisabled("Module %llu | %s",shader_.module,shader_.entry.c_str());
     }
     const char* formats[] = {gles?glesShaderAssociatedSource_?"Associated GLSL":"Captured GLSL":"Reconstructed GLSL", gles?"Program interface":"SPIR-V assembly", gles&&glesShaderAssociatedSource_?"Application source":"Captured source", gles?"Program / binary provenance":"Debug metadata"};
@@ -1278,7 +1309,7 @@ void Workspace::DrawShader() {
     ImGui::SetItemTooltip("%s",gles?"Captured GLSL is original application source when retained or verified against its binary. Program interface and binary provenance are separate views.":"Shader representation. GLSL is reconstructed from captured SPIR-V; captured source/debug metadata are separate views.");
     if(gles&&representation_==0&&glsl_.empty())ImGui::TextWrapped("%s",shaderEditLimitation_.c_str());
     const bool editableRepresentation=gles?representation_==0&&glesEditable:representation_<2;
-    if(glesCurrent&&!glesEditable&&glesDocument!=glesShaderDocuments_.end()&&glesDocument->second.original.empty()&&capturedSource_.empty()){
+    if(glesEditing&&glesCurrent&&!glesEditable&&glesDocument!=glesShaderDocuments_.end()&&glesDocument->second.original.empty()&&capturedSource_.empty()){
         ImGui::TextWrapped("GLSL was not retained in this trace. A matching application shader cache can provide verified source associations.");
         ImGui::BeginDisabled(Busy()||CaptureSessionActive());if(ImGui::Button("Load application sources"))LoadGlesApplicationSources();ImGui::EndDisabled();
         ImGui::SetItemTooltip("Uses verified host cache data when available; otherwise reads shader cache files at an early debugger launch, then restores the stopped game and debug state. The capture stays unchanged.");
@@ -1345,7 +1376,7 @@ void Workspace::DrawShader() {
     ImGui::BeginDisabled(Busy()||!editor_.CanRedo());
     if(ImGui::Button("Redo")){editor_.Redo();toolbarChanged=true;}
     ImGui::EndDisabled();
-    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("Redo text edit (%s+Y).\nReplay changes only after Compile and Apply.",ImGui::GetIO().ConfigMacOSXBehaviors?"Cmd":"Ctrl");
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("Redo text edit (%s).\nReplay changes only after Compile and Apply.",ImGui::GetIO().ConfigMacOSXBehaviors?"Cmd+Shift+Z":"Ctrl+Y");
     ImGui::SameLine();
     ImGui::BeginDisabled(Busy()||CaptureSessionActive()||(gles? !glesEditable || (glesDocument->second.applied.empty()&&glesDocument->second.compiled.empty()&&!dirty_):(readOnly_&&!dirty_&&candidate_.empty()&&!activeOverrides_.count(shader_.module))));
     if(ImGui::Button("Reset shader"))ResetShader();
@@ -1431,6 +1462,7 @@ void Workspace::RefreshDevices() {
     });
 }
 std::string Workspace::ReplayDeviceLabel() const {
+    if(capture_ && capture_->IsDesktopGl()) return "Local OpenGL";
     if(replayMode_==ReplayMode::Local)return LocalReplayLabel();
     const bool android = replayMode_ == ReplayMode::Android || (capture_ && (capture_->IsGles() || capture_->android));
     std::string selected=LocalReplayLabel();

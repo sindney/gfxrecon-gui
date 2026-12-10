@@ -13,6 +13,7 @@ struct GlesReplaySelection {
     bool draw = false;
 };
 GlesReplaySelection SelectGlesReplay(const Capture& capture, uint32_t frame, int execution = -1);
+std::filesystem::path FindGlRetrace(const std::string& apitrace);
 struct GlesReplayResult {
     std::filesystem::path image, diagnostics;
     bool cacheHit = false;
@@ -25,6 +26,7 @@ struct GlesReplayResult {
     Json checkpointAudit = Json::object();
     Json programCache = Json::object();
     std::string diagnosticUnavailable;
+    bool depthPreview = false;
 };
 struct GlesReplayOptions {
     bool profile = false, benchmark = false, singleThread = false, fresh = false, valuePool = true, packedArrays = true;
@@ -45,12 +47,13 @@ struct GlesReplayOptions {
     std::filesystem::path artifactTransport;
 };
 // Validates selected-call identity, safe filenames and decoded resource extents.
-GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint64_t call);
+GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint64_t call, bool desktop = false);
 // Genuine local replay only. Mid-session traces without initial state are rejected;
 // a device screenshot must never be substituted for a replayed frame or draw.
 GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelection& selection,
                                const std::filesystem::path& retrace, const std::filesystem::path& cache,
-                               const std::atomic_bool* cancel = nullptr);
+                               const std::atomic_bool* cancel = nullptr, int diagnostic = 0,
+                               bool allowDiagnosticFallback = false);
 // Our Android EGL pbuffer runner executes on the selected device, not a RenderDoc server.
 GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture, const GlesReplaySelection& selection,
                                       const AdbConnection& adb, const std::optional<std::string>& packageOverride,

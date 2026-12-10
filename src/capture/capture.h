@@ -29,4 +29,7 @@ RestoreDecision PlanRestore(const std::string& previous, const std::string& requ
 CaptureResult CaptureWindows(const ProcessRequest& process, const std::string& layerDirectory,
                               const std::string& frames, const std::filesystem::path& output,
                               const std::atomic_bool* cancel = nullptr);
+std::filesystem::path ResolveOpenGlApplication(const std::filesystem::path& application);
+CaptureResult CaptureOpenGl(const ProcessRequest& application, const std::string& apitrace,
+                            const std::filesystem::path& output, const std::atomic_bool* cancel = nullptr);
 } // namespace gfx

@@ -121,6 +121,31 @@ void ImageViewer::LoadThumbnailBmp(const std::filesystem::path& path,const std::
     for(auto& channel:channels_)channel=true;
     Upload();
 }
+void ImageViewer::LoadThumbnailPng(const std::filesystem::path& path, const std::string& aspect, const std::string& format) {
+    ClearOverlay();
+    const auto image = gfx::LoadImage(path);
+    const auto scale = std::min(192.0 / image.width, 128.0 / image.height);
+    width_ = std::max(1, int(image.width * scale));
+    height_ = std::max(1, int(image.height * scale));
+    rgba_.resize(static_cast<size_t>(width_) * height_ * 4);
+    for (int y = 0; y < height_; ++y) {
+        const auto sourceRow = static_cast<size_t>(y) * image.height / height_ * image.width;
+        for (int x = 0; x < width_; ++x) {
+            const auto source = (sourceRow + static_cast<size_t>(x) * image.width / width_) * 4;
+            const auto destination = (static_cast<size_t>(y) * width_ + x) * 4;
+            std::copy_n(image.rgba.data() + source, 4, rgba_.data() + destination);
+        }
+    }
+    sourceEncoding_ = SourceEncodingForImage(format);
+    sourceFormat_ = format;
+    scalar_ = aspect == "DEPTH" || aspect == "STENCIL";
+    depthValues_.clear();
+    range_ = {};
+    rangeDomainMaximum_ = 1;
+    srgbDisplay_ = true;
+    for (auto& channel : channels_) channel = true;
+    Upload();
+}
 bool ImageViewer::DrawPreview(const char* id,ImVec2 size,bool selected)const{
     if(selected)ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
     ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(0,0,0,0));const bool clicked=ImGui::Button(id,size);ImGui::PopStyleColor();if(selected)ImGui::PopStyleColor();
@@ -159,20 +184,25 @@ void ImageViewer::LoadBmp(const std::filesystem::path& path,const std::string& a
     fitToView_ = true;
     name_ = path.filename().u8string();scalar_=aspect=="DEPTH"||aspect=="STENCIL";range_={};rangeDomainMaximum_=1;depthValues_.clear();
     sourceEncoding_=SourceEncodingForImage(format);sourceFormat_=format;
+    LoadDepthSamples(path, aspect, format);
+    Upload();
+}
+void ImageViewer::LoadDepthSamples(const std::filesystem::path& path, const std::string& aspect, const std::string& format) {
     const auto sampleBytes=DepthSampleSize(format);const auto sidecar=std::filesystem::path(path.u8string()+".depth.bin");
     if(aspect=="DEPTH"&&sampleBytes&&std::filesystem::is_regular_file(sidecar)&&std::filesystem::file_size(sidecar)==static_cast<size_t>(width_)*height_*sampleBytes){
         std::ifstream raw(sidecar,std::ios::binary);std::vector<uint8_t> data(static_cast<size_t>(width_)*height_*sampleBytes);raw.read(reinterpret_cast<char*>(data.data()),data.size());
         if(raw){depthValues_.resize(static_cast<size_t>(width_)*height_);for(size_t i=0;i<depthValues_.size();++i)depthValues_[i]=DecodeDepthSample(data.data()+i*sampleBytes,format);}
     }
-    Upload();
 }
-void ImageViewer::LoadPng(const std::filesystem::path& path,const std::string& format) {
+void ImageViewer::LoadPng(const std::filesystem::path& path, const std::string& format,
+                          const std::string& aspect, const std::string& readbackFormat) {
     ClearOverlay();
-    auto image = gfx::LoadImage(path);  // decoded host-side (e.g. from raw ASTC blocks); opaque/straight alpha as written by astcenc
+    auto image = gfx::LoadImage(path);
     width_ = static_cast<int>(image.width); height_ = static_cast<int>(image.height); rgba_ = std::move(image.rgba);
     fitToView_ = true;
-    name_ = path.filename().u8string();scalar_=false;range_={};rangeDomainMaximum_=1;depthValues_.clear();
+    name_ = path.filename().u8string();scalar_=aspect=="DEPTH"||aspect=="STENCIL";range_={};rangeDomainMaximum_=1;depthValues_.clear();
     sourceEncoding_=SourceEncodingForImage(format);sourceFormat_=format;
+    LoadDepthSamples(path, aspect, readbackFormat);
     Upload();
 }
 void ImageViewer::Upload() {
@@ -227,7 +257,7 @@ void ImageViewer::Draw(const std::string& details,const std::string& tooltip,con
     ImGui::SameLine(0, spacing * 2); ImGui::TextDisabled("|"); ImGui::SameLine(0, spacing * 2);
     bool rangeChanged=false;
     ImGui::SetNextItemWidth(numberWidth);rangeChanged|=ImGui::DragFloat("##range-min",&range_.minimum,.0001f,0,1,"%.6g",ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SetItemTooltip("Black point. Ctrl+click to enter an exact value.");ImGui::SameLine();
+    ImGui::SetItemTooltip("Black point. %s+click to enter an exact value.", ImGui::GetIO().ConfigMacOSXBehaviors ? "Cmd" : "Ctrl");ImGui::SameLine();
     const float buttons=ImGui::CalcTextSize("AutoReset").x+ImGui::GetStyle().FramePadding.x*4+ImGui::GetStyle().ItemSpacing.x*4;
     const auto start=ImGui::GetCursorScreenPos();const ImVec2 barSize(std::min(sliderWidth,std::max(40.0f,ImGui::GetContentRegionAvail().x-numberWidth-buttons)),ImGui::GetFrameHeight());
     ImGui::InvisibleButton("##range-bar",barSize);
@@ -247,7 +277,7 @@ void ImageViewer::Draw(const std::string& details,const std::string& tooltip,con
     draw->AddLine(ImVec2(high,y-9),ImVec2(high,y+9),color,2);draw->AddTriangleFilled(ImVec2(high,y+3),ImVec2(high-4,y+10),ImVec2(high+4,y+10),color);
     ImGui::SetItemTooltip("Display range: drag the black and white points.");ImGui::SameLine();ImGui::SetNextItemWidth(numberWidth);
     rangeChanged|=ImGui::DragFloat("##range-max",&range_.maximum,.0001f,0,1,"%.6g",ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SetItemTooltip("White point. Ctrl+click to enter an exact value.");ImGui::SameLine();
+    ImGui::SetItemTooltip("White point. %s+click to enter an exact value.", ImGui::GetIO().ConfigMacOSXBehaviors ? "Cmd" : "Ctrl");ImGui::SameLine();
     if(ImGui::Button("Auto")){
         float low=1,high=0;
         if(!depthValues_.empty()){for(float value:depthValues_)if(std::isfinite(value)){low=std::min(low,value);high=std::max(high,value);}}

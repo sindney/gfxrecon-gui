@@ -10,6 +10,12 @@
 #include <limits>
 
 namespace gfx {
+bool IsGlFrameBoundary(std::string_view name) {
+    return name == "eglSwapBuffers" || name == "eglSwapBuffersWithDamageEXT" || name == "eglSwapBuffersWithDamageKHR" ||
+        name == "CGLFlushDrawable" || name == "SwapBuffers" || name == "wglSwapBuffers" ||
+        name == "wglSwapLayerBuffers" || name == "wglSwapMultipleBuffers" ||
+        name == "glXSwapBuffers" || name == "glXSwapBuffersMscOML";
+}
 namespace {
 std::optional<uint32_t> GlesCount(const Json& value) {
     if (!value.is_number_integer()) return {};
@@ -136,7 +142,7 @@ Json Capture::ReadEvent(size_t i) const {
     return Json::parse(line);
 }
 void ReadIndexedGlesDrawCounts(Capture& capture, const std::atomic_bool* cancel) {
-    if (!capture.IsGles()) return;
+    if (!capture.IsGlTrace()) return;
     std::ifstream input(capture.jsonl, std::ios::binary);
     std::string line;
     for (auto& event : capture.events) {
@@ -420,11 +426,20 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                     }
                 }
             }
-            if (event.name == "vkQueuePresentKHR" || event.name == "eglSwapBuffers" ||
-                event.name == "eglSwapBuffersWithDamageEXT" || event.name == "eglSwapBuffersWithDamageKHR") ++frame;
-            if (capture->IsGles()) {
-                if (event.name == "eglMakeCurrent" && call.value("return", Json{}) == true) {
+            if (event.name == "vkQueuePresentKHR" || IsGlFrameBoundary(event.name)) ++frame;
+            if (capture->IsGlTrace()) {
+                const char* api = capture->IsDesktopGl() ? "OpenGL" : "OpenGL ES";
+                const auto returned = call.value("return", Json{});
+                if ((event.name == "eglMakeCurrent" && returned == true) ||
+                    (event.name == "CGLSetCurrentContext" && (returned == "kCGLNoError" || returned == 0))) {
                     glCurrentContexts[event.thread] = args.value("ctx", Json{}).dump();
+                } else if (event.name == "wglMakeCurrent" || event.name == "wglMakeContextCurrentARB" ||
+                           event.name == "wglMakeContextCurrentEXT") {
+                    if (returned == true || returned == 1 || returned == "TRUE")
+                        glCurrentContexts[event.thread] = args.value("hglrc", Json{}).dump();
+                } else if (event.name == "glXMakeCurrent" || event.name == "glXMakeContextCurrent") {
+                    if (returned == true || returned == 1)
+                        glCurrentContexts[event.thread] = args.value("ctx", Json{}).dump();
                 }
                 const auto current = glCurrentContexts.find(event.thread);
                 const auto context = current != glCurrentContexts.end() ? current->second : "unknown-thread-" + std::to_string(event.thread);
@@ -444,7 +459,7 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                     const auto nextProg = Id(args, "program");
                     if (nextProg != glProgram) { glProgram = nextProg; glStateDirty = true; }
                     if (glProgram && !capture->pipelineInfo.count(glProgram)) {
-                        capture->pipelineInfo[glProgram] = {{"api", "OpenGL ES"}, {"program", glProgram}};
+                        capture->pipelineInfo[glProgram] = {{"api", api}, {"program", glProgram}};
                         capture->objects[glProgram] = {"GLProgram", "Program " + std::to_string(glProgram), event.block, 0, {{"program", glProgram}}};
                         // Program identity is known; shader stages are not known until attachments are recorded.
                         capture->pipelines.try_emplace(glProgram);
@@ -467,7 +482,7 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                         auto& list = capture->pipelines[prog];
                         list.erase(std::remove_if(list.begin(), list.end(), [&](const ShaderStage& s) { return s.module == prog; }), list.end());
                         list.push_back({sh, stageName, "main", Json::object()});
-                        capture->pipelineInfo[prog] = {{"api", "OpenGL ES"}, {"program", prog}};
+                        capture->pipelineInfo[prog] = {{"api", api}, {"program", prog}};
                     }
                 } else if (event.name == "glPushGroupMarkerEXT" || event.name == "glPushDebugGroupKHR" || event.name == "glPushDebugGroup") {
                     glMarker = Str(args, "marker", Str(args, "message"));
@@ -500,8 +515,9 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
                     exec.invocations = {{glFbo, glFbo + 1, 1, 0, 0, {glFbo}}};
                     exec.primary = true;
                     exec.valid = false;
-                    exec.unavailable = "GLES resources require owned device replay; static trace browsing does not contain GPU readbacks.";
-                    exec.notes.push_back("OpenGL ES draw call (FBO " + std::to_string(glFbo) + ", Program " + std::to_string(glProgram) + ")");
+                    exec.unavailable = capture->IsDesktopGl() ? "Desktop glretrace supplies frame and draw previews." :
+                        "GLES resources require owned device replay; static trace browsing does not contain GPU readbacks.";
+                    exec.notes.push_back(std::string(api) + " draw call (FBO " + std::to_string(glFbo) + ", Program " + std::to_string(glProgram) + ")");
                     if (event.frame) capture->executions.push_back(std::move(exec));
                 }
             }
@@ -515,7 +531,16 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
     if (input.bad()) throw std::runtime_error("I/O failure reading capture");
     if (capture->events.empty()) throw std::runtime_error("Capture has no indexed events");
     capture->frames = capture->events.back().frame;
-    if (capture->IsGles()) {
+    if (capture->IsDesktopGl()) {
+        // Calls after the final swap are normally application teardown.
+        const auto lastFrame = std::max(1u, frame - 1);
+        capture->frames = lastFrame;
+        for (auto it = capture->events.rbegin(); it != capture->events.rend() && it->frame > lastFrame; ++it)
+            it->frame = lastFrame;
+        while (!capture->executions.empty() && capture->executions.back().frame > lastFrame)
+            capture->executions.pop_back();
+        capture->limitations.push_back("Desktop OpenGL replay provides frame and draw previews through glretrace. The call index describes recorded state.");
+    } else if (capture->IsGles()) {
         capture->limitations.push_back("Bindings observed after recording starts do not reconstruct earlier context/resource contents. Mid-session apitrace slices are inspection-only without initial-state serialization.");
         capture->limitations.push_back("Program and framebuffer identity may be unknown before their first recorded bind; GL shader stages are shown only when shader attachments were recorded.");
     } else capture->limitations.push_back("Offline state describes recorded bindings and CPU descriptor values at submission. Cross-queue writes, aliasing, and device-address resource contents require replay validation.");

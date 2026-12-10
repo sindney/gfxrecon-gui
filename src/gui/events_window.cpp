@@ -90,7 +90,7 @@ void Workspace::DrawEvents() {
             filteredRows_.push_back(i);
             if (submittedOnly_) {
                 const auto& execution = capture_->executions[i];
-                executionTree_[frame][execution.submit][Scope(execution, event, capture_->IsGles())].push_back(i);
+                executionTree_[frame][execution.submit][Scope(execution, event, capture_->IsGlTrace())].push_back(i);
             }
         }
         filterDirty_ = false;
@@ -168,8 +168,9 @@ void Workspace::DrawEvents() {
         revealExecution_ = false;
     }
     ImGui::EndChild();
-    if (capture_->IsGles())
-        ImGui::TextDisabled("OpenGL ES (apitrace) | %zu calls | %zu draws", capture_->events.size(), capture_->executions.size());
+    if (capture_->IsGlTrace())
+        ImGui::TextDisabled("%s (apitrace) | %zu calls | %zu draws", capture_->IsDesktopGl() ? "OpenGL" : "OpenGL ES",
+                            capture_->events.size(), capture_->executions.size());
     else
         ImGui::TextDisabled("%zu calls | %zu executions", capture_->events.size(), capture_->executions.size());
     ImGui::SetItemTooltip("Frame numbers are capture-relative. Detailed records are loaded on demand.");

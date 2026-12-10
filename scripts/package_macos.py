@@ -21,6 +21,9 @@ TOOLS = {
     "compiler": "glslangValidator", "disassembler": "spirv-dis", "assembler": "spirv-as", "validator": "spirv-val",
 }
 ASTCENC = "astcenc/astcenc"
+OPENGL_WRAPPER = "wrappers/gfxrecon-cgltrace.dylib"
+OPENGL_TOOLS = ("apitrace", "glretrace", OPENGL_WRAPPER)
+GLES_REPLAY_TOOLS = {"gles_retrace": "android/gfx-gles-retrace", "gles_index": "gfx-gles-window-index"}
 
 
 def run(command, **kwargs):
@@ -36,7 +39,9 @@ def require_native(binary, architecture):
     if architecture not in architectures:
         raise ValueError(f"{binary} does not support {architecture}: {architectures}")
     # A distribution must not silently depend on Homebrew or build-machine libraries.
-    libraries = run(["/usr/bin/otool", "-L", binary]).stdout.splitlines()[1:]
+    libraries = run(["/usr/bin/otool", "-arch", architecture, "-L", binary]).stdout.splitlines()[1:]
+    if binary.suffix == ".dylib":
+        libraries = libraries[1:]  # The first line is the dylib's own install name.
     for line in libraries:
         if not line.startswith("\t"):
             continue  # universal binary architecture heading
@@ -55,6 +60,17 @@ def inventory(directory):
     return files
 
 
+def gles_capability(binary, key):
+    capability = json.loads(Path(str(binary) + ".capabilities.json").read_text())
+    if capability.get("binary_sha256") != sha256(binary):
+        raise ValueError(f"Android GLES capability hash mismatch for {binary}")
+    if key == "gles_index" and capability.get("window_index_protocol") != 1:
+        raise ValueError(f"Unsupported GLES window index protocol for {binary}")
+    if key == "gles_retrace" and (capability.get("inspection_protocol") != 1 or capability.get("abi") != "arm64-v8a"):
+        raise ValueError(f"Unsupported Android GLES retracer for {binary}")
+    return capability
+
+
 def verify_manifest(directory):
     manifest = json.loads((directory / "build-info.json").read_text())
     if manifest["files"] != inventory(directory):
@@ -63,6 +79,11 @@ def verify_manifest(directory):
                 f"{APP}/Contents/Resources/tools/{ASTCENC}"}
     if manifest.get("adb_included"):
         required.add(f"{APP}/Contents/Resources/tools/adb")
+    if manifest.get("desktop_opengl_included"):
+        required.update(f"{APP}/Contents/Resources/tools/{name}" for name in OPENGL_TOOLS)
+    for key, name in GLES_REPLAY_TOOLS.items():
+        if key in manifest.get("gles_replay_tools", []):
+            gles_capability(directory / APP / "Contents/Resources/tools" / name, key)
     if manifest.get("artifact_transport_protocol"):
         helper=directory / APP / "Contents/Resources/tools/android/gfxrecon-artifact-transport"
         capability=json.loads(Path(str(helper)+'.capabilities.json').read_text())
@@ -114,6 +135,15 @@ def verify_extracted(directory, scratch, build):
     for key, executable in {**TOOLS, "astcenc": ASTCENC}.items():
         if not tools[key]["available"] or Path(tools[key]["path"]).resolve() != (bundled / executable).resolve():
             raise ValueError(f"Packaged tool is not available from the app bundle: {key}")
+    if manifest.get("desktop_opengl_included"):
+        if not tools["apitrace"]["available"] or Path(tools["apitrace"]["path"]).resolve() != (bundled / "apitrace").resolve():
+            raise ValueError("Packaged apitrace is not resolved from the app bundle")
+        run([bundled / "apitrace", "version"], cwd=scratch, env=environment)
+        run([bundled / "glretrace", "--version"], cwd=scratch, env=environment)
+    for key, name in GLES_REPLAY_TOOLS.items():
+        if key in manifest.get("gles_replay_tools", []):
+            if not tools[key]["available"] or Path(tools[key]["path"]).resolve() != (bundled / name).resolve():
+                raise ValueError(f"Bundled Android GLES tool was not resolved: {key}")
     run([bundled / ASTCENC, "-version"], cwd=scratch, env=environment)
     # Exercise the shipped codec under the same clean PATH, including PNG output.
     tga = bytearray(18)
@@ -168,6 +198,7 @@ def verify_extracted(directory, scratch, build):
     (build / "packaged-macos-workflow.log").write_text("\n".join(logs))
     return {"architecture": manifest["platform"], "hashes_and_signature": "passed", "icon": "passed",
             "clean_path_tools": "passed", "astc_roundtrip": "passed", "samples_decoded": len(packaged_samples), "shader_roundtrip": "passed",
+            "desktop_opengl_tools": "passed" if manifest.get("desktop_opengl_included") else "not bundled",
             "gui_sample_and_launch_services": "passed", "package_unchanged_after_launch": True,
             "local_frame_and_full_draw_replays": 6 if runtime else "skipped; no explicit Vulkan loader configured",
             "device_access": "disabled", "vulkan_runtime": "external; local replay requires SDK environment"}
@@ -227,6 +258,30 @@ def package_runtime(args):
         (tools / "astcenc").mkdir()
         shutil.copy2(astcenc, tools / ASTCENC)
         binaries.append(tools / ASTCENC)
+        if config.get("apitrace"):
+            apitrace = Path(config["apitrace"]).resolve()
+            directory = apitrace.parent
+            wrapper_source = directory / OPENGL_WRAPPER
+            if not wrapper_source.is_file():
+                wrapper_source = directory.parent / "lib" / OPENGL_WRAPPER
+            for name, source in zip(OPENGL_TOOLS, (apitrace, directory / "glretrace", wrapper_source)):
+                if not source.is_file():
+                    raise ValueError(f"Missing macOS OpenGL tool {name}. Build it with scripts/build_apitrace_macos.py.")
+                target = tools / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                binaries.append(target)
+        gles_descriptors = {}
+        for key, name in GLES_REPLAY_TOOLS.items():
+            if not config.get(key):
+                continue
+            source = Path(config[key])
+            target = tools / name
+            gles_descriptors[key] = gles_capability(source, key)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            if key == "gles_index":
+                binaries.append(target)
         # Device tools/APKs are included only when explicitly configured. Never run ADB here.
         if config.get("adb"):
             shutil.copy2(config["adb"], tools / "adb")
@@ -246,10 +301,17 @@ def package_runtime(args):
         for binary in binaries:
             require_native(binary, architecture)
             run(["/usr/bin/codesign", "--force", "--sign", "-", binary])
+        for key, capability in gles_descriptors.items():
+            target = tools / GLES_REPLAY_TOOLS[key]
+            capability["binary_sha256"] = sha256(target)
+            Path(str(target) + ".capabilities.json").write_text(json.dumps(capability, indent=2) + "\n")
         from write_replay_capability import write_capability
         write_capability(tools / "gfxrecon-replay")  # bind capability to the final signed bytes
         versions = {key: run([tools / name, "--version"]).stdout.strip() for key, name in TOOLS.items()}
         versions["astcenc"] = run([tools / ASTCENC, "-version"]).stdout.strip()
+        if config.get("apitrace"):
+            versions["apitrace"] = run([tools / "apitrace", "version"]).stdout.strip()
+            versions["glretrace"] = run([tools / "glretrace", "--version"]).stdout.strip()
         (stage / "tool-versions.json").write_text(json.dumps(versions, indent=2) + "\n")
         run(["/usr/bin/codesign", "--force", "--sign", "-", app])
         commit = run(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
@@ -259,6 +321,7 @@ def package_runtime(args):
                     "built_at_utc": datetime.now(timezone.utc).isoformat(), "signing": "ad-hoc; not notarized",
                     "icon_source_sha256": sha256(ROOT / "assets/app-icon.png"),
                     "external_vulkan_runtime": True, "android_apks_included": bool(config.get("replay_apk")),
+                    "desktop_opengl_included": bool(config.get("apitrace")), "gles_replay_tools": sorted(gles_descriptors),
                     "adb_included": bool(config.get("adb")), "artifact_transport_protocol": 1 if config.get("artifact_transport") else 0, "files": inventory(stage)}
         (stage / "build-info.json").write_text(json.dumps(manifest, indent=2) + "\n")
         verify_manifest(stage)

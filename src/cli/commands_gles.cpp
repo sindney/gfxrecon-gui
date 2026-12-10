@@ -6,6 +6,7 @@
 #include "core/artifacts.h"
 #include "core/gles_capability.h"
 #include "platform/device_lock.h"
+#include <climits>
 #include <fstream>
 #include <map>
 
@@ -292,6 +293,41 @@ void RegisterGlesCommands() {
             CleanupGlesReplayAndroid(device, args.Get("package"),args.Has("state-only"));
             return {{"serial", device.serial}, {"package", args.Get("package")}, {"state_removed", true}, {"input_cache_removed", !args.Has("state-only")}, {"host_outputs_preserved", true}};
         }});
+    Register({"replay", "opengl", "Replay a desktop apitrace frame or draw locally and return its PNG", {},
+        {{"capture", "FILE", "Desktop OpenGL .trace", false, true}, {"frame", "N", "One-based frame (default 1)"},
+         {"execution", "N", "Zero-based draw/dispatch execution, instead of --frame"},
+         {"diagnostic", "MODE", "Selected draw visualization: original|solid|wire|depth|uv|outline"}},
+        [](Context& context, const Args& args) -> Json {
+            if (args.Has("frame") && args.Has("execution")) throw Usage("Choose --frame or --execution");
+            const auto opened = OpenCapture(context, std::filesystem::u8path(args.Get("capture")));
+            const auto& capture = *opened.capture;
+            if (!capture.IsDesktopGl() || capture.source.extension() != ".trace")
+                throw Usage("Desktop OpenGL replay requires a native desktop .trace file");
+            const auto frame = args.Number("frame", 1);
+            if (!frame || frame > capture.frames) throw Usage("Frame is outside the capture");
+            int execution = -1;
+            if (args.Has("execution")) {
+                const auto index = args.Number("execution", 0);
+                if (index >= capture.executions.size() || index > INT_MAX) throw Usage("Execution is outside the capture");
+                execution = static_cast<int>(index);
+            }
+            const auto retrace = FindGlRetrace(ToolPath(context, "apitrace"));
+            if (retrace.empty()) throw MissingTool("glretrace", "Install glretrace alongside the configured apitrace executable.");
+            const std::vector<std::string> modes{"original","solid","wire","depth","uv","outline"};
+            const auto option = args.Has("diagnostic") ? args.Get("diagnostic") : std::string("original");
+            const auto mode = std::find(modes.begin(), modes.end(), option);
+            if (mode == modes.end() || (args.Has("diagnostic") && execution < 0))
+                throw Usage("Choose a diagnostic mode with --execution");
+            const auto selected = SelectGlesReplay(capture, static_cast<uint32_t>(frame), execution);
+            const auto result = ReplayGlesTrace(capture, selected, retrace, context.ReplayCache(), context.cancel,
+                                               static_cast<int>(mode - modes.begin()));
+            return {{"image", result.image.u8string()}, {"diagnostics", result.diagnostics.u8string()}, {"frame", selected.frame},
+                    {"call", selected.call}, {"draw", selected.draw}, {"cache_hit", result.cacheHit},
+                    {"image_aspect", result.image.empty() ? "none" : result.depthPreview ? "depth" : "color"},
+                    {"resource_count", result.resources.size()}, {"unavailable", result.unavailable},
+                    {"diagnostic", result.pipeline.value("diagnostic", Json::object())},
+                    {"pipeline_state", result.pipeline.empty() ? std::string{} : (result.diagnostics.parent_path() / "pipeline.json").u8string()}};
+        }});
     Register({"replay", "gles", "Replay a frame or draw with complete GLES initial state, locally or on Android", {},
         {{"capture", "FILE", "OpenGL ES .trace", false, true},
          {"frame", "N", "Capture-relative frame (default 1)"},
@@ -324,6 +360,7 @@ void RegisterGlesCommands() {
             const auto imported = OpenCapture(context, std::filesystem::u8path(args.Get("capture")));
             if(!args.Has("device")&&(args.Has("compiler-workers")||args.Has("no-program-cache")||args.Has("prepare-programs")||args.Has("no-state-cache")))throw Usage("Program preparation and compiler controls require --device");
             const auto& capture = *imported.capture;
+            if (!capture.IsGles()) throw Usage("GLES replay requires an OpenGL ES trace");
             int execution=args.Has("execution")?static_cast<int>(args.Number("execution",0)):-1;
             if(args.Has("call")){
                 if(args.Has("execution"))throw Usage("Choose --call or --execution");const auto native=args.Number("call",0);execution=-1;

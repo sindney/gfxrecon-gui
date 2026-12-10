@@ -41,7 +41,7 @@ bool Init(const WindowConfig& config, const char*& glslVersionOut) {
     g_window = new sf::RenderWindow(
         sf::VideoMode(sf::Vector2u((unsigned)config.width, (unsigned)config.height)),
         config.title, sf::Style::Default, sf::State::Windowed, settings);
-    g_window->setVerticalSyncEnabled(true);
+    g_window->setVerticalSyncEnabled(config.verticalSync);
     g_window->setActive(true);
 #if PLATFORM_MACOS
     macdisplay::EnableHighDpi(g_window->getNativeHandle());

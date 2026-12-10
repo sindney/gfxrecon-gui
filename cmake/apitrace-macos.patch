@@ -1,0 +1,458 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -674,7 +674,7 @@
+     COMMAND
+         ${CMAKE_COMMAND} -D SRC=${CMAKE_SOURCE_DIR}/version.h.in
+                          -D DST=${CMAKE_BINARY_DIR}/version.h
+-                         -D GIT_EXECUTABLE="${GIT_EXECUTABLE}"
++                         -D APITRACE_VERSION=14.0-inspector-cgl
+                          -P ${CMAKE_SOURCE_DIR}/cmake/GenerateVersion.cmake
+ )
+
+--- a/cli/cli_trace.cpp
++++ b/cli/cli_trace.cpp
+@@ -47,8 +47,8 @@
+
+
+ #if defined(__APPLE__)
+-#define TRACE_VARIABLE "DYLD_FRAMEWORK_PATH"
+-#define GL_TRACE_WRAPPER  "OpenGL.framework/OpenGL"
++#define TRACE_VARIABLE "DYLD_INSERT_LIBRARIES"
++#define GL_TRACE_WRAPPER  "gfxrecon-cgltrace.dylib"
+ #elif defined(_WIN32)
+ #define GL_TRACE_WRAPPER  "opengl32.dll"
+ #else
+@@ -183,13 +183,6 @@
+ #else  /* !_WIN32 */
+     (void)useInject;
+ #endif /* !_WIN32 */
+-
+-#if defined(__APPLE__)
+-    /* On Mac OS X, using DYLD_LIBRARY_PATH, we actually set the
+-     * parent directory, not the file. */
+-    wrapperPath.trimFilename();
+-    wrapperPath.trimFilename();
+-#endif
+
+     /*
+      * Spawn child process.
+--- a/wrappers/CMakeLists.txt
++++ b/wrappers/CMakeLists.txt
+@@ -375,12 +375,15 @@
+     install_pdb (wgltrace DESTINATION ${WRAPPER_INSTALL_DIR})
+
+ elseif (APPLE)
+-    # OpenGL framework
++    # Build interpose entries only for symbols exported by the selected SDK.
++    find_library (CGLTRACE_OPENGL OpenGL REQUIRED)
++    set (CGLTRACE_EXPORTS "${CGLTRACE_OPENGL}/OpenGL.tbd")
+     add_custom_command (
+         OUTPUT cgltrace.cpp
+-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cgltrace.py > ${CMAKE_CURRENT_BINARY_DIR}/cgltrace.cpp
++        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cgltrace.py "${CGLTRACE_EXPORTS}" > ${CMAKE_CURRENT_BINARY_DIR}/cgltrace.cpp
+         DEPENDS
+             cgltrace.py
++            "${CGLTRACE_EXPORTS}"
+             gltrace.py
+             trace.py
+             ${CMAKE_SOURCE_DIR}/dispatch/dispatch.py
+@@ -391,30 +394,11 @@
+             ${CMAKE_SOURCE_DIR}/specs/stdapi.py
+     )
+
+-    add_library (cgltrace SHARED
+-        cgltrace.cpp
+-        glproc_gl.cpp
+-    )
+-
++    add_library (cgltrace SHARED cgltrace.cpp)
+     add_dependencies (cgltrace glproc)
+-
+-    set_target_properties (cgltrace PROPERTIES
+-        # OpenGL framework name
+-        OUTPUT_NAME "OpenGL"
+-        # Mac framework
+-        FRAMEWORK true
+-        # Specificy the version and reexport GLU symbols
+-        LINK_FLAGS "-compatibility_version 1 -current_version 1.0.0 -Wl,-reexport_library,/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLU.dylib"
+-    )
+-
+-    target_link_libraries (cgltrace
+-        gltrace_common
+-        glproc
+-        ${CMAKE_THREAD_LIBS_INIT}
+-        ${CMAKE_DL_LIBS}
+-    )
+-
+-    install (TARGETS cgltrace FRAMEWORK DESTINATION ${WRAPPER_INSTALL_DIR})
++    set_target_properties (cgltrace PROPERTIES PREFIX "" OUTPUT_NAME "gfxrecon-cgltrace")
++    target_link_libraries (cgltrace gltrace_common glproc "${CGLTRACE_OPENGL}")
++    install (TARGETS cgltrace LIBRARY DESTINATION ${WRAPPER_INSTALL_DIR})
+ elseif (X11_FOUND)
+     # libGL.so
+     add_custom_command (
+--- a/wrappers/cgltrace.py
++++ b/wrappers/cgltrace.py
+@@ -27,6 +27,10 @@
+ """CGL tracing generator."""
+
+
++import re
++import sys
++from pathlib import Path
++
+ from gltrace import GlTracer
+ from specs.stdapi import Module, API
+ from specs.glapi import glapi
+@@ -36,8 +40,49 @@
+ class CglTracer(GlTracer):
+
+     def isFunctionPublic(self, function):
+-        # all OpenGL symbols are visible on MacOSX
+-        return True
++        return False
++
++    def wrapperPrototype(self, function):
++        return function.prototype('trace_' + function.name)
++
++    def footer(self, api):
++        super().footer(api)
++        exports = set(re.findall(r'(?:^|[\s,])_((?:CGL|gl)\w+)(?=[\s,\]])',
++                                 Path(sys.argv[1]).read_text()))
++        functions = sorted((function for function in api.getAllFunctions() if function.name in exports),
++                           key=lambda function: function.name)
++        if not {'CGLCreateContext', 'CGLFlushDrawable', 'glDrawElements'}.issubset(exports):
++            raise RuntimeError("OpenGL SDK stub is missing required CGL/GL exports")
++        for function in functions:
++            name = function.name
++            # Weak references cover the API subset exported by the system framework.
++            print(f'extern "C" void apple_{name}() __asm("_{name}") __attribute__((weak_import));')
++        print('struct Interpose { const void *wrapper; const void *original; };')
++        print('__attribute__((used, section("__DATA,__interpose"))) static const Interpose interpose[] = {')
++        for function in functions:
++            name = function.name
++            print(f'    {{(const void *)trace_{name}, (const void *)apple_{name}}},')
++        print('};')
++        # dlsym returns the substituted address too. Direct references from the
++        # interposer itself resolve to the real system entry points.
++        print('static const char * const names[] = {')
++        for function in functions:
++            print(f'    "{function.name}",')
++        print('};')
++        print(r"""
++void *_getPublicProcAddress(const char *name) {
++    const auto end = std::end(names);
++    const auto found = std::lower_bound(std::begin(names), end, name,
++        [](const char *left, const char *right) { return strcmp(left, right) < 0; });
++    if (found == end || strcmp(*found, name) != 0)
++        return nullptr;
++    return const_cast<void *>(interpose[found - names].original);
++}
++
++void *_getPrivateProcAddress(const char *name) {
++    return _getPublicProcAddress(name);
++}
++""")
+
+     def traceFunctionImplBody(self, function):
+         if function.name == 'CGLReleaseContext':
+@@ -81,6 +126,8 @@
+
+ if __name__ == '__main__':
+     print()
++    print('#include <algorithm>')
++    print('#include <iterator>')
+     print('#include <stdlib.h>')
+     print('#include <string.h>')
+     print()
+@@ -101,33 +148,3 @@
+     tracer = CglTracer()
+     tracer.traceApi(api)
+
+-    print(r'''
+-
+-PUBLIC
+-void * gll_noop = 0;
+-
+-
+-__attribute__((constructor))
+-static void
+-_init(void) {
+-    /*
+-     * XXX: Setting DYLD_IMAGE_SUFFIX to anything (even an empty string)
+-     * changes dlopen behavior causing our trick of symlinking a temporary file
+-     * to the real OpenGL framework to stop working, leading to infinite
+-     * recursion.
+-     */
+-    if (getenv("DYLD_IMAGE_SUFFIX")) {
+-       os::log("error: tracing with DYLD_IMAGE_SUFFIX not supported.\n");
+-       os::abort();
+-    }
+-
+-    /*
+-     * XXX: Temporary workaround for
+-     * https://github.com/apitrace/apitrace/issues/278#issuecomment-46889575
+-     * until we have a better way of intercepting applications that
+-     * dlopen("libGL.dylib") directly.
+-     */
+-    setenv("SDL_OPENGL_LIBRARY", "/System/Library/Frameworks/OpenGL.framework/OpenGL", 1);
+-}
+-
+-''')
+--- a/wrappers/trace.py
++++ b/wrappers/trace.py
+@@ -556,12 +556,15 @@
+     def isFunctionPublic(self, function):
+         return True
+
++    def wrapperPrototype(self, function):
++        return function.prototype()
++
+     def traceFunctionImpl(self, function):
+         if self.isFunctionPublic(function):
+             print('extern "C" PUBLIC')
+         else:
+             print('extern "C" PRIVATE')
+-        print(function.prototype() + ' {')
++        print(self.wrapperPrototype(function) + ' {')
+         if function.type is not stdapi.Void:
+             print('    %s _result;' % function.type)
+
+--- a/retrace/glretrace_cgl.cpp
++++ b/retrace/glretrace_cgl.cpp
+@@ -479,13 +479,11 @@
+ }
+
+
+-static void retrace_CGLSetCurrentContext(trace::Call &call) {
+-    if (call.ret->toUInt() != kCGLNoError) {
+-        return;
+-    }
+-
+-    unsigned long long ctx = call.arg(0).toUIntPtr();
+-
++#ifdef __APPLE__
++static std::map<unsigned, unsigned long long> cglThreadContexts;
++#endif
++
++static void makeCglCurrent(trace::Call &call, unsigned long long ctx) {
+     Context *new_context = getContext(ctx);
+     glws::Drawable *new_drawable = NULL;
+     if (new_context) {
+@@ -497,6 +495,32 @@
+     }
+
+     glretrace::makeCurrent(call, new_drawable, new_context);
++}
++
++
++
++#ifdef __APPLE__
++void resetCglThreadContexts() {
++    cglThreadContexts.clear();
++}
++
++void switchCglThread(trace::Call &call) {
++    const auto saved = cglThreadContexts.find(call.thread_id);
++    const auto ctx = saved == cglThreadContexts.end() ? 0 : saved->second;
++    if (getContext(ctx) != glretrace::getCurrentContext())
++        makeCglCurrent(call, ctx);
++}
++#endif
++
++static void retrace_CGLSetCurrentContext(trace::Call &call) {
++    if (call.ret->toUInt() != kCGLNoError) {
++        return;
++    }
++    const auto ctx = call.arg(0).toUIntPtr();
++#ifdef __APPLE__
++    cglThreadContexts[call.thread_id] = ctx;
++#endif
++    makeCglCurrent(call, ctx);
+ }
+
+
+--- a/retrace/glws_cocoa.mm
++++ b/retrace/glws_cocoa.mm
+@@ -126,6 +126,7 @@
+                 initWithFrame:winRect
+                   pixelFormat:pixelFormat];
+         assert(view != nil);
++        [view setWantsBestResolutionOpenGLSurface:NO];
+
+         [window setContentView:view];
+         [window setTitle:@"glretrace"];
+--- a/retrace/retrace_main.cpp
++++ b/retrace/retrace_main.cpp
+@@ -67,6 +67,11 @@
+ #endif
+
+
++#ifdef __APPLE__
++void resetCglThreadContexts();
++void switchCglThread(trace::Call &call);
++#endif
++
+ static bool waitOnFinish = false;
+
+ static const char *snapshotPrefix = "";
+@@ -144,7 +149,7 @@
+ long long minFrameDurationUsec = 0;
+
+ static void
+-takeSnapshot(unsigned call_no, bool backBuffer);
++takeSnapshot(unsigned call_no, bool backBuffer, bool draw = false);
+
+ /**
+  * Retrace watchdog.
+@@ -316,12 +321,17 @@
+  * Take snapshots.
+  */
+ static void
+-takeSnapshot(unsigned call_no, int mrt, unsigned snapshot_no, bool backBuffer) {
++takeSnapshot(unsigned call_no, int mrt, unsigned snapshot_no, bool backBuffer, bool draw = false) {
+
+     assert(dumpingSnapshots);
+     assert(snapshotPrefix);
+
+     std::unique_ptr<image::Image> src(dumper->getSnapshot(mrt, backBuffer));
++    bool depthPreview = false;
++    if (!src && draw && !backBuffer) {
++        src.reset(dumper->getSnapshot(-1, false));
++        depthPreview = bool(src);
++    }
+     if (!src) {
+         /* TODO for mrt>0 we probably don't want to treat this as an error: */
+         if (mrt == 0)
+@@ -354,7 +364,9 @@
+             os::String filename;
+             unsigned no = useCallNos ? call_no : snapshot_no;
+
+-            if (!retrace::snapshotMRT) {
++            if (depthPreview) {
++                filename = os::String::format("%s%010u-z.png", snapshotPrefix, no);
++            } else if (!retrace::snapshotMRT) {
+                 assert(mrt == 0);
+                 filename = os::String::format("%s%010u.png", snapshotPrefix, no);
+             } else if (mrt == -2) {
+@@ -384,7 +396,7 @@
+ static bool snapshot_done;
+
+ static void
+-takeSnapshot(unsigned call_no, bool backBuffer)
++takeSnapshot(unsigned call_no, bool backBuffer, bool draw)
+ {
+     static unsigned snapshot_no = 0;
+     int cnt = dumper->getSnapshotCount();
+@@ -394,7 +406,7 @@
+             takeSnapshot(call_no, mrt, snapshot_no, backBuffer);
+         }
+     } else {
+-        takeSnapshot(call_no, 0, snapshot_no, backBuffer);
++        takeSnapshot(call_no, 0, snapshot_no, backBuffer, draw);
+     }
+
+     snapshot_no++;
+@@ -428,7 +440,7 @@
+ #endif
+
+     if (snapshotFrequency.contains(*call) && !snapshot_done) {
+-        takeSnapshot(call->no, snapshotForceBackbuffer);
++        takeSnapshot(call->no, snapshotForceBackbuffer, (call->flags & trace::CALL_FLAG_RENDER) != 0);
+         if (call->no >= snapshotFrequency.getLast()) {
+ #if defined(GFXRECON_APITRACE_REPLAY)
+             gfxgles::finish(); exit(0);
+@@ -771,10 +783,24 @@
+
+     if (singleThread) {
+         trace::Call *call;
++#ifdef __APPLE__
++        resetCglThreadContexts();
++        bool cgl = false;
++        unsigned thread = 0;
++#endif
+ #if defined(GFXRECON_APITRACE_REPLAY)
+         while ((call = gfxgles::parse(parser))) {
+ #else
+         while ((call = parser->parse_call())) {
++#endif
++#ifdef __APPLE__
++            // Cocoa drawables require the main thread. Preserve the original
++            // CGL thread's current context while serializing calls on that thread.
++            cgl = cgl || strncmp(call->name(), "CGL", 3) == 0;
++            if (cgl && call->thread_id != thread) {
++                switchCglThread(*call);
++                thread = call->thread_id;
++            }
+ #endif
+             retraceCall(call);
+             if (watchdogEnabled)
+--- a/retrace/glstate_images.cpp
++++ b/retrace/glstate_images.cpp
+@@ -1301,34 +1301,42 @@
+         format = GL_RGBA;
+     }
+
++    GLenum attachment = GL_NONE;
+     if (n == -2) {
+-        /* read stencil */
+         format = GL_STENCIL_INDEX;
++        attachment = GL_STENCIL_ATTACHMENT;
+         n = 0;
+     } else if (n == -1) {
+-        /* read depth */
+         format = GL_DEPTH_COMPONENT;
++        attachment = GL_DEPTH_ATTACHMENT;
+         n = 0;
+     }
++    const bool color = attachment == GL_NONE;
+
+     GLint draw_buffer = GL_NONE;
+     ImageDesc desc;
+     if (draw_framebuffer && !backBuffer) {
+-        if (context.ARB_draw_buffers) {
++        if (color && context.ARB_draw_buffers) {
+             glGetIntegerv(GL_DRAW_BUFFER0 + n, &draw_buffer);
+             if (draw_buffer == GL_NONE) {
+                 return NULL;
+             }
+-        } else {
++        } else if (color) {
+             // GL_COLOR_ATTACHMENT0 is implied
+             draw_buffer = GL_COLOR_ATTACHMENT0 + n;
+         }
+
+-        if (!getFramebufferAttachmentDesc(context, framebuffer_target, draw_buffer, desc)) {
++        if (!getFramebufferAttachmentDesc(context, framebuffer_target, color ? draw_buffer : attachment, desc)) {
+             return NULL;
+         }
+     } else if (n == 0) {
+-        if (context.ES || backBuffer) {
++        if (!color) {
++            GLint bits = 0;
++            glGetIntegerv(attachment == GL_DEPTH_ATTACHMENT ? GL_DEPTH_BITS : GL_STENCIL_BITS, &bits);
++            if (bits == 0) {
++                return NULL;
++            }
++        } else if (context.ES || backBuffer) {
+             // XXX: Draw buffer is always FRONT for single buffer context, BACK
+             // for double buffered contexts. There is no way to know which (as
+             // GL_DOUBLEBUFFER state is also unavailable), so always assume
+@@ -1377,7 +1385,7 @@
+         glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_framebuffer);
+     }
+
+-    if (context.read_buffer) {
++    if (color && context.read_buffer) {
+         glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+         glReadBuffer(draw_buffer);
+     }
+@@ -1389,7 +1397,7 @@
+     }
+
+
+-    if (context.read_buffer) {
++    if (color && context.read_buffer) {
+         glReadBuffer(read_buffer);
+     }
+     if (context.read_framebuffer_object) {

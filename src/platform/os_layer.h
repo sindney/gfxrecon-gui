@@ -11,6 +11,7 @@ constexpr unsigned kSyntheticTextTag = 0x47465854;
 #endif
 
 struct WindowConfig {
+    bool verticalSync = true;
     const char* title = "GFXReconstruct Inspector";
     int width = 1600;
     int height = 960;

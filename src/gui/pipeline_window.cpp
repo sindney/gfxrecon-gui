@@ -14,7 +14,7 @@ using inspection::Records;
 }
 void Workspace::JumpToPipeline(uint64_t pipeline) {
     if (!capture_ || !capture_->pipelineInfo.count(pipeline)) return;
-    if(capture_->IsGles()){
+    if(capture_->IsGlTrace()){
         for(size_t i=0;i<capture_->executions.size();++i)if(capture_->events[capture_->executions[i].event].pipeline==pipeline){SelectExecution(i,true);focusPipeline_=true;return;}
         return;
     }
@@ -24,15 +24,22 @@ void Workspace::DrawPipeline() {
     if(focusPipeline_){ImGui::SetNextWindowFocus();focusPipeline_=false;}
     if(!ImGui::Begin("Pipeline")){ImGui::End();return;}
     if(!capture_){ImGui::TextDisabled("Select an event to inspect its pipeline.");ImGui::End();return;}
-    const bool gles=capture_->IsGles();
+    const bool gles=capture_->IsGlTrace();
     if(gles&&(selectedExecution_<0||dumpExecution_!=selectedExecution_||glesState_.empty())){
-        {RefreshOverlay refresh(Refreshing("Pipeline"));ImGui::TextWrapped("%s",Busy()||pendingDraw_?"Reading selected pipeline state...":"Select a draw to inspect its replayed pipeline.");}ImGui::End();return;
+        const char* message = "Select a draw to inspect its replayed pipeline.";
+        if(Busy()||pendingDraw_)message = "Reading selected pipeline state...";
+        else if(capture_->IsDesktopGl()&&selectedExecution_>=0&&ExecutionState(selectedExecution_)==PanelState::Success)
+            message = "Draw inspection requires the Inspector glretrace and an OpenGL 3.3 or newer replay context.";
+        { RefreshOverlay refresh(Refreshing("Pipeline")); ImGui::TextWrapped("%s",message); }
+        ImGui::End();
+        return;
     }
     {
     RefreshOverlay refresh(Refreshing("Pipeline"));
     const auto& event=capture_->events[selectedEvent_];uint64_t pipeline=inspectedPipeline_?inspectedPipeline_:event.pipeline;
     const bool separate=gles&&glesState_.at("program").value("binding_kind",std::string{})=="program_pipeline";
     if(separate)pipeline=glesState_.at("program").value("trace_pipeline",uint64_t{0});
+    else if(capture_->IsDesktopGl())pipeline=glesState_.at("program").value("trace_program",uint64_t{0});
     const auto execution=selectedExecution_>=0&&(gles||pipeline==event.pipeline)?&capture_->executions.at(selectedExecution_):nullptr;
     ImGui::SetNextItemWidth(240);
     if(ImGui::BeginCombo("##pipeline",((separate?"Program pipeline ":gles?"Program ":"Pipeline ")+std::to_string(pipeline)).c_str())){

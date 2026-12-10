@@ -1,6 +1,9 @@
 // Bounded pre-draw input readback. Staging copies never map or rewrite the
 // application's original buffer and restore both copy-buffer bindings.
 #include "gfx_gles_state.hpp"
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+#include "gfx_gl_inspect.hpp"
+#endif
 #include "glproc.hpp"
 #include "trace_model.hpp"
 #include <algorithm>
@@ -26,23 +29,46 @@ struct Reader {
     std::string directory;Json files=Json::array();uint64_t used=0;
     bool read(GLuint buffer,uint64_t offset,uint64_t size,std::vector<uint8_t>& data,std::string& error){
         if(!buffer||!size||size>quota-used){error="Buffer input exceeds its 64 MiB readback budget or is not buffer-backed";return false;}
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        if(gfxgl::versionAtLeast(4,2))glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+#else
         GLint major=0,minor=0;glGetIntegerv(GL_MAJOR_VERSION,&major);glGetIntegerv(GL_MINOR_VERSION,&minor);
         if(major>3||(major==3&&minor>=1))glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-        GLint oldRead=0,oldWrite=0;glGetIntegerv(GL_COPY_READ_BUFFER_BINDING,&oldRead);glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&oldWrite);
-        glBindBuffer(GL_COPY_READ_BUFFER,buffer);GLint64 total=0;glGetBufferParameteri64v(GL_COPY_READ_BUFFER,GL_BUFFER_SIZE,&total);
+#endif
+        GLint oldRead=0;
+        glGetIntegerv(GL_COPY_READ_BUFFER_BINDING,&oldRead);
+        glBindBuffer(GL_COPY_READ_BUFFER,buffer);
+        GLint64 total=0;
+        glGetBufferParameteri64v(GL_COPY_READ_BUFFER,GL_BUFFER_SIZE,&total);
         if(total<0||offset>uint64_t(total)||size>uint64_t(total)-offset){glBindBuffer(GL_COPY_READ_BUFFER,oldRead);error="Selected input addresses bytes outside the actual GL buffer";return false;}
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        clear();
+        data.resize(size);
+        glGetBufferSubData(GL_COPY_READ_BUFFER,GLintptr(offset),GLsizeiptr(size),data.data());
+        const bool okay=glGetError()==GL_NO_ERROR;
+        glBindBuffer(GL_COPY_READ_BUFFER,oldRead);
+#else
+        GLint oldWrite=0;
+        glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING,&oldWrite);
         GLuint temporary=0;glGenBuffers(1,&temporary);glBindBuffer(GL_COPY_WRITE_BUFFER,temporary);clear();
         glBufferData(GL_COPY_WRITE_BUFFER,GLsizeiptr(size),nullptr,GL_STREAM_READ);glCopyBufferSubData(GL_COPY_READ_BUFFER,GL_COPY_WRITE_BUFFER,GLintptr(offset),0,GLsizeiptr(size));
         bool okay=glGetError()==GL_NO_ERROR;
         if(okay){glBindBuffer(GL_COPY_READ_BUFFER,temporary);const auto* bytes=static_cast<const uint8_t*>(glMapBufferRange(GL_COPY_READ_BUFFER,0,GLsizeiptr(size),GL_MAP_READ_BIT));
             okay=bytes!=nullptr;if(okay){data.assign(bytes,bytes+size);okay=glUnmapBuffer(GL_COPY_READ_BUFFER)==GL_TRUE;}}
-        glDeleteBuffers(1,&temporary);glBindBuffer(GL_COPY_READ_BUFFER,oldRead);glBindBuffer(GL_COPY_WRITE_BUFFER,oldWrite);clear();
+        glDeleteBuffers(1,&temporary);glBindBuffer(GL_COPY_READ_BUFFER,oldRead);glBindBuffer(GL_COPY_WRITE_BUFFER,oldWrite);
+#endif
+        clear();
         if(!okay)error="Input buffer cannot be copied/read in its current mapping/storage state";return okay;
     }
     bool save(GLuint buffer,uint64_t offset,const std::vector<uint8_t>& data,const std::string& role,Json metadata,std::string& file){
         if(data.empty()||data.size()>quota-used)return false;
         file="buffer-"+std::to_string(files.size())+".bin";std::ofstream output(directory+"/"+file,std::ios::binary);output.write(reinterpret_cast<const char*>(data.data()),data.size());output.close();if(!output)return false;
-        metadata["file"]=file;metadata["replay_buffer"]=buffer;metadata["bufferId"]=buffer;metadata["offset"]=offset;metadata["bytes"]=data.size();metadata["role"]=role;metadata["api"]="gles";
+        metadata["file"]=file;metadata["replay_buffer"]=buffer;metadata["bufferId"]=buffer;metadata["offset"]=offset;metadata["bytes"]=data.size();metadata["role"]=role;
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        metadata["api"]="opengl";
+#else
+        metadata["api"]="gles";
+#endif
         files.push_back(metadata);used+=data.size();return true;
     }
 };
@@ -129,7 +155,16 @@ void captureBuffers(const trace::Call& call,Json& state,const char* directory){
     }
     mesh["indexed"]=indexed;mesh["count"]=count;mesh["first"]=first;mesh["instance_count"]=instances;mesh["base_instance"]=baseInstance;mesh["base_vertex"]=baseVertex;
     mesh["mode"]=parameter(parameters,"mode");mesh["index_type"]=indexType;mesh["index_offset"]=indexOffset;
-    const bool restart=glIsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX)==GL_TRUE;mesh["primitive_restart"]=restart;
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    const bool fixedRestart=gfxgl::versionAtLeast(4,3)&&glIsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX)==GL_TRUE;
+    const bool customRestart=!fixedRestart&&glIsEnabled(GL_PRIMITIVE_RESTART)==GL_TRUE;
+    GLint restartIndex=0;
+    if(customRestart){glGetIntegerv(GL_PRIMITIVE_RESTART_INDEX,&restartIndex);mesh["primitive_restart_index"]=uint32_t(restartIndex);}
+    const bool restart=fixedRestart||customRestart;
+#else
+    const bool restart=glIsEnabled(GL_PRIMITIVE_RESTART_FIXED_INDEX)==GL_TRUE;
+#endif
+    mesh["primitive_restart"]=restart;
     if(failure.empty()&&(!count||!instances))failure="The selected draw has no emitted input vertices/instances";
     if(count>maxVertices)failure="The selected draw exceeds the one-million input-element budget";
     uint64_t minimum=first,maximum=first+(count?count-1:0);std::vector<uint8_t> indices;
@@ -138,7 +173,10 @@ void captureBuffers(const trace::Call& call,Json& state,const char* directory){
         if(indexType!=GL_UNSIGNED_BYTE&&indexType!=GL_UNSIGNED_SHORT&&indexType!=GL_UNSIGNED_INT)failure="Unknown element index format";
         else if(!indexBuffer)failure="Client index arrays require recorded allocation bounds";
         else if(reader.read(indexBuffer,indexOffset,count*size,indices,failure)){
-            minimum=UINT64_MAX;maximum=0;const uint64_t sentinel=size==4?UINT32_MAX:(uint64_t{1}<<(size*8))-1;
+            minimum=UINT64_MAX;maximum=0;uint64_t sentinel=size==4?UINT32_MAX:(uint64_t{1}<<(size*8))-1;
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+            if(customRestart)sentinel=uint32_t(restartIndex);
+#endif
             for(uint64_t i=0;i<count;++i){const auto id=index(indices.data()+i*size,size);if(restart&&id==sentinel)continue;
                 const auto vertex=int64_t(id)+baseVertex;if(vertex<0){failure="A base-vertex index addresses before the input buffer";break;}minimum=std::min(minimum,uint64_t(vertex));maximum=std::max(maximum,uint64_t(vertex));}
             if(minimum==UINT64_MAX)failure="The draw contains only primitive-restart indices";

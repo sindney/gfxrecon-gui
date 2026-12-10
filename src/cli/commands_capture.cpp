@@ -160,6 +160,18 @@ ProcessRequest WindowsProcess(const Args& args) {
     process.workingDirectory = args.Has("cwd") ? args.Get("cwd") : std::filesystem::absolute(std::filesystem::u8path(process.executable)).parent_path().u8string();
     return process;
 }
+Json OpenGl(Context& context, const Args& args) {
+    const auto apitrace = RequiredTool(context, "apitrace");
+    const auto directory = args.Has("out") ? std::filesystem::absolute(std::filesystem::u8path(args.Get("out"))) : context.NewSession("opengl");
+    ProcessRequest process;
+    process.executable = args.Get("exe");
+    process.arguments = SplitProcessArguments(args.Get("args"));
+    process.workingDirectory = args.Get("cwd");
+    process.timeout = Timeout(context, Seconds(600));
+    context.Progress("Recording OpenGL from launch. Close the app to finish.");
+    const auto capture = CaptureOpenGl(process, apitrace, directory, context.cancel);
+    return VerifyAll(context, capture.files, {{"session", directory.u8string()}, {"api", "opengl"}, {"backend", "apitrace"}});
+}
 Json Windows(Context& context, const Args& args) {
     if (!args.positional.empty() && args.positional.front() != "run") throw Usage("Unknown capture windows mode '" + args.positional.front() + "'; use 'capture windows run' or omit it for a scheduled frame range");
     const bool onDemand = !args.positional.empty() || args.Has("trigger-after") || args.Has("trigger-file");
@@ -245,6 +257,11 @@ void RegisterCaptureCommands() {
         {session}, Restore});
     Register({"capture", "android", "Android: scheduled frame-range capture (launch, record, retrieve, restore settings, verify)", {},
         {{"package", "PKG", "Debuggable Android package", false, true}, {"frames", "RANGE", "Frame range such as 100-102 or 1-3,10", false, true}, {"args", "TEXT", "Launch arguments"}, out}, AndroidScheduled});
+#if defined(__APPLE__) || defined(_WIN32)
+    Register({"capture", "opengl", "Desktop OpenGL: launch through apitrace, record until the app exits, then verify and index the trace", {},
+        {{"exe", "FILE", "OpenGL executable or macOS app bundle", false, true}, {"args", "TEXT", "Application arguments"},
+         {"cwd", "DIR", "Application working directory (default: the executable's directory)"}, out}, OpenGl});
+#endif
     Register({"capture", "windows", "Windows: scheduled frame range (--frames RANGE), or 'run' for a blocking on-demand capture (--trigger-after SEC | --trigger-file PATH)", {"[run]"},
         {{"exe", "FILE", "Game executable", false, true}, {"args", "TEXT", "Game arguments"}, {"cwd", "DIR", "Working directory (default: the executable's directory)"},
          {"frames", "N|RANGE", "Scheduled: frame range. On-demand: frames to record (default 3); 0 is manual with --stop-file"},

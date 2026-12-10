@@ -399,6 +399,31 @@ void RunGlesTests(const std::filesystem::path& root) {
     const auto& cachedDraw = cachedCounts->events[0].drawCounts;
     Require(cachedDraw && cachedDraw->elements == 7 && cachedDraw->triangles == 6,
             "GLES draw counts load from an existing binary index");
+    for (const char* swap : {"CGLFlushDrawable", "wglSwapBuffers"}) {
+        const auto desktopFile = root / (std::string(swap) + ".jsonl");
+        {
+            std::ofstream out(desktopFile);
+            out << Json{{"header", {{"api", "opengl"}, {"backend", "apitrace"}}}}.dump() << '\n';
+            uint64_t block = 0;
+            auto call = [&](const char* name, Json arguments = Json::object()) {
+                ++block;
+                out << Json{{"index", block}, {"function", {{"name", name}, {"args", arguments}, {"call_no", block * 3}}}}.dump() << '\n';
+            };
+            call("glDrawArrays", {{"mode", "GL_TRIANGLES"}, {"count", 6}});
+            call(swap);
+            call("glDrawElements", {{"mode", "GL_TRIANGLES"}, {"count", 9}});
+            call(swap);
+            call("glDeleteProgram");
+        }
+        const auto desktop = ReadCapture(desktopFile);
+        Require(desktop->IsDesktopGl() && !desktop->android && desktop->frames == 2 &&
+                desktop->events.back().frame == 2 && desktop->executions.size() == 2,
+                "Desktop OpenGL swaps and teardown map to completed frames");
+        Require(SelectGlesReplay(*desktop, 2).call == 12 && SelectGlesReplay(*desktop, 1, 1).call == 9,
+                "Desktop OpenGL frame and draw use native call IDs");
+        Require(desktop->events[2].drawCounts && desktop->events[2].drawCounts->triangles == 3,
+                "Desktop OpenGL uses native draw counts");
+    }
     const auto contextsFile=root/"gles-context-bindings.jsonl";
     {
         std::ofstream out(contextsFile);out<<Json{{"header",{{"api","gles"}}}}.dump()<<'\n';uint64_t block=0;

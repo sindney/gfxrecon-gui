@@ -6,7 +6,9 @@ inline std::string ImageBindingKey(const Json& metadata) {
     Json key=Json::array();
     for(const auto* name:{"category","stage","set","binding","arrayIndex","location","imageId","aspect","arrayLayer","depth"})
         key.push_back(metadata.value(name,Json{}));
-    if(metadata.value("api",std::string{})=="gles")for(const auto* name:{"textureTarget","cubeFace"})key.push_back(metadata.value(name,Json{}));
+    const auto api=metadata.value("api",std::string{});
+    if(api=="gles"||api=="opengl")for(const auto* name:{"textureTarget","cubeFace"})key.push_back(metadata.value(name,Json{}));
+    if(api=="opengl")key.push_back(metadata.value("uniform",Json{}));
     return key.dump();
 }
 inline void EnrichImageMetadata(const Capture& capture,Json& metadata) {

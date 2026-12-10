@@ -106,7 +106,7 @@ bool Init(const WindowConfig& config, const char*& glslVersionOut) {
         return false;
     }
     SDL_GL_MakeCurrent(g_window, g_glContext);
-    SDL_GL_SetSwapInterval(1);
+    SDL_GL_SetSwapInterval(config.verticalSync ? 1 : 0);
     return true;
 }
 

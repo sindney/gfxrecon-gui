@@ -1,0 +1,177 @@
+--- a/retrace/CMakeLists.txt
++++ b/retrace/CMakeLists.txt
+@@ -106,6 +106,17 @@
+     metric_backend_intel_perfquery.cpp
+     metric_backend_opengl.cpp
+ )
++option (GFXRECON_DESKTOP_GL_INSPECTION "Export selected GL draw inspection artifacts" OFF)
++if (GFXRECON_DESKTOP_GL_INSPECTION)
++    add_definitions (-DGFXRECON_DESKTOP_GL_INSPECTION)
++    target_sources (glretrace_common PRIVATE gfx_gl_inspect.cpp gfx_gles_state.cpp gfx_gles_buffers.cpp gfx_gles_clone.cpp gfx_gles_diagnostics.cpp)
++    target_include_directories (glretrace_common PRIVATE "${GFXRECON_JSON_INCLUDE_DIR}")
++    if (MSVC)
++        target_compile_options (glretrace_common PRIVATE /EHsc)
++    else ()
++        target_compile_options (glretrace_common PRIVATE -fexceptions)
++    endif ()
++endif ()
+ add_dependencies (glretrace_common glproc)
+ target_link_libraries (glretrace_common
+     retrace_common
+--- a/retrace/glretrace.hpp
++++ b/retrace/glretrace.hpp
+@@ -65,6 +65,10 @@
+     }
+
+     glws::Context* wsContext;
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++    uint64_t inspectionContext = 0;
++    uint64_t inspectionShareGroup = 0;
++#endif
+
+     // Bound drawable
+     glws::Drawable *drawable = nullptr;
+--- a/retrace/glretrace_ws.cpp
++++ b/retrace/glretrace_ws.cpp
+@@ -39,6 +39,9 @@
+ #include "glproc.hpp"
+ #include "glstate.hpp"
+ #include "glretrace.hpp"
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++#include <atomic>
++#endif
+
+
+ namespace glretrace {
+@@ -127,7 +130,13 @@
+         exit(1);
+     }
+
+-    return new Context(ctx);
++    auto *context = new Context(ctx);
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++    static std::atomic<uint64_t> nextIdentity{1};
++    context->inspectionContext = nextIdentity++;
++    context->inspectionShareGroup = shareContext ? shareContext->inspectionShareGroup : context->inspectionContext;
++#endif
++    return context;
+ }
+
+
+--- a/retrace/glretrace.py
++++ b/retrace/glretrace.py
+@@ -500,6 +500,12 @@
+             print(r'        glretrace::endProfile(call, false);')
+         print(r'    }')
+
++        if function.name in ('glLinkProgram', 'glCreateShaderProgramv', 'glCreateShaderProgramvEXT', 'glProgramBinary'):
++            native_program = '_result' if function.name.startswith('glCreateShaderProgram') else 'program'
++            print('#ifdef GFXRECON_DESKTOP_GL_INSPECTION')
++            print(f'    gfxgl::retainLinkedProgram(call, {native_program});')
++            print('#endif')
++
+         # Error checking
+         if function.name.startswith('gl'):
+             # glGetError is not allowed inside glBegin/glEnd
+@@ -682,6 +688,9 @@
+ #include "gfx_gles_compiler.hpp"
+ #endif
+ #include "glretrace.hpp"
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++#include "gfx_gl_inspect.hpp"
++#endif
+ #include "glstate.hpp"
+ #include "glsize.hpp"
+
+--- a/retrace/glretrace_main.cpp
++++ b/retrace/glretrace_main.cpp
+@@ -34,6 +34,9 @@
+ #include "retrace.hpp"
+ #include "glproc.hpp"
+ #include "glstate.hpp"
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++#include "gfx_gl_inspect.hpp"
++#endif
+ #include "glretrace.hpp"
+ #include "os_time.hpp"
+ #include "os_memory.hpp"
+@@ -872,6 +875,9 @@
+ retrace::setUp(void) {
+     glws::init();
+     dumper = &glDumper;
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++    if (gfxgl::enabled()) inspectionCallback = gfxgl::inspectCall;
++#endif
+ }
+
+
+--- a/retrace/retrace.hpp
++++ b/retrace/retrace.hpp
+@@ -282,6 +282,9 @@
+
+ void
+ addCallbacks(retrace::Retracer &retracer);
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++extern void (*inspectionCallback)(const trace::Call&, bool after);
++#endif
+
+ void
+ frameComplete(trace::Call &call);
+--- a/retrace/retrace_main.cpp
++++ b/retrace/retrace_main.cpp
+@@ -75,3 +75,6 @@
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++void (*retrace::inspectionCallback)(const trace::Call&, bool) = nullptr;
++#endif
+ static bool waitOnFinish = false;
+
+ static const char *snapshotPrefix = "";
+@@ -436,7 +439,13 @@
+     gfxgles::endCall(*call, gfxStart);
+     if (gfxgles::selected(*call)) { gfxgles::finish(); exit(0); }
+ #else
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++    if (retrace::inspectionCallback) retrace::inspectionCallback(*call, false);
++#endif
+     retracer.retrace(*call);
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++    if (retrace::inspectionCallback) retrace::inspectionCallback(*call, true);
++#endif
+ #endif
+
+     if (snapshotFrequency.contains(*call) && !snapshot_done) {
+--- a/retrace/glstate.hpp
++++ b/retrace/glstate.hpp
+@@ -68,7 +68,8 @@
+ getDrawBufferImageCount(void);
+
+ image::Image *
+-getDrawBufferImage(int n, bool backBuffer);
++getDrawBufferImage(int n, bool backBuffer, uint64_t maxBytes = UINT64_MAX,
++                   GLenum *internalFormat = nullptr);
+
+
+ } /* namespace glstate */
+--- a/retrace/glstate_images.cpp
++++ b/retrace/glstate_images.cpp
+@@ -1266,7 +1266,7 @@
+
+
+ image::Image *
+-getDrawBufferImage(int n, bool backBuffer)
++getDrawBufferImage(int n, bool backBuffer, uint64_t maxBytes, GLenum *internalFormat)
+ {
+     Context context;
+
+@@ -1371,6 +1371,11 @@
+         channelType = image::TYPE_FLOAT;
+     }
+
++    if (internalFormat) *internalFormat = desc.internalFormat;
++    const unsigned pixelBytes = channels * (channelType == image::TYPE_FLOAT ? sizeof(float) : 1);
++    if (desc.width <= 0 || desc.height <= 0 || !pixelBytes ||
++        uint64_t(desc.width) * desc.height > std::min<uint64_t>(maxBytes, UINT32_MAX / 2) / pixelBytes)
++        return NULL;
+     image::Image *image = new image::Image(desc.width, desc.height, channels, true, channelType);
+     if (!image) {
+         return NULL;

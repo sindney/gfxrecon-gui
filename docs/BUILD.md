@@ -96,6 +96,41 @@ python scripts/setup_backend.py host --shader-bin "PATH_TO_SHADER_TOOLS"
 python scripts/setup_validation.py
 ```
 
+### Desktop OpenGL capture and replay
+
+On macOS, build the native CGL wrapper and glretrace from the pinned apitrace
+checkout. The build uses Xcode, CMake, Ninja and Python.
+
+```sh
+git submodule update --init --recursive thirdparty/apitrace
+python3 scripts/build_apitrace_macos.py
+```
+
+Set `apitrace` in **Settings > Tools and devices** or `local-tools.json` to the
+executable printed by the script. Its default location is
+`build-tools/apitrace-macos/build/apitrace`. Keep the sibling `glretrace` and
+`wrappers/gfxrecon-cgltrace.dylib` in place. Build for the target app's
+architecture with `--arch arm64` or `--arch x86_64` when it differs from the host.
+Use a development build that permits dyld interposition. The patched retracer
+runs Cocoa calls on the main thread and preserves recorded CGL context switches.
+
+On Windows, extract the full [apitrace 14.0 release](https://github.com/apitrace/apitrace/releases/tag/14.0)
+for the target app's architecture. Point `apitrace` to the extracted
+`bin/apitrace.exe` and keep `bin/glretrace.exe` and
+`lib/wrappers/opengl32.dll` in the extracted layout. The Inspector's bundled
+Android GLES validator executable can read traces. The full archive provides
+the desktop WGL wrapper and retracer. To inspect draw attachments, textures,
+GLSL, pipeline state and input geometry, build the Inspector's WGL retracer in
+a Visual Studio developer shell for the same architecture:
+
+```powershell
+git submodule update --init --recursive thirdparty/apitrace
+python scripts/build_apitrace_desktop.py
+```
+
+Use the resulting `glretrace.exe` beside `bin/apitrace.exe` in the extracted
+desktop distribution. The macOS builder already includes the draw inspector.
+
 ## Android device capture and replay
 
 Using compatible prebuilt APKs requires:
@@ -297,7 +332,10 @@ This builds and tests the Release targets, then creates
 `.sha256` checksum. `python3 scripts/build.py package` reuses an existing build.
 The app contains the logo, native host/shader tools, samples and licenses. ADB
 and Android APKs are included only when explicitly configured; no device is
-queried during packaging.
+queried during packaging. Set `apitrace` in `local-tools.json` to bundle the
+[native macOS OpenGL tools](#desktop-opengl-capture-and-replay). For Android GLES
+replay, configure `gles_retrace` and `gles_index` with the built tools and
+their adjacent capability files before packaging.
 
 Verification extracts the ZIP outside the repository, checks file hashes,
 executable permissions and signatures, and runs CLI decode/shader checks and

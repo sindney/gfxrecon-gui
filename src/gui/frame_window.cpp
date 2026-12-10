@@ -36,7 +36,8 @@ void Workspace::ScheduleFrameReplay() {
     if (pendingDraw_) {
         if (std::chrono::steady_clock::now() - drawRequestedAt_ < std::chrono::milliseconds(160)) return;
         pendingDraw_ = false; pendingFrame_ = 0;
-        if (capture_ && capture_->IsGles()) ReplayGlesFrame(0, selectedExecution_);
+        if (capture_ && capture_->IsDesktopGl()) ReplayOpenGlFrame(static_cast<uint32_t>(frame_), selectedExecution_);
+        else if (capture_ && capture_->IsGles()) ReplayGlesFrame(0, selectedExecution_);
         else ReplayFrame(true, false, 0, false, false, true,true);
         autoReplayRunning_ = Busy(); currentReplayFrame_ = 0; return;
     }
@@ -45,7 +46,8 @@ void Workspace::ScheduleFrameReplay() {
         uint32_t frame = pendingFrame_;
         pendingFrame_ = 0;
         if (!frame) return;
-        ReplayGlesFrame(frame);
+        if (capture_->IsDesktopGl()) ReplayOpenGlFrame(frame);
+        else ReplayGlesFrame(frame);
         autoReplayRunning_ = Busy(); currentReplayFrame_ = frame;
         return;
     }
@@ -61,7 +63,11 @@ void Workspace::ScheduleFrameReplay() {
 void Workspace::DrawFrameActions(uint32_t frame) {
     if (capture_ && capture_->source.extension() == ".trace") {
         ImGui::BeginDisabled(Busy() && !autoReplayRunning_);
-        if (ImGui::MenuItem("Render frame")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayGlesFrame(frame); }
+        if (ImGui::MenuItem("Render frame")) {
+            SelectFrame(frame, false); pendingFrame_ = 0;
+            if (capture_->IsDesktopGl()) ReplayOpenGlFrame(frame);
+            else ReplayGlesFrame(frame);
+        }
         ImGui::EndDisabled();
         if (ImGui::MenuItem("Cancel current operation", nullptr, false, Busy())) CancelJob();
         return;

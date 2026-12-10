@@ -25,6 +25,10 @@ std::string TrimText(std::string s) {
     const auto b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
 }
+bool IsDesktopGlCall(std::string_view name) {
+    return name.rfind("CGL", 0) == 0 || name.rfind("wgl", 0) == 0 ||
+        name.rfind("glX", 0) == 0 || name == "SwapBuffers";
+}
 bool StartsApitraceCall(const std::string& line, uint64_t& callNo, uint64_t& threadId, size_t& nameStart) {
     size_t i = 0;
     while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) ++i;
@@ -41,10 +45,10 @@ bool StartsApitraceCall(const std::string& line, uint64_t& callNo, uint64_t& thr
     }
     const bool isGl = (i + 2 < line.size() && line[i] == 'g' && line[i + 1] == 'l' && std::isupper(static_cast<unsigned char>(line[i + 2])));
     const bool isEgl = (i + 3 < line.size() && line[i] == 'e' && line[i + 1] == 'g' && line[i + 2] == 'l' && std::isupper(static_cast<unsigned char>(line[i + 3])));
-    if (!isGl && !isEgl) return false;
     size_t k = i;
     while (k < line.size() && (std::isalnum(static_cast<unsigned char>(line[k])) || line[k] == '_')) ++k;
     if (k >= line.size() || line[k] != '(') return false;
+    if (!isGl && !isEgl && !IsDesktopGlCall(std::string_view(line).substr(i, k-i))) return false;
     nameStart = i;
     return true;
 }
@@ -110,10 +114,12 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
     Json header{{"api", "gles"}, {"backend", "apitrace"}, {"source", traceFile.filename().u8string()}};
     // Full-history captures retain startup replay data but browse only the requested window.
     const auto manifestPath = GlesTraceManifestPath(traceFile, cancel);
+    bool hasGlesManifest = false;
     if (std::filesystem::is_regular_file(manifestPath)) {
         try {
             std::ifstream manifestInput(manifestPath); const auto manifest = Json::parse(manifestInput);
             if (manifest.value("api", std::string{}) == "gles") {
+                hasGlesManifest = true;
                 const auto& hash = sourceHash;
                 if (manifest.at("trace").value("sha256", std::string{}) != hash ||
                     manifest.at("trace").value("bytes", uint64_t{0}) != std::filesystem::file_size(traceFile))
@@ -187,6 +193,24 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
     std::ifstream in(dumpFile, std::ios::binary);
     std::ofstream out(jsonlFile, std::ios::binary | std::ios::trunc);
     if (!in || !out) throw std::runtime_error("Cannot open apitrace conversion streams");
+    if (!hasGlesManifest) {
+        std::string line;
+        while (std::getline(in, line)) {
+            if (cancel && cancel->load()) throw std::runtime_error("Operation cancelled");
+            uint64_t call = 0, thread = 0;
+            size_t start = 0;
+            if (!StartsApitraceCall(line, call, thread, start)) continue;
+            const auto name = std::string_view(line).substr(start, line.find('(', start) - start);
+            if (name.rfind("egl", 0) == 0) break;
+            if (IsDesktopGlCall(name)) {
+                header["api"] = "opengl";
+                break;
+            }
+        }
+        in.clear();
+        in.seekg(0);
+        if (!in) throw std::runtime_error("Cannot rewind apitrace conversion stream");
+    }
     out << Json{{"header", header}}.dump() << "\n";
     bool haveCurrent = false;
     uint64_t curCall = 0, curTid = 0;
@@ -208,6 +232,11 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
         const uint64_t idx = std::max(curCall + 1, nextIndex);
         nextIndex = idx + 1;
         Json func{{"name", name}, {"thread", curTid}, {"call_no", curCall}, {"args", ParseApitraceArgs(argBody)}};
+        if (header.at("api") == "opengl" && name == "glShaderSource") {
+            auto& args = func.at("args");
+            const auto source = args.value("string", std::string{});
+            if (source.rfind("&\"", 0) == 0) args["string"] = ParseApitraceValue(source.substr(1));
+        }
         if (!retText.empty()) func["return"] = ParseApitraceValue(retText);
         ++convertedCalls;
         out << Json{{"index", idx}, {"function", std::move(func)}}.dump() << "\n";
@@ -250,14 +279,15 @@ ImportResult ImportCapture(const std::filesystem::path& file, const std::filesys
     } else if (file.extension() == ".trace") {
         const auto exe = FindExecutablePath(apitrace);
         if (exe.empty()) throw std::runtime_error("Configure apitrace in Settings > Tools and devices to open .trace files.");
-        std::string manifestIdentity,importVersion="gles-import-4";
+        std::string manifestIdentity,importVersion="gl-import-2";
         const auto manifestPath = GlesTraceManifestPath(file, cancel);
         if (std::filesystem::is_regular_file(manifestPath)) {
             manifestIdentity = CachedSha256File(manifestPath, cancel);
             std::ifstream input(manifestPath);const auto manifest=Json::parse(input);
             // Old launch-capture indexes omitted the Android replay package.
             // Full-history indexes already carry it and retain their identity.
-            if(manifest.value("api",std::string{})=="gles"&&!manifest.contains("replay"))importVersion="gles-import-5";
+            if(manifest.value("api",std::string{})=="gles")
+                importVersion=manifest.contains("replay")?"gles-import-4":"gles-import-5";
         }
         identity = Sha256Text(CachedSha256File(std::filesystem::u8path(exe), cancel) + importVersion + manifestIdentity).substr(0, 16) + "-noextract";
     }

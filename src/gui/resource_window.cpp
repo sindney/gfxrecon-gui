@@ -27,8 +27,8 @@ void Workspace::OpenResource(const ResourceArtifact& artifact, uint64_t offset,b
     resourceOffset_ = offset;
     const auto file = artifact.file; const auto generation = selectionGeneration_;
     const bool astc=IsAstcArtifact(file,artifact.metadata);
-    if(file.extension()==".bmp"||astc){
-        auto enriched=artifact;if(capture_&&!capture_->IsGles())EnrichImageMetadata(*capture_,enriched.metadata);
+    if(file.extension()==".bmp"||file.extension()==".png"||astc){
+        auto enriched=artifact;if(capture_&&!capture_->IsGlTrace())EnrichImageMetadata(*capture_,enriched.metadata);
         resourceMetadata_=enriched.metadata;
         auto found=std::find_if(imageTabs_.begin(),imageTabs_.end(),[&](const auto& tab){return ImageBindingKey(tab.metadata)==ImageBindingKey(enriched.metadata);});
         if(found==imageTabs_.end()){
@@ -59,7 +59,11 @@ void Workspace::OpenResource(const ResourceArtifact& artifact, uint64_t offset,b
             catch(const std::exception& error){resourceImage_.Release();status_=error.what();LOGE("resources")<<status_;ReportProblem("Image could not be opened",status_,"image-open");}
             return;
         }
-        try{resourceImage_.LoadBmp(file,artifact.metadata.value("aspect",std::string{}),ImageDisplayFormat(artifact.metadata));
+        try{
+            const auto aspect=artifact.metadata.value("aspect",std::string{});
+            const auto format=ImageDisplayFormat(artifact.metadata);
+            if(file.extension()==".png")resourceImage_.LoadPng(file,format,aspect,artifact.metadata.value("readback_format",std::string{}));
+            else resourceImage_.LoadBmp(file,aspect,format);
             if(artifact.metadata.contains("overlayFile"))try{resourceImage_.SetOverlay(std::filesystem::u8path(artifact.metadata.at("overlayFile").get<std::string>()));}catch(const std::exception& error){ReportProblem("Geometry overlay unavailable",error.what(),"image-overlay");}
             else if(artifact.metadata.contains("overlayUnavailable"))ReportProblem("Geometry overlay unavailable",artifact.metadata.at("overlayUnavailable").get<std::string>(),"image-overlay");
             resourceMode_=1;if(activate){focusImage_=true;status_="Replay resource: "+file.u8string();LOGI("resources")<<status_;}}
@@ -80,7 +84,7 @@ void Workspace::SelectImageMip(uint32_t mip){
     if(capture_->IsGles()){
         const auto& m=source.metadata;SelectGlesImageView(mip,m.value("arrayLayer",0u),m.value("cubeFace",0u),m.value("depth",0u));return;
     }
-    if(mip==source.metadata.value("mipLevel",0u))return;
+    if(capture_->IsDesktopGl()||mip==source.metadata.value("mipLevel",0u))return;
     if(!source.metadata.contains("mipLevels")||mip>=source.metadata["mipLevels"].get<uint32_t>())return;
     for(const auto& asset:resources_)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){OpenResource(asset,0,false);return;}
     if(source.metadata.value("category","")!="input"){status_="Only the bound output mip is available for this attachment.";return;}

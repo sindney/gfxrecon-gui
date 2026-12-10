@@ -283,6 +283,15 @@ set(APP_SOURCES
 # frame; its default callback budget of 10,000 lines causes long shader stalls.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ImGuiColorTextEdit/TextEditor.cpp" _editor)
 string(REPLACE "? 10 : 10000" "? 10 : 256" _editor "${_editor}")
+# ImGui 1.92 normalizes macOS Command to KeyCtrl when events enter the context.
+string(REPLACE "auto ctrl = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;"
+    "auto ctrl = io.KeyCtrl;" _editor "${_editor}")
+string(REPLACE "auto alt = io.ConfigMacOSXBehaviors ? io.KeyCtrl : io.KeyAlt;"
+    "auto alt = io.KeyAlt || (io.ConfigMacOSXBehaviors && io.KeySuper);" _editor "${_editor}")
+string(REPLACE "!ctrl && !shift && alt && ImGui::IsKeyPressed(ImGuiKey_Backspace)"
+    "!io.ConfigMacOSXBehaviors && !ctrl && !shift && alt && ImGui::IsKeyPressed(ImGuiKey_Backspace)" _editor "${_editor}")
+string(REPLACE "ctrl && !shift && !alt && ImGui::IsKeyPressed(ImGuiKey_Y)"
+    "ctrl && !alt && ((!shift && ImGui::IsKeyPressed(ImGuiKey_Y)) || (io.ConfigMacOSXBehaviors && shift && ImGui::IsKeyPressed(ImGuiKey_Z)))" _editor "${_editor}")
 string(REPLACE "if (!IsReadOnly() && ctrl && !shift && !alt && ImGui::IsKeyPressed(ImGuiKey_Z))"
     "if (!gfx::BlockEditorCommands()) {\nif (!IsReadOnly() && ctrl && !shift && !alt && ImGui::IsKeyPressed(ImGuiKey_Z))" _editor "${_editor}")
 string(REPLACE "if (!IsReadOnly() && !io.InputQueueCharacters.empty())"
@@ -315,6 +324,9 @@ target_include_directories(gfxrecon_core PRIVATE thirdparty/gfxreconstruct/exter
 target_link_libraries(gfxrecon_core PUBLIC Threads::Threads spirv-cross-glsl)
 target_link_libraries(gfxrecon_core PRIVATE gfxrecon_sqlite)
 target_link_libraries(gfxrecon_core PUBLIC LZ4::LZ4)
+if(APPLE)
+    target_link_libraries(gfxrecon_core PRIVATE "-framework CoreFoundation")
+endif()
 
 # Native host build exercises exactly the codec shipped in the Android helper.
 add_executable(gfxrecon_artifact_transport_host src/platform/android_artifact_transport.cpp)

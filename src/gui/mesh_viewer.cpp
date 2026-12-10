@@ -185,7 +185,7 @@ MeshPosition MeshViewer::ScreenVertex(size_t index)const{return impl_->screen.at
 size_t MeshViewer::InputVertexCount()const{return impl_&&impl_->data&&!impl_->data->attributes.empty()?impl_->data->attributes.front().values.size():0;}
 const std::string& MeshViewer::Diagnostic()const{static const std::string empty;return impl_?impl_->diagnostic:empty;}
 std::array<uint8_t,4> MeshViewer::PreviewCenter()const{return impl_?impl_->centerPixel:std::array<uint8_t,4>{};}
-void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProblem){
+void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProblem, bool postVsAvailable){
     if(!impl_){ImGui::TextDisabled("Select a draw and load its mesh readback.");return;}auto& m=*impl_;
     if(!m.all->records.empty()){
         ImGui::SetNextItemWidth(240);const auto label=m.record<0?"All drawable meshes":"Draw "+std::to_string(m.record);
@@ -204,7 +204,12 @@ void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProbl
         if(!m.data){if(reportProblem)reportProblem(m.all->recordDiagnostics[m.record]);return;}
     }
     const float available=ImGui::GetContentRegionAvail().x;
-    ImGui::SetNextItemWidth(std::max(100.0f,std::min(180.0f,available*.55f)));m.dirty|=ImGui::Combo("##mesh-space",&m.space,"Local (input)\0Screen (post-VS)\0");ImGui::SameLine();ImGui::SetNextItemWidth(std::max(75.0f,std::min(100.0f,ImGui::GetContentRegionAvail().x)));m.dirty|=ImGui::Combo("##mesh-mode",&m.mode,"Solid\0Wireframe\0Points\0");
+    if (postVsAvailable) {
+        ImGui::SetNextItemWidth(std::max(100.0f,std::min(180.0f,available*.55f)));
+        m.dirty|=ImGui::Combo("##mesh-space",&m.space,"Local (input)\0Screen (post-VS)\0");
+        ImGui::SameLine();
+    }
+    ImGui::SetNextItemWidth(std::max(75.0f,std::min(100.0f,ImGui::GetContentRegionAvail().x)));m.dirty|=ImGui::Combo("##mesh-mode",&m.mode,"Solid\0Wireframe\0Points\0");
     if(available>350)ImGui::SameLine();
     if(ImGui::Button("Fit")){m.yaw=.5f;m.pitch=.25f;m.distance=3;m.panX=m.panY=m.screenPanX=m.screenPanY=0;m.screenZoom=1;m.dirty=true;}
     if(!m.space&&!m.data->attributes.empty()){std::string label="Location "+std::to_string(m.data->attributes[m.attribute].location);ImGui::SetNextItemWidth(180);

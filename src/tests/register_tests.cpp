@@ -52,7 +52,7 @@
 
 namespace tpl {
 namespace {
-constexpr ImGuiKeyChord kShortcutModifier = PLATFORM_MACOS ? ImGuiMod_Super : ImGuiMod_Ctrl;
+constexpr ImGuiKeyChord kShortcutModifier = ImGuiMod_Ctrl;
 std::optional<std::string> captureSaveChoice;
 std::string captureSaveDefaultName,captureSaveDefaultFolder;
 std::optional<std::string> CaptureSaveDialog(const char*,const char*,const char* name,const char* folder) {
@@ -285,6 +285,142 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         };
     }
     ImGuiTest* t = nullptr;
+#if PLATFORM_MACOS
+    if (std::getenv("GFXRECON_GUI_FURY_OPENGL_TRACE")) {
+        t = IM_REGISTER_TEST(engine, "opengl", "Fury shadow draw displays the depth attachment");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& workspace = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            workspace.Open(std::getenv("GFXRECON_GUI_FURY_OPENGL_TRACE"));
+            WaitForWorkspace(ctx, workspace);
+            const auto capture = workspace.CurrentCapture();
+            IM_CHECK(capture && capture->IsDesktopGl());
+            const auto draw = std::find_if(capture->executions.begin(), capture->executions.end(), [&](const auto& selected) {
+                return capture->events[selected.event].block == 18897;
+            });
+            IM_CHECK(draw != capture->executions.end());
+            const auto execution = static_cast<int>(draw - capture->executions.begin());
+            workspace.SelectExecution(static_cast<size_t>(execution), true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DisplayedExecution(), execution);
+            IM_CHECK_EQ(workspace.BaselineImage().Width(), 2048);
+            IM_CHECK_EQ(workspace.BaselineImage().Height(), 2048);
+            IM_CHECK(VisibleUiText(ctx).find("Selected draw depth") != std::string::npos);
+            IM_CHECK(workspace.BaselineImage().HasDepthValues());
+            IM_CHECK_EQ(workspace.GlesState().at("call").get<uint64_t>(), 18895);
+            IM_CHECK(workspace.GlesState().at("textures").empty());
+            ImGui::SetWindowFocus("Image"); ctx->Yield(3);
+            ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
+            IM_CHECK(ComboDiscovered(ctx,"##draw-visualization","Depth pass & fail"));
+            WaitForWorkspace(ctx,workspace);
+            IM_CHECK_EQ(workspace.DrawVisualization(),3);
+            IM_CHECK(workspace.GlesState().at("diagnostic").at("available")==true);
+            IM_CHECK(!workspace.BaselineImage().HasDepthValues());
+            ReviewScreenshot(ctx,"fury-depth-pass-fail");
+            ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
+            IM_CHECK(ComboDiscovered(ctx,"##draw-visualization","Original"));
+            IM_CHECK(workspace.BaselineImage().HasDepthValues());
+            ImGui::SetWindowFocus("Pipeline"); ctx->Yield(3); ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/VTX"); ctx->ItemClick("**/Mesh");
+            IM_CHECK(WaitForCondition(ctx, [&] { return !workspace.Busy() && workspace.Mesh().InputVertexCount() == 65187; }, 15));
+
+            const auto lighting = std::find_if(capture->executions.begin(), capture->executions.end(), [&](const auto& selected) {
+                return capture->events[selected.event].block == 19270;
+            });
+            IM_CHECK(lighting != capture->executions.end());
+            workspace.SelectExecution(static_cast<size_t>(lighting - capture->executions.begin()), true);
+            WaitForWorkspace(ctx, workspace);
+            const auto& state = workspace.GlesState();
+            IM_CHECK_EQ(state.at("call").get<uint64_t>(), 19268);
+            IM_CHECK_EQ(state.at("textures").size(), 6);
+            IM_CHECK_EQ(workspace.BaselineImage().Width(), 1280);
+
+            ImGui::SetWindowFocus("Pipeline"); ctx->Yield(3); ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/FS");
+            ReviewScreenshot(ctx,"fury-pipeline");
+            ctx->ItemClick("**/View shader"); ctx->Yield(3);
+            IM_CHECK(workspace.Editor().GetText().find("gbuffer_depth") != std::string::npos);
+            IM_CHECK(workspace.Editor().IsReadOnly());
+            ReviewScreenshot(ctx,"fury-glsl");
+
+            ImGui::SetWindowFocus("Pipeline"); ctx->Yield(3); ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/shader unit 3 | gbuffer_depth");
+            IM_CHECK_EQ(workspace.SelectedImage().Width(), 1280);
+            IM_CHECK(workspace.SelectedImage().HasDepthValues());
+
+            ImGui::SetWindowFocus("Pipeline"); ctx->Yield(3); ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/FB"); ctx->ItemClick("**/COLOR 0");
+            IM_CHECK_EQ(workspace.SelectedImage().Width(), 1280);
+            IM_CHECK(!workspace.SelectedImage().HasDepthValues());
+            ReviewScreenshot(ctx,"fury-output");
+
+            ImGui::SetWindowFocus("Pipeline"); ctx->Yield(3); ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/VTX"); ctx->ItemClick("**/Mesh");
+            IM_CHECK(WaitForCondition(ctx, [&] { return !workspace.Busy() && workspace.Mesh().InputVertexCount() == 6; }, 15));
+            ReviewScreenshot(ctx,"fury-mesh");
+            const auto original=workspace.BaselineImage().Pixel(640,360);
+            const auto resourceCount=workspace.Resources().size();
+            const char* modes[]{"Original","Solid coverage","Wireframe","Depth pass & fail","UV density","Orange outline"};
+            for(int mode=1;mode<=5;++mode){
+                ImGui::SetWindowFocus("Image"); ctx->Yield(3);
+                ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
+                IM_CHECK(ComboDiscovered(ctx,"##draw-visualization",modes[mode]));
+                WaitForWorkspace(ctx,workspace);
+                IM_CHECK_EQ(workspace.DrawVisualization(),mode);
+                IM_CHECK(workspace.GlesState().at("diagnostic").at("available")==true);
+                IM_CHECK_EQ(workspace.Resources().size(),resourceCount);
+                if(mode==2)ReviewScreenshot(ctx,"fury-wireframe");
+                if(mode==4){
+                    IM_CHECK(workspace.GlesState().at("diagnostic").at("uv_basis").at("varying")=="out_uv.xy");
+                    ReviewScreenshot(ctx,"fury-uv-density");
+                }
+            }
+            IM_CHECK_EQ(workspace.CachedDrawModeCount(),6);
+            ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
+            IM_CHECK(ComboDiscovered(ctx,"##draw-visualization","Original"));
+            IM_CHECK(workspace.BaselineImage().Pixel(640,360)==original);
+
+            const auto selectMode = [&](const char* mode) {
+                ImGui::SetWindowFocus("Image"); ctx->Yield(3);
+                ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
+                return ComboDiscovered(ctx, "##draw-visualization", mode);
+            };
+            IM_CHECK(selectMode("Wireframe"));
+            WaitForWorkspace(ctx, workspace);
+            workspace.SelectExecution(static_cast<size_t>(execution), true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DisplayedExecution(), execution);
+            IM_CHECK_EQ(workspace.DrawVisualization(), 2);
+            IM_CHECK_EQ(workspace.GlesState().at("call").get<uint64_t>(), 18895);
+            IM_CHECK(workspace.GlesState().at("diagnostic").at("mode") == "wire");
+
+            // The startup draw has an Original preview and no diagnostic state.
+            workspace.SelectExecution(0, true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DisplayedExecution(), 0);
+            IM_CHECK(workspace.BaselineImage().Width() > 0);
+            IM_CHECK(workspace.GlesState().empty());
+            IM_CHECK_EQ(workspace.DrawVisualization(), 0);
+
+            const auto lightingExecution = static_cast<size_t>(lighting - capture->executions.begin());
+            workspace.SelectExecution(lightingExecution, true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DrawVisualization(), 2);
+            IM_CHECK(workspace.GlesState().at("diagnostic").at("mode") == "wire");
+
+            workspace.SelectExecution(0, true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DrawVisualization(), 0);
+            IM_CHECK(selectMode("Original"));
+            workspace.SelectExecution(lightingExecution, true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DrawVisualization(), 0);
+            IM_CHECK(!workspace.GlesState().contains("diagnostic"));
+            IM_CHECK(workspace.BaselineImage().Pixel(640,360)==original);
+            IM_CHECK(ImGui::GetTopMostPopupModal() == nullptr);
+        };
+    }
+#endif
 #ifdef _WIN32
     if(std::getenv("GFXRECON_GUI_GLES_COLD_INDEX")){
         t=IM_REGISTER_TEST(engine,"gles","real native GLES cold index cancellation and retry");t->UserData=app;
@@ -1945,8 +2081,28 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         IM_CHECK(ImGui::GetTopMostPopupModal()==nullptr);IM_CHECK_EQ(w.DrawVisualization(),0);
     };
 
+    t = IM_REGISTER_TEST(engine, "shell", "Open shortcut dispatches the file picker");
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        static int dialogCalls = 0;
+        dialogCalls = 0;
+        SetOpenDialogOverrideForTests([](const char*, const char*) -> std::optional<std::string> {
+            ++dialogCalls;
+            return std::nullopt;
+        });
+        struct ResetDialog { ~ResetDialog() { SetOpenDialogOverrideForTests(nullptr); } } reset;
+
+        // On macOS the test engine treats logical Super as physical Control.
+        ctx->KeyPress(ImGuiMod_Super | ImGuiKey_O);
+        IM_CHECK_EQ(dialogCalls, 0);
+        ctx->KeyPress(ImGuiMod_Ctrl | ImGuiKey_O);
+        IM_CHECK_EQ(dialogCalls, 1);
+    };
+
     t = IM_REGISTER_TEST(engine, "shell", "palette shortcut filters and dispatches settings");
     t->TestFunc = [](ImGuiTestContext* ctx) {
+        ctx->KeyPress(ImGuiMod_Super | ImGuiKey_P);
+        ctx->SetRef("//Command Palette");
+        IM_CHECK(!ctx->ItemExists("##filter"));
         ctx->KeyPress(kShortcutModifier | ImGuiKey_P);
         ctx->SetRef("//Command Palette");
         IM_CHECK(ctx->ItemExists("##filter"));
@@ -2777,8 +2933,20 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         ctx->Yield(3);
         IM_CHECK(editor.GetText().find("/* edited\nline */") != std::string::npos);
         ctx->SetRef("//Shader");IM_CHECK((ctx->ItemInfo("Undo").ItemFlags&ImGuiItemFlags_Disabled)==0);
-        const auto beforeUndo=editor.GetText();ctx->ItemClick("Undo");ctx->Yield(3);IM_CHECK(editor.GetText()!=beforeUndo);IM_CHECK((ctx->ItemInfo("Redo").ItemFlags&ImGuiItemFlags_Disabled)==0);
-        ctx->ItemClick("Redo");ctx->Yield(3);IM_CHECK_EQ(editor.GetText(),beforeUndo);
+        const auto beforeUndo=editor.GetText();
+        ctx->KeyPress(kShortcutModifier | ImGuiKey_Z); ctx->Yield(3);
+        IM_CHECK(editor.GetText()!=beforeUndo);
+        IM_CHECK((ctx->ItemInfo("Redo").ItemFlags&ImGuiItemFlags_Disabled)==0);
+        ctx->KeyPress(PLATFORM_MACOS ? kShortcutModifier | ImGuiMod_Shift | ImGuiKey_Z : kShortcutModifier | ImGuiKey_Y);
+        ctx->Yield(3); IM_CHECK_EQ(editor.GetText(),beforeUndo);
+        ctx->KeyPress(kShortcutModifier | ImGuiKey_A);
+        IM_CHECK(editor.HasSelection());
+        ctx->KeyPress(kShortcutModifier | ImGuiKey_C);
+        IM_CHECK(editor.GetSelectedText() == ImGui::GetClipboardText());
+        ctx->KeyPress(kShortcutModifier | ImGuiKey_X);
+        IM_CHECK(editor.GetText().find("line */") == std::string::npos);
+        ctx->KeyPress(kShortcutModifier | ImGuiKey_V);
+        IM_CHECK(editor.GetText().find("/* edited\nline */") != std::string::npos);
         ctx->SetRef("//Shader");
         ShaderAction(ctx, "Revert text");
         IM_CHECK(editor.GetText().find("/* edited") == std::string::npos);

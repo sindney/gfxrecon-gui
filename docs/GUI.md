@@ -278,8 +278,8 @@ depth are not reproduced.
 3. Change the text and **Compile**. Read diagnostics in Console.
 4. **Apply** replays and compares matching original/modified frames.
 
-**Undo/Redo** change text only. Tooltips show Ctrl/Cmd+Z/Y; unavailable actions
-are grey. **Reset shader** restores original text and the exact captured binary,
+**Undo/Redo** change text only. Use Cmd+Z and Cmd+Shift+Z on macOS, or
+Ctrl+Z and Ctrl+Y on Windows and Linux. **Reset shader** restores original text and the exact captured binary,
 clears this module's candidate/override and replays automatically. Other module
 overrides remain applied. A failed reset retains edits and the last working result.
 
@@ -300,6 +300,20 @@ not instrumented on the replay device. Unsupported formats, shaders and missing
 resources are explained in the panel.
 
 ## Capture and settings
+
+For desktop OpenGL, configure [apitrace](BUILD.md#desktop-opengl-capture-and-replay).
+In **File > Capture application**, select **Local macOS** or **Local Windows**
+and **OpenGL (apitrace)**. Choose the executable, set its arguments and
+working directory, then click **Launch**. Close the app to finish recording.
+Open the resulting `.trace` and select a draw. The Inspector's glretrace
+populates **Image** with the draw's sampled textures and framebuffer attachments,
+**Pipeline** and **Shader** with native state and retained GLSL, and **Mesh**
+with vertex and index data from before the draw. Use the Image toolbar to
+switch a supported draw between Original, Solid coverage, Wireframe, Depth pass
+& fail, UV density, and Orange outline. The original attachments and raw
+samples stay available. The chosen mode carries over to the next draw.
+A draw that cannot use that mode shows Original and the next compatible draw
+uses the chosen mode again. Hover over a disabled mode to see its replay limitation.
 
 Open **File > Capture application**, choose a device and app, then click **Launch**.
 Click **Capture** once the scene is ready. Launch checks the environment automatically;

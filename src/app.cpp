@@ -48,18 +48,13 @@ std::string App::logFilePath() const {
 }
 
 bool App::Draw() {
-    const ImGuiIO& io = ImGui::GetIO();
-    const bool shortcutHeld =
-#if PLATFORM_MACOS
-        io.KeySuper;
-#else
-        io.KeyCtrl;
-#endif
-    if (shortcutHeld && !io.KeyShift && !io.KeyAlt &&
-        ImGui::IsKeyPressed(ImGuiKey_P, false) && !ImGui::GetTopMostPopupModal())
-        showCommandPalette_ = !showCommandPalette_;
-    if (shortcutHeld && ImGui::IsKeyPressed(ImGuiKey_O, false) && !ImGui::GetTopMostPopupModal())
-        pendingCommand_ = Command::OpenFile;
+    // ImGui normalizes the platform shortcut modifier to Ctrl, including Command on macOS.
+    if (!ImGui::GetTopMostPopupModal()) {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_P))
+            showCommandPalette_ = !showCommandPalette_;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
+            pendingCommand_ = Command::OpenFile;
+    }
 
     DrawMenuBar();
     DrawDockspace();
@@ -117,7 +112,7 @@ void App::DrawMenuBar() {
         return;
 
     if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("Open...", "Ctrl+O"))
+        if (ImGui::MenuItem("Open...", PLATFORM_MACOS ? "Cmd+O" : "Ctrl+O"))
             pendingCommand_ = Command::OpenFile;
         if (ImGui::MenuItem("Capture application...")) pendingCommand_ = Command::Capture;
         if (ImGui::MenuItem("Save capture",nullptr,false,workspace_.CanSaveCapture())) pendingCommand_=Command::SaveCapture;

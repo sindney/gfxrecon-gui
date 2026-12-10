@@ -297,7 +297,7 @@ MeshData ReadGlesMeshData(const Json& pipeline,const std::filesystem::path& dire
     if(pipeline.value("schema",std::string{})!="gfx-gles-state/1"||!pipeline.contains("mesh"))throw std::runtime_error("The selected replay did not export GLES input geometry");
     const auto& info=pipeline.at("mesh");const auto unavailable=info.value("unavailable",std::string{});if(!unavailable.empty())throw std::runtime_error(unavailable);
     if(info.value("schema",std::string{})!="gfx-gles-input-mesh/1"||info.at("call")!=pipeline.at("call"))throw std::runtime_error("GLES mesh metadata belongs to another native call");
-    MeshData mesh;mesh.block=pipeline.at("call").get<uint64_t>();mesh.parameters=info;mesh.instance=instance;mesh.firstInstance=uint32_t(Number(info,"base_instance"));mesh.target="GLES device readback";
+    MeshData mesh;mesh.block=pipeline.at("call").get<uint64_t>();mesh.parameters=info;mesh.instance=instance;mesh.firstInstance=uint32_t(Number(info,"base_instance"));mesh.target=pipeline.value("api",std::string{})=="opengl"?"Local OpenGL readback":"GLES device readback";
     mesh.provenance="Pre-draw vertex/index buffers copied on the replay device at the selected native call";
     mesh.postDiagnostic="Post-VS is separate from this input geometry; the recorded vertex executable has not been instrumented for transformed-position readback.";
     const auto count=Number(info,"count"),instances=Number(info,"instance_count",1);if(!count||count>kMaxVertices)throw std::runtime_error("GLES mesh exceeds the supported 200,000 input-element budget");
@@ -317,7 +317,7 @@ MeshData ReadGlesMeshData(const Json& pipeline,const std::filesystem::path& dire
     const std::vector<uint8_t>* indices=nullptr;if(indexed){if(!indexSize)throw std::runtime_error("Unknown GLES element index type");indices=&bytes(info.at("index_file").get<std::string>());if(indices->size()!=count*indexSize)throw std::runtime_error("GLES element range does not match its draw count");}
     for(uint64_t i=0;i<count;++i){
         uint64_t vertex=Number(info,"first")+i;
-        if(indices){uint32_t id=0;std::memcpy(&id,indices->data()+i*indexSize,indexSize);const auto sentinel=indexSize==4?UINT32_MAX:(uint32_t{1}<<(indexSize*8))-1;
+        if(indices){uint32_t id=0;std::memcpy(&id,indices->data()+i*indexSize,indexSize);const auto sentinel=info.value("primitive_restart_index",indexSize==4?UINT32_MAX:(uint32_t{1}<<(indexSize*8))-1);
             if(restart&&id==sentinel){segments.push_back(segment);segment=0;continue;}
             const auto adjusted=int64_t(id)+info.value("base_vertex",int64_t{0});if(adjusted<0||uint64_t(adjusted)>UINT32_MAX)throw std::runtime_error("GLES base vertex produces an unsupported vertex address");vertex=uint64_t(adjusted);
         }

@@ -7,7 +7,7 @@ class MeshViewer {
 public:
     MeshViewer(); ~MeshViewer();
     void SetData(std::shared_ptr<MeshData> data, bool screenSpace = false);
-    void Draw(const std::function<void(const std::string&)>& reportProblem = {});
+    void Draw(const std::function<void(const std::string&)>& reportProblem = {}, bool postVsAvailable = true);
     void Release();
     bool ScreenSpaceSelected() const;
     size_t ScreenVertexCount() const;

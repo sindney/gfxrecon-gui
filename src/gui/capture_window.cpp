@@ -20,8 +20,15 @@ bool Workspace::CaptureTargetLocked()const{
     const auto state=LiveState();
     return captureInProgress_||(state&&(state->commandPending||state->gameRunning||(state->phase!=LivePhase::Ended&&state->phase!=LivePhase::Failed)));
 }
+bool Workspace::DesktopOpenGlCapture() const {
+#ifdef __APPLE__
+    return captureMode_ == 1;
+#else
+    return captureMode_ == 1 && captureDesktopGl_;
+#endif
+}
 void Workspace::SelectCaptureDevice(bool first){
-    if(CaptureTargetLocked()||(!first&&captureMode_==1))return;
+    if(CaptureTargetLocked()||(!first&&captureMode_==1)||DesktopOpenGlCapture())return;
     const auto ready=[&](const AndroidDevice& d){return d.state=="device"&&d.serial==captureSerial_;};
     if(!first&&std::any_of(devices_.begin(),devices_.end(),ready))return;
     const auto found=std::find_if(devices_.begin(),devices_.end(),[](const AndroidDevice& d){return d.state=="device";});
@@ -70,13 +77,15 @@ void Workspace::CheckCaptureSetup(bool launchAfter) {
     captureLaunchPending_=captureResumeLaunch_=launchAfter;captureSetupReady_=false;captureError_.clear();
     const auto fail=[&](const std::string& issue,const std::string& message){captureSetupIssue_=issue;captureError_=message;captureRepairOpen_=true;captureLaunchPending_=false;};
     const bool gles=captureMode_==0&&captureApi_==1;
-    if(!gles&&!ToolAvailable("convert")){fail("tools","Configure the capture converter in Settings.");return;}
+    const bool desktopGl=DesktopOpenGlCapture();
+    if(!gles&&!desktopGl&&!ToolAvailable("convert")){fail("tools","Configure the capture converter in Settings.");return;}
     if(captureMode_==0&&!ToolAvailable("adb")){fail("tools","Configure Android Platform-Tools (adb) in Settings.");return;}
     if(gles&&(!ToolAvailable("gles_agent")||!ToolAvailable("apitrace"))){fail("tools","Configure gles_agent and apitrace in Settings > Tools and devices.");return;}
-    if((captureStyle_==0||(gles&&captureStyle_==2))&&(captureLength_<1||captureLength_>1000000)){fail("options","Choose 1 to 1,000,000 frames in recording options.");return;}
-    if(!gles&&captureStyle_==2)try{ValidateCaptureFrames(captureFrames_);}catch(const std::exception& e){fail("options",e.what());return;}
+    if(desktopGl&&!ToolAvailable("apitrace")){fail("tools","Configure desktop apitrace in Settings > Tools and devices.");return;}
+    if(!desktopGl&&(captureStyle_==0||(gles&&captureStyle_==2))&&(captureLength_<1||captureLength_>1000000)){fail("options","Choose 1 to 1,000,000 frames in recording options.");return;}
+    if(!desktopGl&&!gles&&captureStyle_==2)try{ValidateCaptureFrames(captureFrames_);}catch(const std::exception& e){fail("options",e.what());return;}
     const auto tools=tools_;const auto serial=captureSerial_,package=capturePackage_,executable=captureExecutable_;const auto mode=captureMode_,api=captureApi_;
-    Start("Checking capture setup",[this,tools,serial,package,executable,mode,api,launchAfter]{
+    Start("Checking capture setup",[this,tools,serial,package,executable,mode,api,launchAfter,desktopGl]{
         WorkspaceResult r;r.captureProbe=true;r.captureSetupIssue="tools";
         try{
             if(mode==0){
@@ -99,6 +108,8 @@ void Workspace::CheckCaptureSetup(bool launchAfter) {
                         throw std::runtime_error("Choose a valid Android package.");
                     adb.Shell({"run-as",package,"id"});
                 }
+            }else if(desktopGl){
+                if(launchAfter){r.captureSetupIssue="target";ResolveOpenGlApplication(std::filesystem::u8path(executable));}
             }else{
                 if(!std::filesystem::is_regular_file(std::filesystem::u8path(tools.at("layer"))/"VkLayer_gfxreconstruct.json")||
                    !std::filesystem::is_regular_file(std::filesystem::u8path(tools.at("layer"))/"capture-control.json"))
@@ -129,7 +140,8 @@ void Workspace::InstallReplayApk(bool sample) {
     });
 }
 void Workspace::StartCapture() {
-    if (captureStyle_ != 2) { StartLiveCapture(); return; }
+    const bool desktopGl = DesktopOpenGlCapture();
+    if (!desktopGl && captureStyle_ != 2) { StartLiveCapture(); return; }
     if (HasUnsavedEdits()) { status_ = "Export or revert shader edits before starting a new capture."; return; }
     if (Busy()) return;
     liveCapture_.reset(); glesSession_.reset(); liveCaptureDetail_.clear();
@@ -143,7 +155,7 @@ void Workspace::StartCapture() {
     const auto executable = captureExecutable_, working = captureWorkingDirectory_, windowsArgs = windowsArguments_;
     const auto mode = captureMode_, api = captureApi_, length = captureLength_;
     const bool retainSources=glesRetainShaderSources_;
-    Start("Capturing application", [this, tools, serial, package, arguments, frames, executable, working, windowsArgs, mode, api, length, session,retainSources] {
+    Start("Capturing application", [this, tools, serial, package, arguments, frames, executable, working, windowsArgs, mode, api, length, session,retainSources,desktopGl] {
         if (mode == 0 && api == 1) {
             const auto target = ResolveReplayTarget(ReplayMode::Android, true, serial, tools.at("adb"), &cancel_);
             GlesCaptureOptions opts;
@@ -168,9 +180,16 @@ void Workspace::StartCapture() {
             captured = CaptureAndroid({tools.at("adb"), target.serial, &cancel_}, request);
         } else {
             ProcessRequest process; process.executable = executable; process.arguments = SplitProcessArguments(windowsArgs);
-            SetCaptureProgress("Launching application and recording frames");
-            process.workingDirectory = working.empty() ? std::filesystem::u8path(executable).parent_path().u8string() : working;
-            captured = CaptureWindows(process, tools.at("layer"), frames, session, &cancel_);
+            if (desktopGl) {
+                SetCaptureProgress("Recording OpenGL. Close the app to finish.");
+                process.workingDirectory = working;
+                process.timeout = std::chrono::seconds(600);
+                captured = CaptureOpenGl(process, tools.at("apitrace"), session, &cancel_);
+            } else {
+                SetCaptureProgress("Launching application and recording frames");
+                process.workingDirectory = working.empty() ? std::filesystem::u8path(executable).parent_path().u8string() : working;
+                captured = CaptureWindows(process, tools.at("layer"), frames, session, &cancel_);
+            }
         }
         SetCaptureProgress("Opening and indexing the completed capture");
         auto result = ImportCapture(captured.files.front(), session, tools, &cancel_);

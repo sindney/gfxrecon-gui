@@ -29,7 +29,12 @@ void Workspace::SetCaptureProgress(const std::string& phase){
 }
 void Workspace::DrawCaptureDevice(){
     SelectCaptureDevice();
-    std::string preview=captureMode_==1?"Local Windows":captureSerial_.empty()?"No device":captureSerial_;
+#ifdef __APPLE__
+    const char* local = "Local macOS";
+#else
+    const char* local = "Local Windows";
+#endif
+    std::string preview=captureMode_==1?local:captureSerial_.empty()?"No device":captureSerial_;
     if(captureMode_==0&&deviceInfo_&&deviceInfo_->serial==captureSerial_)preview=deviceInfo_->model+" ("+captureSerial_+")";
     ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
     ImGui::SetNextItemWidth(std::max(140.0f,ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("Refresh").x-ImGui::GetFrameHeight()-ImGui::GetStyle().ItemSpacing.x));
@@ -42,9 +47,9 @@ void Workspace::DrawCaptureDevice(){
             }
             ImGui::EndDisabled();Tip(device.details.c_str());
         }
-#ifndef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
         if(!devices_.empty())ImGui::Separator();
-        if(ImGui::Selectable("Local Windows",captureMode_==1)){captureMode_=1;captureSetupReady_=false;captureInspectPending_=false;captureError_.clear();}
+        if(ImGui::Selectable(local,captureMode_==1)){captureMode_=1;captureSetupReady_=false;captureInspectPending_=captureDiscoverPending_=false;captureError_.clear();}
 #endif
         ImGui::EndCombo();
     }
@@ -116,6 +121,7 @@ void Workspace::DrawCapture(){
     PollCaptureSetup();
     const float fieldX=ImGui::GetCursorPosX()+ImGui::CalcTextSize(captureMode_==1?"Executable":"Arguments").x+ImGui::GetStyle().ItemSpacing.x;
     ImGui::TextUnformatted("Device");ImGui::SameLine(fieldX);DrawCaptureDevice();
+    const bool desktopGl = DesktopOpenGlCapture();
     ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
     if(captureMode_==0){
         ImGui::TextUnformatted("API");ImGui::SameLine(fieldX);
@@ -136,21 +142,39 @@ void Workspace::DrawCapture(){
         }
         ImGui::EndDisabled();Tip("Installed apps on the selected phone. Probe or Refresh to update the list.");
     }else{
+        ImGui::TextUnformatted("API");ImGui::SameLine(fieldX);
+#ifdef _WIN32
+        int api = desktopGl ? 1 : 0;
+        ImGui::SetNextItemWidth(ImGui::GetFontSize()*15);
+        if(ImGui::Combo("##desktop-capture-api",&api,"Vulkan (GFXReconstruct)\0OpenGL (apitrace)\0")){
+            captureDesktopGl_=api==1;captureSetupReady_=false;captureError_.clear();
+        }
+#else
+        ImGui::TextUnformatted("OpenGL (apitrace)");
+#endif
         ImGui::TextUnformatted("Executable");ImGui::SameLine(fieldX);
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("Browse...").x-ImGui::GetStyle().FramePadding.x*2-ImGui::GetStyle().ItemSpacing.x);
         ImGui::InputText("##capture-executable",&captureExecutable_);ImGui::SameLine();
-        if(ImGui::Button("Browse..."))if(const auto path=tpl::OpenFileDialog("Vulkan executable","exe"))captureExecutable_=*path;
+        if(ImGui::Button("Browse...")){
+#ifdef __APPLE__
+            const auto path=tpl::OpenFileDialog("OpenGL application","*");
+#else
+            const auto path=tpl::OpenFileDialog("Executable","exe");
+#endif
+            if(path)captureExecutable_=*path;
+        }
     }
     ImGui::TextUnformatted("Timing");ImGui::SameLine(fieldX);
     ImGui::SetNextItemWidth(ImGui::GetFontSize()*10);
-    if(captureMode_==0&&captureApi_==1){
+    if(desktopGl) ImGui::TextUnformatted("From launch until app exits");
+    else if(captureMode_==0&&captureApi_==1){
         int glesTiming=captureStyle_==2?1:0;
         if(ImGui::Combo("##capture-timing",&glesTiming,"N frames (on-demand)\0Scheduled (launch)\0"))captureStyle_=glesTiming==1?2:0;
     }else ImGui::Combo("##capture-timing",&captureStyle_,"N frames\0Manual\0Scheduled\0");
-    Tip("N frames: repeated bursts after launch. Manual: record until End session (Vulkan). Scheduled: record at launch and close the app afterward.");
+    if(!desktopGl)Tip("N frames: repeated bursts after launch. Manual: record until End session (Vulkan). Scheduled: record at launch and close the app afterward.");
     ImGui::EndDisabled();
     ImGui::BeginDisabled(Busy()||(CaptureTargetLocked()&&!glesSession_));
-    if(captureStyle_==0||(captureMode_==0&&captureApi_==1&&captureStyle_==2)){ImGui::SameLine();ImGui::TextUnformatted("Frames");ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*5);ImGui::InputInt("##capture-frames",&captureLength_);Tip("Frames per capture.");}
+    if(!desktopGl&&(captureStyle_==0||(captureMode_==0&&captureApi_==1&&captureStyle_==2))){ImGui::SameLine();ImGui::TextUnformatted("Frames");ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*5);ImGui::InputInt("##capture-frames",&captureLength_);Tip("Frames per capture.");}
     ImGui::EndDisabled();
     if (captureMode_ == 0 && captureApi_ == 1) {
         if (ImGui::CollapsingHeader("Advanced capture options")) {
@@ -179,7 +203,7 @@ void Workspace::DrawCapture(){
                 : "Browse-only mode records repeatable windows for call inspection.");
     }
     ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
-    if(captureStyle_==2&&!(captureMode_==0&&captureApi_==1)){ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*7);ImGui::InputText("Frame range",&captureFrames_);Tip("Ascending 1-based frame ranges, such as 1-3 or 10,20-25.");}
+    if(!desktopGl&&captureStyle_==2&&!(captureMode_==0&&captureApi_==1)){ImGui::SameLine();ImGui::SetNextItemWidth(ImGui::GetFontSize()*7);ImGui::InputText("Frame range",&captureFrames_);Tip("Ascending 1-based frame ranges, such as 1-3 or 10,20-25.");}
     ImGui::TextUnformatted("Arguments");ImGui::SameLine(fieldX);ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##capture-arguments",captureMode_==0?&captureArguments_:&windowsArguments_);Tip("Optional launch arguments. Leave empty for the app's defaults.");
     if(captureMode_==1){ImGui::TextUnformatted("Directory");ImGui::SameLine(fieldX);ImGui::SetNextItemWidth(-1);ImGui::InputText("##capture-directory",&captureWorkingDirectory_);Tip("Working directory for the launched executable.");}
@@ -192,15 +216,20 @@ void Workspace::DrawCapture(){
 }
 void Workspace::DrawLiveCapture(){
     const auto state=LiveState();const bool active=Active(state);
+    const bool desktopGl=DesktopOpenGlCapture();
     const bool pending=state&&state->commandPending;
     const bool hasTarget=captureMode_==0?!captureSerial_.empty()&&!capturePackage_.empty():!captureExecutable_.empty();
-    const bool lengthValid=captureStyle_!=0||(captureLength_>=1&&captureLength_<=1000000);
+    const bool lengthValid=desktopGl||captureStyle_!=0||(captureLength_>=1&&captureLength_<=1000000);
     ImGui::BeginDisabled(Busy()||active||pending||captureInProgress_||!hasTarget||!lengthValid||HasUnsavedEdits());
     if(ImGui::Button("Launch"))CheckCaptureSetup(true);
     ImGui::EndDisabled();
     const bool recordsGlesHistory = captureMode_ == 0 && captureApi_ == 1 && captureStyle_ != 2 && glesFullHistory_;
-    Tip(recordsGlesHistory ? "Check setup and launch the app. Startup history starts recording immediately. Use Capture after reaching the scene."
+    Tip(desktopGl ? "Launch through apitrace. Close the app to finish the recording." :
+        recordsGlesHistory ? "Check setup and launch the app. Startup history starts recording immediately. Use Capture after reaching the scene."
                           : "Check setup and launch with tracking armed. Recording starts at Capture or at launch in Scheduled mode.");
+    if(desktopGl){
+        if(captureInProgress_){ImGui::SameLine();if(ImGui::Button("Cancel capture"))CancelJob();}
+    }else{
     ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed||(glesSession_&&glesHistoryConsumed_));
     if(ImGui::Button("Capture")){if(glesSession_)TriggerGlesCaptureGui();else if(liveCapture_)liveCapture_->Capture();}
     ImGui::EndDisabled();Tip("Record the chosen frame count, or start manual recording. Available once the app is armed; it becomes available again after retrieval.");
@@ -208,18 +237,19 @@ void Workspace::DrawLiveCapture(){
     ImGui::SameLine();ImGui::BeginDisabled((state&&state->endingSession)||(!active&&(!state||!state->gameRunning)));
     if(ImGui::Button("End session"))ImGui::OpenPopup("End session");
     ImGui::EndDisabled();Tip("Finish any recording, end capture monitoring and restore settings. Choose whether to close the app or leave it running.");
+    }
     ImGui::SameLine();ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
     if(ImGui::Button("Probe"))CheckCaptureSetup();
     ImGui::EndDisabled();Tip("Optional environment check. Launch always checks the current settings automatically.");
     ImGui::SameLine();if(ImGui::Button("Settings")){captureLaunchPending_=captureResumeLaunch_=false;captureRepairOpen_=false;captureOpenTools_=true;}
     Tip("Capture support, APK installation and tool paths in Settings > Tools and devices.");
     std::string detail;
-    if(captureInProgress_){std::lock_guard<std::mutex> lock(capturePhaseMutex_);detail=capturePhase_;ImGui::TextDisabled("Scheduled capture...");}
+    if(captureInProgress_){std::lock_guard<std::mutex> lock(capturePhaseMutex_);detail=capturePhase_;ImGui::TextDisabled("%s",desktopGl?detail.c_str():"Scheduled capture...");}
     else if(Busy()&&(captureLaunchPending_||jobName_=="Checking capture setup"||jobName_=="Discovering Android devices")){
         detail=jobName_;ImGui::TextDisabled("%s",jobName_=="Discovering Android devices"?"Finding devices...":"Checking setup...");
     }
     else if(state){detail=state->detail;ImGui::TextDisabled("%s",state->endingSession?"Ending session...":state->commandPending?"Requesting capture...":PhaseName(state->phase));}
-    else{detail=captureError_;ImGui::TextDisabled("%s",!captureError_.empty()?"Needs setup":!hasTarget?"Select an app and device":captureSetupReady_?"Ready to launch":"Launch to begin");}
+    else{detail=captureError_;ImGui::TextDisabled("%s",!captureError_.empty()?"Needs setup":!hasTarget?(desktopGl?"Choose an executable":"Select an app and device"):captureSetupReady_?"Ready to launch":"Launch to begin");}
     Tip(detail.c_str());
     if(!captureError_.empty()&&!active){ImGui::SameLine();if(ImGui::SmallButton("Setup..."))captureRepairOpen_=true;}
     const auto& captures=state&&!state->captures.empty()?state->captures:completedCaptures_;

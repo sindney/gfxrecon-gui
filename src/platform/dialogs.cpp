@@ -35,8 +35,20 @@ nfdwindowhandle_t ParentHandle() {
 
 } // namespace
 
+#ifdef IMGUI_TEMPLATE_TESTS
+static OpenDialogOverride openDialogOverride = nullptr;
+void SetOpenDialogOverrideForTests(OpenDialogOverride callback) { openDialogOverride = callback; }
+#endif
+
 std::optional<std::string> OpenFileDialog(const char* filterName,
                                           const char* filterSpec) {
+#ifdef IMGUI_TEMPLATE_TESTS
+    if (openDialogOverride) {
+        auto result = openDialogOverride(filterName, filterSpec);
+        ImGui::GetIO().ClearInputKeys();
+        return result;
+    }
+#endif
     NfdSession session;
 
     nfdu8filteritem_t filter = {filterName, filterSpec};

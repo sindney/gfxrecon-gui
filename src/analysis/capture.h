@@ -1,4 +1,5 @@
 #pragma once
+#include <string_view>
 
 #include <atomic>
 #include <cstdint>
@@ -72,6 +73,8 @@ struct Capture {
     std::filesystem::path source;
     Json header = Json::object();
     bool IsGles() const { return header.is_object() && header.value("api", std::string{}) == "gles"; }
+    bool IsDesktopGl() const { return header.is_object() && header.value("api", std::string{}) == "opengl"; }
+    bool IsGlTrace() const { return IsGles() || IsDesktopGl(); }
     std::vector<Event> events;
     std::vector<Execution> executions;
     std::map<uint64_t, std::vector<ShaderStage>> pipelines;
@@ -86,6 +89,7 @@ struct Capture {
     std::string SearchText(size_t event) const;
     std::string ModuleEditLimitation(uint64_t module) const;
 };
+bool IsGlFrameBoundary(std::string_view name);
 std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& jsonl,
                                     const std::atomic_bool* cancel = nullptr);
 } // namespace gfx

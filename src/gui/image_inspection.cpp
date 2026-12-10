@@ -10,14 +10,19 @@
 
 namespace gfx {
 namespace {
-bool IsViewableImage(const ResourceArtifact& a){return a.file.extension()==".bmp"||IsAstcArtifact(a.file,a.metadata);}
+bool IsViewableImage(const ResourceArtifact& a){return a.file.extension()==".bmp"||a.file.extension()==".png"||IsAstcArtifact(a.file,a.metadata);}
 uint64_t Number(const Json& m,const char* key){const auto it=m.find(key);return it!=m.end()&&it->is_number()?it->get<uint64_t>():0;}
 std::string ImageBinding(const ResourceArtifact& asset){const auto& m=asset.metadata;
-    if(m.value("api",std::string{})=="gles"&&m.value("category",std::string{})=="input")return m.value("stage",std::string("shader"))+" unit "+std::to_string(Number(m,"binding"))+" | "+m.value("uniform",std::string{});
+    const auto api=m.value("api",std::string{});
+    if((api=="gles"||api=="opengl")&&m.value("category",std::string{})=="input"){
+        auto label=m.value("stage",std::string("shader"))+" unit "+std::to_string(Number(m,"binding"))+" | "+m.value("uniform",std::string{});
+        if(api=="opengl"&&m.contains("cubeFace"))label+=" | face "+std::to_string(Number(m,"cubeFace"));
+        return label;
+    }
     if(m.value("category","")=="input")return m.value("stage",std::string("shader"))+" s"+std::to_string(Number(m,"set"))+" b"+std::to_string(Number(m,"binding"))+"["+std::to_string(Number(m,"arrayIndex"))+"]";
     return m.value("aspect",std::string("Output"))+" "+std::to_string(Number(m,"location"));
 }
-std::string ImageName(const ResourceArtifact& asset){return std::string(asset.metadata.value("api",std::string{})=="gles"?"Texture ":"Image ")+std::to_string(Number(asset.metadata,"imageId"))+" | "+asset.metadata.value("format",std::string("decoded RGB"));}
+std::string ImageName(const ResourceArtifact& asset){return std::string(asset.metadata.value("category",std::string{})=="input"?"Texture ":"Image ")+std::to_string(Number(asset.metadata,"imageId"))+" | "+asset.metadata.value("format",std::string("decoded RGB"));}
 }
 
 void Workspace::DrawBoundImages(const char* id,bool compact){
@@ -36,12 +41,12 @@ void Workspace::DrawBoundImages(const char* id,bool compact){
         if(ImGui::BeginTable(category.c_str(),compact?2:4,ImGuiTableFlags_RowBg|ImGuiTableFlags_Resizable|ImGuiTableFlags_BordersInnerV)){
             ImGui::TableSetupColumn("Binding");ImGui::TableSetupColumn("Image");if(!compact){ImGui::TableSetupColumn("Format");ImGui::TableSetupColumn("Size");}ImGui::TableHeadersRow();
             size_t row=0;for(const auto* image:images){const auto& m=image->metadata;
-                std::string binding=category=="output"?m.value("aspect",std::string("COLOR"))+" "+std::to_string(number(m,"location")):m.value("stage",std::string("shader"))+" s"+std::to_string(number(m,"set"))+" b"+std::to_string(number(m,"binding"))+"["+std::to_string(number(m,"arrayIndex"))+"]";
+                const auto binding=ImageBinding(*image);
                 ImGui::PushID(static_cast<int>(row++));ImGui::TableNextRow();ImGui::TableNextColumn();
                 ImGui::BeginDisabled(Busy()&&!autoReplayRunning_);
                 if(ImGui::Selectable(binding.c_str(),selectedDrawImage_==image->file&&resourceMetadata_==m))OpenResource(*image);
                 ImGui::EndDisabled();ImGui::SetItemTooltip("Open image %llu in Image\n%s",number(m,"imageId"),image->file.filename().u8string().c_str());
-                ImGui::TableNextColumn();const auto object=m.value("api",std::string{})=="gles"?capture_->objects.end():capture_->objects.find(number(m,"imageId"));
+                ImGui::TableNextColumn();const auto object=capture_->IsGlTrace()?capture_->objects.end():capture_->objects.find(number(m,"imageId"));
                 const auto name=object!=capture_->objects.end()&&!object->second.name.empty()?object->second.name:std::to_string(number(m,"imageId"));if(ImGui::Selectable(name.c_str(),selectedDrawImage_==image->file&&resourceMetadata_==m))OpenResource(*image);
                 if(!compact){ImGui::TableNextColumn();ImGui::TextUnformatted(m.value("format",std::string{}).c_str());ImGui::TableNextColumn();ImGui::TextUnformatted(m.value("dimensions",m.value("extent",Json())).dump().c_str());}
                 ImGui::PopID();
@@ -68,7 +73,7 @@ void Workspace::DrawStageImages(const std::string& stage,bool outputs){
         int row=0;for(const auto* asset:images){const auto& m=asset->metadata;ImGui::PushID(row++);ImGui::TableNextRow();ImGui::TableNextColumn();
             if(ImGui::Selectable(ImageBinding(*asset).c_str()))OpenResource(*asset);
             ImGui::TableNextColumn();ImGui::TextUnformatted(outputs?"Attachment":"Texture");ImGui::TableNextColumn();
-            const auto id=Number(m,"imageId");const auto found=m.value("api",std::string{})=="gles"?capture_->objects.end():capture_->objects.find(id);const auto name=found!=capture_->objects.end()&&!found->second.name.empty()?found->second.name:"Image "+std::to_string(id);
+            const auto id=Number(m,"imageId");const auto found=capture_->IsGlTrace()?capture_->objects.end():capture_->objects.find(id);const auto name=found!=capture_->objects.end()&&!found->second.name.empty()?found->second.name:"Image "+std::to_string(id);
             if(ImGui::Selectable(name.c_str()))OpenResource(*asset);
             ImGui::SetItemTooltip("%s",ImageDetails(m).c_str());ImGui::TableNextColumn();
             const auto dimensions=m.value("dimensions",m.value("extent",Json::array()));
@@ -80,7 +85,7 @@ void Workspace::DrawStageImages(const std::string& stage,bool outputs){
 void Workspace::DrawStageSamplers(const ShaderStage& stage,const Execution* execution){
     if(!execution){ImGui::TextDisabled("No submitted bindings");return;}
     struct Row{std::string binding,label,filter,address;Json details;bool immutable=false;};std::vector<Row> rows;
-    const bool gles=capture_->IsGles();
+    const bool gles=capture_->IsGlTrace();
     if(gles){
         for(const auto& texture:glesState_.value("textures",Json::array()))if(inspection::ReferencedBy(texture,inspection::StageName(stage.stage))){
             const auto sampler=texture.value("replay_sampler",uint64_t{0});
@@ -117,20 +122,20 @@ void Workspace::DrawImages(){
     const std::function<void()> drawVisualizationToolbar = [this]{
         const bool drawSelected=capture_&&selectedExecution_>=0&&selectedEvent_<capture_->events.size()&&capture_->events[selectedEvent_].name.rfind("vkCmdDraw",0)==0;
         const float selectorWidth = ImGui::GetFontSize()*5;
-        const bool glesSelected=capture_&&capture_->IsGles()&&selectedExecution_>=0&&selectedEvent_<capture_->events.size()&&capture_->events[selectedEvent_].name.find("Draw")!=std::string::npos;
-        ImGui::BeginDisabled(!drawSelected&&!glesSelected);
+        const bool glDrawSelected=capture_&&capture_->IsGlTrace()&&selectedExecution_>=0&&selectedEvent_<capture_->events.size()&&capture_->events[selectedEvent_].name.find("Draw")!=std::string::npos;
+        ImGui::BeginDisabled(!drawSelected&&!glDrawSelected);
         int mode=drawVisualization_; ImGui::SetNextItemWidth(selectorWidth);
-        if(glesSelected){
+        if(glDrawSelected){
             const char* labels[]{"Original","Solid coverage","Wireframe","Depth pass & fail","UV density","Orange outline"};const auto capability=glesState_.value("diagnostic_capabilities",Json::object());const auto modes=capability.value("modes",Json::array());
             if(ImGui::BeginCombo("##draw-visualization",labels[std::clamp(mode,0,5)])){
                 for(int candidate=0;candidate<6;++candidate){const bool available=candidate==0||std::find(modes.begin(),modes.end(),Json(candidate))!=modes.end();ImGui::BeginDisabled(!available);
                     if(ImGui::Selectable(labels[candidate],candidate==mode))SetDrawVisualization(candidate,selectedSubdraw_);ImGui::EndDisabled();
-                    if(!available&&ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",(candidate==4?capability.value("uv_unavailable",capability.value("unavailable",std::string("Replay the draw to read supported diagnostics"))):capability.value("unavailable",std::string("Replay the draw with the current owned diagnostic runner"))).c_str());
+                    if(!available&&ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))ImGui::SetTooltip("%s",(candidate==4?capability.value("uv_unavailable",capability.value("unavailable",std::string("Replay the draw to read supported diagnostics"))):capability.value("unavailable",std::string("Replay the draw with the Inspector diagnostic retracer"))).c_str());
                 }ImGui::EndCombo();
             }
         }else if(ImGui::Combo("##draw-visualization",&mode,"Original\0Solid coverage\0Wireframe\0Depth pass & fail\0UV density\0Orange outline\0"))SetDrawVisualization(mode,selectedSubdraw_);
         ImGui::SetItemTooltip("Solid/wireframe: geometry without depth occlusion.\nDepth: green passes, red fails against depth before the selected draw/batch.\nFragment discard, stencil and shader depth writes are not emulated.");
-        if(glesSelected&&drawVisualization_==4&&glesState_.contains("diagnostic")&&glesState_.at("diagnostic").contains("uv_basis")){
+        if(glDrawSelected&&drawVisualization_==4&&glesState_.contains("diagnostic")&&glesState_.at("diagnostic").contains("uv_basis")){
             const auto& basis=glesState_.at("diagnostic").at("uv_basis");ImGui::SetItemTooltip("UV basis: %s\nReference: %s | texture unit %d | extent %s\n%s",basis.value("varying",std::string{}).c_str(),basis.value("texture_uniform",std::string{}).c_str(),basis.value("texture_unit",-1),basis.value("texel_extent",Json::array()).dump().c_str(),basis.value("metric",std::string{}).c_str());
         }
         ImGui::EndDisabled();
@@ -225,13 +230,15 @@ void Workspace::DrawImages(){
         const float sidebar=std::clamp(available*.23f,170.0f,280.0f);
         ImGui::BeginChild("image-document",ImVec2(std::max(120.0f,available-sidebar-8),0),ImGuiChildFlags_None,ImGuiWindowFlags_HorizontalScrollbar);
         if(ImGui::BeginTabBar("image-documents",ImGuiTabBarFlags_FittingPolicyScroll|ImGuiTabBarFlags_AutoSelectNewTabs)){
-            const bool glesDraw=capture_&&capture_->IsGles()&&displayedDraw_>=0;
-            const char* presentation=glesDraw?"Selected draw output###Frame presentation":"Frame presentation";
+            const bool glDraw=capture_&&capture_->IsGlTrace()&&displayedDraw_>=0;
+            const char* presentation=glDraw
+                ? (displayedDepthPreview_ ? "Selected draw depth###Frame presentation" : "Selected draw output###Frame presentation")
+                : "Frame presentation";
             if(ImGui::BeginTabItem(presentation,nullptr,imageTabRequest_&&imageTab_<0?ImGuiTabItemFlags_SetSelected:0)){
                 if(!imageTabRequest_||imageTab_<0){if(imageTab_>=0)InvalidateImageView();imageTab_=-1;imageView_=0;resourceMode_=0;}
                 ImGui::EndTabItem();
             }
-            if(glesDraw)ImGui::SetItemTooltip("%s",lastReplayTarget_.c_str());
+            if(glDraw)ImGui::SetItemTooltip("%s",lastReplayTarget_.c_str());
             for(size_t i=0;i<imageTabs_.size();){
                 const auto label=ImageBinding(imageTabs_[i])+"###asset-tab-"+std::to_string(i);bool open=true;
                 if(ImGui::BeginTabItem(label.c_str(),&open,imageTabRequest_&&imageTab_==int(i)?ImGuiTabItemFlags_SetSelected:0)){
@@ -274,7 +281,12 @@ void Workspace::DrawImages(){
                 any=true;ImGui::PushID(row++);auto& thumbnail=assetThumbnails_[asset.file];
                 // Bound thumbnail storage and decode one visible preview per UI frame.
                 if(ImGui::IsRectVisible(ImVec2(100,112))&&!decoded&&!thumbnail.Width()&&!failedThumbnails_.count(asset.file)&&assetThumbnails_.size()<=128){
-                    try{thumbnail.LoadThumbnailBmp(asset.file,asset.metadata.value("aspect",std::string{}),ImageDisplayFormat(asset.metadata));}catch(...){failedThumbnails_.insert(asset.file);}decoded=true;
+                    try{
+                        const auto aspect=asset.metadata.value("aspect",std::string{});
+                        const auto format=ImageDisplayFormat(asset.metadata);
+                        if(asset.file.extension()==".png")thumbnail.LoadThumbnailPng(asset.file,aspect,format);
+                        else thumbnail.LoadThumbnailBmp(asset.file,aspect,format);
+                    }catch(...){failedThumbnails_.insert(asset.file);}decoded=true;
                 }
                 const auto label=ImageBinding(asset);
                 const bool selected=imageTab_>=0&&resourceMetadata_.is_object()&&ImageBindingKey(resourceMetadata_)==ImageBindingKey(asset.metadata);

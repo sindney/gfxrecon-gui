@@ -11,9 +11,10 @@ void Workspace::DrawMesh() {
         }
     }
     if (!ImGui::Begin("Mesh", nullptr, ImGuiWindowFlags_NoScrollWithMouse)) { ImGui::End(); return; }
-    if (capture_ && capture_->IsGles()) {
-        if(selectedExecution_<0){ImGui::TextWrapped("Select a GLES draw to inspect its input geometry.");ImGui::End();return;}
-        if(dumpExecution_!=selectedExecution_||glesState_.empty()){ImGui::TextWrapped("%s",Busy()||pendingDraw_?"Reading selected GLES geometry...":"Replay the draw with the current owned GLES runner to read its geometry.");ImGui::End();return;}
+    if (capture_ && capture_->IsGlTrace()) {
+        const bool device = capture_->IsGles();
+        if(selectedExecution_<0){ImGui::TextWrapped("Select an OpenGL draw to inspect its input geometry.");ImGui::End();return;}
+        if(dumpExecution_!=selectedExecution_||glesState_.empty()){ImGui::TextWrapped("%s",Busy()||pendingDraw_?"Reading selected geometry...":"Replay the selected draw to read its geometry.");ImGui::End();return;}
         const auto info=glesState_.value("mesh",Json::object());const auto reason=info.value("unavailable",std::string{});
         if(info.empty()||!reason.empty()){ImGui::TextWrapped("%s",reason.empty()?"This replay did not include input geometry metadata.":reason.c_str());ImGui::End();return;}
         ImGui::BeginDisabled(Busy());
@@ -28,16 +29,18 @@ void Workspace::DrawMesh() {
             glesPostVsRequest_ = request;
             ReplayGlesFrame(0, selectedExecution_, Json::object(), {}, true);
         };
-        ImGui::BeginDisabled(Busy()||pendingDraw_);
-        if(ImGui::Button("Fetch post-VS")){fetchPostVs();ImGui::EndDisabled();ImGui::End();return;}
-        ImGui::EndDisabled();
-        if(!Busy()&&!pendingDraw_&&glesPostVsRequest_!=request&&post.value("available",false)&&post.value("instance",UINT32_MAX)!=meshInstance_){
-            fetchPostVs();ImGui::TextDisabled("Reading transformed positions for this instance on the device...");ImGui::End();return;
+        if (device) {
+            ImGui::BeginDisabled(Busy()||pendingDraw_);
+            if(ImGui::Button("Fetch post-VS")){fetchPostVs();ImGui::EndDisabled();ImGui::End();return;}
+            ImGui::EndDisabled();
+            if(!Busy()&&!pendingDraw_&&glesPostVsRequest_!=request&&post.value("available",false)&&post.value("instance",UINT32_MAX)!=meshInstance_){
+                fetchPostVs();ImGui::TextDisabled("Reading transformed positions for this instance on the device...");ImGui::End();return;
+            }
         }
         if(!Busy()&&!pendingDraw_&&meshRequestGeneration_!=selectionGeneration_&&!resources_.empty()){
             meshRequestGeneration_=selectionGeneration_;const auto generation=selectionGeneration_;const auto state=glesState_;const auto directory=resources_.front().file.parent_path();const auto instance=meshInstance_;
-            Start("Reading GLES input mesh",[state,directory,instance,generation]{WorkspaceResult result;result.selectionGeneration=generation;result.meshPreview=true;
-                result.mesh=std::make_shared<MeshData>(ReadGlesMeshData(state,directory,instance));result.message="GLES input geometry ready";return result;},JobKind::Resource);
+            Start("Reading OpenGL input mesh",[state,directory,instance,generation]{WorkspaceResult result;result.selectionGeneration=generation;result.meshPreview=true;
+                result.mesh=std::make_shared<MeshData>(ReadGlesMeshData(state,directory,instance));result.message="OpenGL input geometry ready";return result;},JobKind::Resource);
         }
         if (meshGeneration_ == selectionGeneration_) {
             mesh_.Draw([&](const std::string& message) {
@@ -49,9 +52,9 @@ void Workspace::DrawMesh() {
                 } else {
                     ReportProblem("Mesh view unavailable", message, "gles-mesh");
                 }
-            });
+            }, device);
             glesMeshScreen_ = mesh_.ScreenSpaceSelected();
-            if (glesMeshScreen_ && !mesh_.ScreenVertexCount() && !Busy() && !pendingDraw_ &&
+            if (device && glesMeshScreen_ && !mesh_.ScreenVertexCount() && !Busy() && !pendingDraw_ &&
                 glesPostVsRequest_ != request) fetchPostVs();
         }
         else ImGui::TextDisabled("%s",Busy()?"Decoding actual replayed vertex/index buffers...":"Input geometry not loaded");

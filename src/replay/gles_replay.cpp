@@ -54,9 +54,6 @@ std::string StopSessionsScript(const std::string& root) {
         "if test \"$(readlink /proc/$replay_pid/exe 2>/dev/null)\" = \"$replay_session/runner\"; then kill -KILL \"$replay_pid\" 2>/dev/null || true; fi;; esac; fi; "
         "rm -rf \"$replay_session\"; done; ";
 }
-bool Swap(const std::string& name) {
-    return name == "eglSwapBuffers" || name == "eglSwapBuffersWithDamageEXT" || name == "eglSwapBuffersWithDamageKHR";
-}
 uint64_t CallNumber(const Capture& capture, size_t event) {
     const auto record = capture.ReadEvent(event);
     const auto& call = record.at("function").at("call_no");
@@ -85,21 +82,66 @@ void CheckInitialState(const Capture& capture, uint64_t selectedCall) {
 }
 }
 GlesReplaySelection SelectGlesReplay(const Capture& capture, uint32_t frame, int execution) {
-    if (!capture.IsGles()) throw std::runtime_error("unsupported_capture: GLES replay requires an OpenGL ES trace");
+    if (!capture.IsGlTrace()) throw std::runtime_error("unsupported_capture: Replay requires an OpenGL apitrace");
     if (execution >= 0) {
         const auto& draw = capture.executions.at(static_cast<size_t>(execution));
         return {CallNumber(capture, draw.event), draw.frame, true};
     }
-    if (!frame || frame > capture.frames) throw std::runtime_error("usage: Invalid GLES frame selection");
+    if (!frame || frame > capture.frames) throw std::runtime_error("usage: Invalid OpenGL frame selection");
     for (size_t i = 0; i < capture.events.size(); ++i)
-        if (capture.events[i].frame == frame && Swap(capture.events[i].name))
+        if (capture.events[i].frame == frame && IsGlFrameBoundary(capture.events[i].name))
             return {CallNumber(capture, i), frame, false};
-    throw std::runtime_error("incomplete_frame: The selected frame has no recorded EGL swap boundary");
+    throw std::runtime_error("incomplete_frame: The selected frame has no recorded swap boundary");
 }
-GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelection& selection,
-                               const std::filesystem::path& retrace, const std::filesystem::path& cache,
-                               const std::atomic_bool* cancel) {
-    CheckInitialState(capture, selection.call);
+std::filesystem::path FindGlRetrace(const std::string& apitrace) {
+    const auto executable = FindExecutablePath(apitrace);
+    if (executable.empty()) return {};
+    auto path = std::filesystem::u8path(executable).parent_path();
+#ifdef _WIN32
+    path /= "glretrace.exe";
+#else
+    path /= "glretrace";
+#endif
+    return std::filesystem::u8path(FindExecutablePath(path.u8string()));
+}
+namespace {
+constexpr const char* DiagnosticModes[]{"original","solid","wire","depth","uv","outline"};
+GlesReplayResult ComposeDiagnostic(const GlesReplayResult& baseline, GlesReplayResult result,
+    uint64_t call, int mode, int subdraw, std::chrono::steady_clock::time_point started) {
+    const auto report=result.pipeline.at("diagnostic");const auto original=LoadImage(baseline.image),mask=LoadImage(result.image);
+    if(original.width!=mask.width||original.height!=mask.height)throw DiagnosticUnavailable("Original and diagnostic attachment extents differ");
+    const auto key=Sha256Text(Sha256File(baseline.image)+Sha256File(result.image)+std::to_string(mode)+"gles-overlay-v1");
+    const auto directory=result.diagnostics.parent_path();const auto overlayFile=directory/("overlay-"+key+".png"),compositeFile=directory/("composite-"+key+".png");
+    Image overlay{mask.width,mask.height,std::vector<uint8_t>(mask.rgba.size())},composite{original.width,original.height,std::vector<uint8_t>(original.rgba.size())};
+    const auto primary=std::find_if(baseline.resources.begin(),baseline.resources.end(),[&](const auto& artifact){return artifact.file==baseline.image;});
+    const auto format=baseline.depthPreview||primary==baseline.resources.end()?std::string{}:ImageDisplayFormat(primary->metadata);const auto encoding=SourceEncodingForImage(format);const ImageDisplayRange range;
+    const auto covered=[&](int x,int y){if(x<0||y<0||x>=int(mask.width)||y>=int(mask.height))return false;const auto at=(size_t(y)*mask.width+x)*4;return mask.rgba[at]||mask.rgba[at+1]||mask.rgba[at+2];};
+    for(uint32_t y=0;y<mask.height;++y)for(uint32_t x=0;x<mask.width;++x){const auto at=(size_t(y)*mask.width+x)*4;bool visible=covered(x,y);uint8_t r=70,g=175,b=235,alpha=210;
+        if(mode==2){r=255;g=225;b=70;alpha=255;}
+        if(mode==3){r=mask.rgba[at]>mask.rgba[at+1]?255:0;g=r?0:255;b=0;alpha=210;}
+        if(mode==4){r=EncodeImageColor(mask.rgba[at]/255.f,ImageSourceEncoding::Srgb);g=EncodeImageColor(mask.rgba[at+1]/255.f,ImageSourceEncoding::Srgb);b=EncodeImageColor(mask.rgba[at+2]/255.f,ImageSourceEncoding::Srgb);alpha=220;}
+        if(mode==5){visible=visible&&(!covered(int(x)-1,y)||!covered(int(x)+1,y)||!covered(x,int(y)-1)||!covered(x,int(y)+1));r=255;g=145;b=25;alpha=255;}
+        if(!visible)alpha=0;overlay.rgba[at]=r;overlay.rgba[at+1]=g;overlay.rgba[at+2]=b;overlay.rgba[at+3]=alpha;
+        const uint8_t color[]{r,g,b};for(int channel=0;channel<3;++channel){const auto base=range.MapColor(original.rgba[at+channel],encoding,true);composite.rgba[at+channel]=uint8_t((unsigned(base)*(255-alpha)+unsigned(color[channel])*alpha+127)/255);}composite.rgba[at+3]=255;
+    }
+    auto publish=[&](const std::filesystem::path& path,const Image& image){
+        const auto temporary=path.parent_path()/(path.stem().u8string()+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp.png");WritePng(temporary,image);
+        std::error_code error;std::filesystem::rename(temporary,path,error);if(error){if(!std::filesystem::is_regular_file(path)||Sha256File(path)!=Sha256File(temporary)){std::filesystem::remove(temporary);throw std::runtime_error("diagnostic_failed: Could not atomically publish diagnostic view");}std::filesystem::remove(temporary);}
+    };
+    publish(overlayFile,overlay);publish(compositeFile,composite);result.image=compositeFile;result.resources=baseline.resources;result.pipeline=baseline.pipeline;result.pipeline["diagnostic"]=report;
+    result.pipeline["diagnostic"]["overlay_file"]=overlayFile.u8string();result.pipeline["diagnostic"]["original_image"]=baseline.image.u8string();
+    for(auto& artifact:result.resources)if(artifact.metadata.value("category",std::string{})=="output"){
+        const auto dimensions=artifact.metadata.value("dimensions",Json::array());if(dimensions.size()>=2&&dimensions[0]==mask.width&&dimensions[1]==mask.height){artifact.metadata["overlayFile"]=overlayFile.u8string();artifact.metadata["diagnosticMode"]=mode;}
+    }
+    result.cacheHit=result.cacheHit&&baseline.cacheHit;result.unavailable=baseline.unavailable;result.timings["diagnostic_runner_total_ms"]=result.timings.value("total_ms",0.0);result.timings["original_reference_total_ms"]=baseline.timings.value("total_ms",0.0);
+    result.timings["total_ms"]=result.timings["diagnostic_view_total_ms"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    AtomicJson(directory/"diagnostic-view.json",{{"schema","gfx-gles-diagnostic-view/1"},{"call",call},{"subdraw",subdraw},{"original_image",baseline.image.u8string()},{"composite",compositeFile.u8string()},{"overlay",overlayFile.u8string()},{"diagnostic",report}});return result;
+}
+}
+static GlesReplayResult RunGlesTrace(const Capture& capture, const GlesReplaySelection& selection,
+                                    const std::filesystem::path& retrace, const std::filesystem::path& cache,
+                                    const std::atomic_bool* cancel, int diagnostic) {
+    if (capture.IsGles()) CheckInitialState(capture, selection.call);
     if (selection.call > std::numeric_limits<unsigned>::max())
         throw std::runtime_error("unsupported_capture: apitrace replay call number exceeds supported range");
     if (!std::filesystem::is_regular_file(retrace))
@@ -108,52 +150,140 @@ GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelecti
     if (!capture.fingerprint.empty() && traceHash != capture.fingerprint)
         throw std::runtime_error("capture_changed: The trace changed after import; reopen it before replay");
     const auto toolHash = Sha256File(retrace, cancel);
-    const Json identity{{"schema", 1}, {"trace_sha256", traceHash}, {"tool_sha256", toolHash},
-                        {"call", selection.call}, {"draw", selection.draw}};
-    const auto directory = cache / ("gles-" + Sha256Text(identity.dump()));
+    const bool inspectDraw = capture.IsDesktopGl() && selection.draw;
+    Json identity{{"schema", inspectDraw ? 3 : 1}, {"trace_sha256", traceHash}, {"tool_sha256", toolHash},
+                  {"call", selection.call}, {"draw", selection.draw}};
+    if (inspectDraw) identity["diagnostic"] = diagnostic;
+    const auto directory = cache / (std::string(capture.IsDesktopGl() ? "opengl-" : "gles-") + Sha256Text(identity.dump()));
     const auto marker = directory / "replay.json", image = directory / "output.png", log = directory / "replay.log";
     if (std::filesystem::is_regular_file(marker)) {
         try {
-            std::ifstream input(marker); const auto metadata = Json::parse(input);
-            if (metadata.at("identity") == identity && metadata.at("image_sha256") == Sha256File(image, cancel)) {
-                LoadImage(image); // reject an invalid cached image rather than claiming replay success
-                return {image, log, true};
+            std::ifstream input(marker);
+            const auto metadata = Json::parse(input);
+            if (metadata.at("identity") == identity) {
+                GlesReplayResult result;
+                const auto inspection = metadata.value("inspection", std::string{});
+                if (!inspection.empty()) {
+                    if (!inspectDraw || inspection.rfind("run-", 0) != 0 || inspection.size() <= 4 ||
+                        inspection.find_first_not_of("0123456789", 4) != std::string::npos)
+                        throw std::runtime_error("Invalid cached OpenGL inspection directory");
+                    const auto run = directory / inspection;
+                    if (metadata.at("inspection_sha256") != Sha256File(run / "inspection.json", cancel) ||
+                        metadata.at("pipeline_sha256") != Sha256File(run / "pipeline.json", cancel))
+                        throw std::runtime_error("Cached OpenGL inspection metadata changed");
+                    result = ReadGlesInspection(run, selection.call, true);
+                } else result.diagnostics = log;
+                if (metadata.contains("image_sha256")) {
+                    if (metadata["image_sha256"] != Sha256File(image, cancel))
+                        throw std::runtime_error("Cached OpenGL snapshot changed");
+                    LoadImage(image);
+                    if (result.image.empty()) result.image = image;
+                }
+                if (result.image.empty() && result.pipeline.empty())
+                    throw std::runtime_error("Cached OpenGL replay contains no selected-call readback");
+                result.cacheHit = true;
+                result.depthPreview = metadata.value("depth_preview", false);
+                return result;
             }
         } catch (...) { if (cancel && cancel->load()) throw; }
     }
     std::filesystem::create_directories(directory);
     const auto run = directory / ("run-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directory(run);
-    // No state dump or all-draws export: replay up to exactly one selected draw/swap.
     ProcessRequest request{retrace.u8string(), {"--headless", "-S", std::to_string(selection.call),
                                                "-s", (run / "snapshot-").u8string(), capture.source.u8string()}};
+#ifdef __APPLE__
+    if (capture.IsDesktopGl()) request.arguments.insert(request.arguments.begin(), "--singlethread");
+#endif
+    if (inspectDraw) {
+        request.workingDirectory = std::filesystem::absolute(run).u8string();
+        request.arguments[request.arguments.size() - 2] = "snapshot-";
+        request.arguments.back() = std::filesystem::absolute(capture.source).u8string();
+        request.environment["GFXRECON_GL_INSPECTION_DIR"] = ".";
+        request.environment["GFXRECON_GL_INSPECTION_CALL"] = std::to_string(selection.call);
+        request.environment["GFXRECON_GL_DIAGNOSTIC"] = DiagnosticModes[diagnostic];
+    }
     request.timeout = std::chrono::seconds(180);
     const auto process = RunProcess(request, cancel);
     { std::ofstream out(log, std::ios::binary); out << process.output; }
-    if (process.cancelled) throw std::runtime_error("cancelled: GLES replay cancelled");
-    if (process.timedOut) throw std::runtime_error("timeout: GLES replay exceeded 180 seconds; see " + log.u8string());
+    if (process.cancelled) throw std::runtime_error("cancelled: OpenGL replay cancelled");
+    if (process.timedOut) throw std::runtime_error("timeout: OpenGL replay exceeded 180 seconds; see " + log.u8string());
     if (!process.Success() || process.output.find("no current context") != std::string::npos ||
         process.output.find("ignoring call to unavailable function") != std::string::npos)
         throw std::runtime_error("replay_failed: glretrace could not replay the selected call; see " + log.u8string() + "\n" + process.output.substr(0, 2000));
-    std::filesystem::path snapshot;
-    for (const auto& file : std::filesystem::directory_iterator(run))
-        if (file.path().extension() == ".png") {
+    GlesReplayResult result;
+    result.diagnostics = log;
+    Json metadata{{"identity", identity}};
+    if (inspectDraw && std::filesystem::is_regular_file(run / "inspection.json")) {
+        std::filesystem::copy_file(log, run / "replay.log", std::filesystem::copy_options::overwrite_existing);
+        result = ReadGlesInspection(run, selection.call, true);
+        metadata["inspection"] = run.filename().u8string();
+        metadata["inspection_sha256"] = Sha256File(run / "inspection.json", cancel);
+        metadata["pipeline_sha256"] = Sha256File(run / "pipeline.json", cancel);
+    }
+    if (result.image.empty()) {
+        std::filesystem::path snapshot;
+        for (const auto& file : std::filesystem::directory_iterator(run)) {
+            if (file.path().extension() != ".png" || file.path().filename().u8string().rfind("snapshot-", 0) != 0)
+                continue;
             if (!snapshot.empty()) throw std::runtime_error("replay_failed: Expected one selected-call snapshot");
             snapshot = file.path();
         }
-    if (snapshot.empty()) throw std::runtime_error("replay_failed: glretrace produced no selected-call snapshot; see " + log.u8string());
-    LoadImage(snapshot);
+        if (!snapshot.empty()) {
+            LoadImage(snapshot);
+            const auto stem = snapshot.stem().u8string();
+            result.depthPreview = selection.draw && stem.size() >= 2 && stem.compare(stem.size()-2, 2, "-z") == 0;
+            std::filesystem::copy_file(snapshot, image, std::filesystem::copy_options::overwrite_existing);
+            metadata["image_sha256"] = Sha256File(image, cancel);
+            result.image = image;
+        } else if (result.pipeline.empty()) {
+            throw std::runtime_error("replay_failed: glretrace produced no selected-call snapshot; see " + log.u8string());
+        }
+    }
     if (Sha256File(capture.source, cancel) != traceHash) throw std::runtime_error("capture_changed: Trace changed during replay");
-    // Retain per-run output and publish only validated results.
-    std::filesystem::copy_file(snapshot, image, std::filesystem::copy_options::overwrite_existing);
-    AtomicJson(marker, Json{{"identity", identity}, {"image_sha256", Sha256File(image, cancel)}});
-    return {image, log, false};
+    metadata["depth_preview"] = result.depthPreview;
+    AtomicJson(marker, metadata);
+    return result;
 }
-GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint64_t call) {
+GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelection& selection,
+                               const std::filesystem::path& retrace, const std::filesystem::path& cache,
+                               const std::atomic_bool* cancel, int diagnostic, bool allowDiagnosticFallback) {
+    if (!diagnostic) return RunGlesTrace(capture, selection, retrace, cache, cancel, 0);
+    if (diagnostic < 0 || diagnostic >= int(std::size(DiagnosticModes)) || !capture.IsDesktopGl() || !selection.draw)
+        throw std::runtime_error("usage: Desktop OpenGL diagnostics require a selected draw and valid display mode");
+    const auto started = std::chrono::steady_clock::now();
+    auto baseline = RunGlesTrace(capture, selection, retrace, cache, cancel, 0);
+    const auto unavailable = [&](std::string reason) -> GlesReplayResult {
+        if (reason.empty()) reason = "This draw does not support the selected visualization.";
+        if (!allowDiagnosticFallback) throw DiagnosticUnavailable("diagnostic_unavailable: " + reason);
+        baseline.diagnosticUnavailable = std::move(reason);
+        return std::move(baseline);
+    };
+    const auto capability = baseline.pipeline.value("diagnostic_capabilities", Json::object());
+    const auto modes = capability.value("modes", Json::array());
+    if (std::find(modes.begin(), modes.end(), Json(diagnostic)) == modes.end())
+        return unavailable(capability.value(diagnostic == 4 ? "uv_unavailable" : "unavailable",
+            std::string("Configure the diagnostic-capable Inspector glretrace")));
+    if (baseline.image.empty()) return unavailable("This draw has no original color or depth preview for the diagnostic overlay");
+    GlesReplayResult result;
+    try {
+        result = RunGlesTrace(capture, selection, retrace, cache, cancel, diagnostic);
+    } catch (const std::exception& error) {
+        if (cancel && cancel->load()) throw;
+        return unavailable(error.what());
+    }
+    const auto report = result.pipeline.value("diagnostic", Json::object());
+    if (!report.value("available", false) || result.image.empty())
+        return unavailable(report.value("unavailable", std::string("The desktop retracer produced no diagnostic mask")));
+    try { return ComposeDiagnostic(baseline, std::move(result), selection.call, diagnostic, -1, started); }
+    catch (const DiagnosticUnavailable& error) { return unavailable(error.what()); }
+}
+GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint64_t call, bool desktop) {
     std::ifstream input(directory/"inspection.json");
     if(!input)throw std::runtime_error("no_readback: Runner produced no inspection for selected native call "+std::to_string(call));
     const auto manifest=Json::parse(input);
-    if(manifest.value("schema",std::string{})!="gfx-gles-inspection/1"||manifest.at("call").get<uint64_t>()!=call)
+    if(manifest.value("schema",std::string{})!="gfx-gles-inspection/1"||manifest.at("call").get<uint64_t>()!=call||
+       (desktop&&manifest.value("api",std::string{})!="opengl"))
         throw std::runtime_error("invalid_readback: GLES inspection does not belong to the selected native call");
     GlesReplayResult result;result.diagnostics=directory/"replay.log";result.unavailable=manifest.value("unavailable",Json::array());
     result.imageView=manifest.value("image_view",Json::object());
@@ -164,7 +294,7 @@ GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint
     for(auto metadata:manifest.at("resources")) {
         const auto name=metadata.at("file").get<std::string>();
         const auto file=std::filesystem::u8path(name);
-        if(name.empty()||name=="."||name==".."||name.find('\0')!=std::string::npos||name.find_first_of("/\\:\r\n")!=std::string::npos||file.extension()!=".bmp"||!names.insert(name).second)
+        if(name.empty()||name=="."||name==".."||name.find('\0')!=std::string::npos||name.find_first_of("/\\:\r\n")!=std::string::npos||file.extension()!=(desktop?".png":".bmp")||!names.insert(name).second)
             throw std::runtime_error("invalid_readback: Invalid or duplicate GLES resource filename");
         const auto image=LoadImage(directory/file);const auto dimensions=metadata.at("dimensions");
         if(dimensions.size()!=2||image.width!=dimensions.at(0).get<uint32_t>()||image.height!=dimensions.at(1).get<uint32_t>())
@@ -177,7 +307,10 @@ GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint
         if(metadata.value("category",std::string{})=="output"&&metadata.value("aspect",std::string{})=="COLOR"&&metadata.value("framebuffer",UINT64_MAX)==0)
             metadata["display_encoding"]="srgb";
         result.resources.push_back({directory/file,std::filesystem::file_size(directory/file),metadata.value("category",std::string{})=="input"?"Texture":"Render target",metadata});
-        if(name==primary)result.image=directory/file;
+        if(name==primary){
+            result.image=directory/file;
+            if(desktop)result.depthPreview=metadata.value("aspect",std::string{})=="DEPTH";
+        }
     }
     if(!primary.empty()&&result.image.empty())throw std::runtime_error("invalid_readback: GLES primary output is not a listed resource");
     if(!result.imageView.empty()){
@@ -194,10 +327,12 @@ GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint
             throw std::runtime_error("invalid_readback: GLES texture view dimensions do not match the allocated mip");
     }
     const auto state=directory/"pipeline.json";
+    if(desktop&&!std::filesystem::is_regular_file(state))
+        throw std::runtime_error("invalid_readback: OpenGL inspection did not include selected-call state");
     if(std::filesystem::is_regular_file(state)){
         if(std::filesystem::file_size(state)>64ull*1024*1024)throw std::runtime_error("invalid_readback: GLES pipeline state exceeds its metadata budget");
         std::ifstream file(state);result.pipeline=Json::parse(file);
-        if(result.pipeline.value("schema",std::string{})!="gfx-gles-state/1"||result.pipeline.value("api",std::string{})!="gles"||result.pipeline.at("call").get<uint64_t>()!=call||
+        if(result.pipeline.value("schema",std::string{})!="gfx-gles-state/1"||result.pipeline.value("api",std::string{})!=(desktop?"opengl":"gles")||result.pipeline.at("call").get<uint64_t>()!=call||
             !result.pipeline.at("program").is_object()||!result.pipeline.at("program").at("stages").is_array()||result.pipeline.at("draw").at("native_call").get<uint64_t>()!=call)
             throw std::runtime_error("invalid_readback: GLES pipeline state belongs to another native call");
         const auto& binding=result.pipeline.at("program");
@@ -622,34 +757,8 @@ GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture,const GlesReplayS
     GlesReplayResult result;
     try { result=RunGlesAndroid(capture,selection,adb,package,runner,cache,options); }
     catch (const DiagnosticUnavailable& error) { return unavailable(error.what()); }
-    const auto report=result.pipeline.at("diagnostic");const auto original=LoadImage(baseline.image),mask=LoadImage(result.image);
-    if(original.width!=mask.width||original.height!=mask.height)return unavailable("Original and diagnostic attachment extents differ");
-    const auto key=Sha256Text(Sha256File(baseline.image)+Sha256File(result.image)+std::to_string(options.diagnostic)+"gles-overlay-v1");
-    const auto directory=result.diagnostics.parent_path();const auto overlayFile=directory/("overlay-"+key+".png"),compositeFile=directory/("composite-"+key+".png");
-    Image overlay{mask.width,mask.height,std::vector<uint8_t>(mask.rgba.size())},composite{original.width,original.height,std::vector<uint8_t>(original.rgba.size())};
-    const auto primary=std::find_if(baseline.resources.begin(),baseline.resources.end(),[&](const auto& artifact){return artifact.file==baseline.image;});
-    const auto format=primary==baseline.resources.end()?std::string{}:ImageDisplayFormat(primary->metadata);const auto encoding=SourceEncodingForImage(format);const ImageDisplayRange range;
-    const auto covered=[&](int x,int y){if(x<0||y<0||x>=int(mask.width)||y>=int(mask.height))return false;const auto at=(size_t(y)*mask.width+x)*4;return mask.rgba[at]||mask.rgba[at+1]||mask.rgba[at+2];};
-    for(uint32_t y=0;y<mask.height;++y)for(uint32_t x=0;x<mask.width;++x){const auto at=(size_t(y)*mask.width+x)*4;bool visible=covered(x,y);uint8_t r=70,g=175,b=235,alpha=210;
-        if(options.diagnostic==2){r=255;g=225;b=70;alpha=255;}
-        if(options.diagnostic==3){r=mask.rgba[at]>mask.rgba[at+1]?255:0;g=r?0:255;b=0;alpha=210;}
-        if(options.diagnostic==4){r=EncodeImageColor(mask.rgba[at]/255.f,ImageSourceEncoding::Srgb);g=EncodeImageColor(mask.rgba[at+1]/255.f,ImageSourceEncoding::Srgb);b=EncodeImageColor(mask.rgba[at+2]/255.f,ImageSourceEncoding::Srgb);alpha=220;}
-        if(options.diagnostic==5){visible=visible&&(!covered(int(x)-1,y)||!covered(int(x)+1,y)||!covered(x,int(y)-1)||!covered(x,int(y)+1));r=255;g=145;b=25;alpha=255;}
-        if(!visible)alpha=0;overlay.rgba[at]=r;overlay.rgba[at+1]=g;overlay.rgba[at+2]=b;overlay.rgba[at+3]=alpha;
-        const uint8_t color[]{r,g,b};for(int channel=0;channel<3;++channel){const auto base=range.MapColor(original.rgba[at+channel],encoding,true);composite.rgba[at+channel]=uint8_t((unsigned(base)*(255-alpha)+unsigned(color[channel])*alpha+127)/255);}composite.rgba[at+3]=255;
-    }
-    auto publish=[&](const std::filesystem::path& path,const Image& image){
-        const auto temporary=path.parent_path()/(path.stem().u8string()+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp.png");WritePng(temporary,image);
-        std::error_code error;std::filesystem::rename(temporary,path,error);if(error){if(!std::filesystem::is_regular_file(path)||Sha256File(path)!=Sha256File(temporary)){std::filesystem::remove(temporary);throw std::runtime_error("diagnostic_failed: Could not atomically publish diagnostic view");}std::filesystem::remove(temporary);}
-    };
-    publish(overlayFile,overlay);publish(compositeFile,composite);result.image=compositeFile;result.resources=baseline.resources;result.pipeline=baseline.pipeline;result.pipeline["diagnostic"]=report;
-    result.pipeline["diagnostic"]["overlay_file"]=overlayFile.u8string();result.pipeline["diagnostic"]["original_image"]=baseline.image.u8string();
-    for(auto& artifact:result.resources)if(artifact.metadata.value("category",std::string{})=="output"){
-        const auto dimensions=artifact.metadata.value("dimensions",Json::array());if(dimensions.size()>=2&&dimensions[0]==mask.width&&dimensions[1]==mask.height){artifact.metadata["overlayFile"]=overlayFile.u8string();artifact.metadata["diagnosticMode"]=options.diagnostic;}
-    }
-    result.cacheHit=result.cacheHit&&baseline.cacheHit;result.unavailable=baseline.unavailable;result.timings["diagnostic_runner_total_ms"]=result.timings.value("total_ms",0.0);result.timings["original_reference_total_ms"]=baseline.timings.value("total_ms",0.0);
-    result.timings["total_ms"]=result.timings["diagnostic_view_total_ms"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-    AtomicJson(directory/"diagnostic-view.json",{{"schema","gfx-gles-diagnostic-view/1"},{"call",selection.call},{"subdraw",options.subdraw},{"original_image",baseline.image.u8string()},{"composite",compositeFile.u8string()},{"overlay",overlayFile.u8string()},{"diagnostic",report}});return result;
+    try { return ComposeDiagnostic(baseline, std::move(result), selection.call, options.diagnostic, options.subdraw, started); }
+    catch (const DiagnosticUnavailable& error) { return unavailable(error.what()); }
 }
 void CleanupGlesReplayAndroid(const AdbConnection& adb, const std::string& package,bool stateOnly) {
     CheckReplayPackage(package);

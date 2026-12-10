@@ -317,6 +317,41 @@ incompatible numerical comparisons remain suppressed.
 
 ## Capture
 
+### Desktop OpenGL
+
+Configure a [desktop apitrace installation](BUILD.md#desktop-opengl-capture-and-replay).
+Capture starts when the app launches and finishes when it exits normally.
+`--cwd` defaults to the executable's directory. `--timeout` defaults to
+600 seconds and the recording limit is 4 GiB. The command validates and indexes `capture.trace` in the output
+directory. Use `replay opengl` to get a selected frame or draw as a PNG.
+
+```sh
+./build/gfxrecon-cli capture opengl \
+  --exe /path/to/fury3d/examples/fury --cwd /path/to/fury3d/examples \
+  --args '../tests/lua/render_scenario.lua feature_hdr_off --rhi=opengl --render-thread=0 --screenshot /tmp/fury-opengl.png --screenshot-frame 10' \
+  --out /tmp/fury-opengl
+./build/gfxrecon-cli replay opengl --capture /tmp/fury-opengl/capture.trace --frame 11
+```
+
+Fury's screenshot flag exits the app after writing its PNG. The documented
+feature scene uses Fury's existing inline render mode for macOS tracing.
+Frame 11 includes the scene from Fury's screenshot frame 10 because the
+trace also records a startup swap. `--execution N` instead of `--frame`
+selects a zero-based draw execution. The Inspector's retracer reports a
+`pipeline_state` path, a `resource_count` and any unavailable readbacks. The
+pipeline directory contains `inspection.json`, image previews and the buffer
+bytes used by the GUI. Depth-only outputs are grayscale PNG previews with
+`"image_aspect": "depth"`. Add `--diagnostic solid|wire|depth|uv|outline`
+to a selected draw to export its diagnostic preview. The JSON report includes
+the original image and the separate overlay path.
+
+```powershell
+.\gfxrecon-cli.exe capture opengl --exe C:\fury3d\examples\fury.exe --cwd C:\fury3d\examples --args 'FeatureGame.lua --rhi=opengl' --out captured-fury
+.\gfxrecon-cli.exe replay opengl --capture captured-fury/capture.trace --frame 2
+```
+
+### Vulkan
+
 ```powershell
 .\gfxrecon-cli.exe capture windows run --exe tools/gfxrecon-gui-live.exe --cwd samples/test-res --trigger-after 2 --frames 3 --out captured
 ```

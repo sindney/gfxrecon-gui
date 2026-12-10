@@ -53,6 +53,7 @@ struct WorkspaceResult {
     bool thumbnailOnly = false;
     bool meshPreview = false;
     bool drawPreview = false;
+    bool depthPreview = false;
     bool descriptorImages = false;
     bool inspection = false;
     std::vector<std::shared_ptr<WorkspaceResult>> stageDocuments;
@@ -254,6 +255,9 @@ private:
     void ResetShaderText();
     void ReplayFrame(bool dump = false, bool revert = false, uint32_t requestedFrame = 0, bool thumbnailOnly = false, bool meshPreview = false, bool drawPreview = false, bool descriptorImages = false, bool fresh = false);
     void ReplayGlesFrame(uint32_t requestedFrame = 0, int execution = -1,const Json& shaderOverride = Json::object(),const std::map<std::string,std::string>& applied = {},bool postVs=false);
+    void ReplayOpenGlFrame(uint32_t frame, int execution = -1);
+    void LoadReplayImage(const std::filesystem::path& file, const std::vector<ResourceArtifact>& resources,
+                         bool depthPreview = false);
     GlesReplayOptions GlesReplaySettings() const;
     void EditGlesShader(int operation);
     void LoadGlesApplicationSources();
@@ -291,6 +295,7 @@ private:
     void PollLiveCapture();
     void SelectCaptureDevice(bool first=false);
     bool CaptureTargetLocked() const;
+    bool DesktopOpenGlCapture() const;
     void DrawCaptureDevice();
     void DrawCaptureSetup();
     void DrawCaptureEnvironment();
@@ -433,6 +438,7 @@ private:
     int captureLength_ = 3;
     std::string liveCaptureDetail_;
     int captureMode_ = 0;
+    bool captureDesktopGl_ = false;
     std::string capturePackage_, captureArguments_, captureFrames_ = "1-3";
     std::string captureExecutable_, captureWorkingDirectory_, windowsArguments_;
     std::vector<std::filesystem::path> recoveries_,displayRecoveries_;
@@ -472,8 +478,9 @@ private:
     bool pendingDraw_ = false;
     std::chrono::steady_clock::time_point drawRequestedAt_;
     int displayedDraw_ = -1;
+    bool displayedDepthPreview_ = false;
     int drawVisualization_=0,selectedSubdraw_=-1;
-    int preferredGlesVisualization_=0;
+    int preferredGlVisualization_=0;
     Json indirectParameters_;
     std::map<int,std::vector<ResourceArtifact>> diagnosticResources_;
     std::map<int,std::string> diagnosticErrors_;

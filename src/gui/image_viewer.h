@@ -13,7 +13,8 @@ namespace gfx {
 class ImageViewer {
 public:
     void LoadBmp(const std::filesystem::path& path,const std::string& aspect = {},const std::string& format = {});
-    void LoadPng(const std::filesystem::path& path,const std::string& format = {});
+    void LoadPng(const std::filesystem::path& path,const std::string& format = {},
+                 const std::string& aspect = {}, const std::string& readbackFormat = {});
     // Draw selectors and image transforms share the first row; color controls
     // occupy the second row. Empty views display only their placeholder.
     void Draw(const std::string& details = {}, const std::string& tooltip = {},
@@ -26,6 +27,7 @@ public:
     void MakeThumbnail(const ImageViewer& image);
     bool DrawThumbnail(const char* id, float height = 68) const;
     void LoadThumbnailBmp(const std::filesystem::path& path,const std::string& aspect = {},const std::string& format = {});
+    void LoadThumbnailPng(const std::filesystem::path& path, const std::string& aspect, const std::string& format);
     bool DrawPreview(const char* id, ImVec2 size, bool selected) const;
     std::array<unsigned char, 4> Pixel(int x, int y) const;
     int Width() const { return width_; }
@@ -38,6 +40,7 @@ public:
     std::array<unsigned char,4> DisplayPixel(int x,int y)const;
     bool HasDepthValues()const{return !depthValues_.empty();}
 private:
+    void LoadDepthSamples(const std::filesystem::path& path, const std::string& aspect, const std::string& format);
     void Upload();
     unsigned texture_ = 0;
     unsigned overlayTexture_ = 0;

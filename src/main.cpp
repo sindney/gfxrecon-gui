@@ -96,6 +96,14 @@ int main(int argc, char** argv) {
     LOGI("app") << "GFXReconstruct Inspector starting";
 
     os::WindowConfig windowConfig;
+#if PLATFORM_MACOS
+    // An idle desktop can suspend Cocoa display-link ticks during automated runs.
+    const auto hasArgument = [&](const char* name) {
+        return std::find(nativeArgs.begin(), nativeArgs.end(), name) != nativeArgs.end();
+    };
+    windowConfig.verticalSync = !WantsTests(argc, argv) && !hasArgument("--quit-after") &&
+                                !hasArgument("--quit-when-ready") && !hasArgument("--record-themes");
+#endif
     const char* glslVersion = nullptr;
     if (!os::Init(windowConfig, glslVersion)) {
         LOGE("app") << "os layer init failed";

@@ -77,7 +77,8 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
     tools["gles_agent"] = hasBundle ? (bundled / "android/libgles-agent.so").u8string() : "";
     tools["gles_retrace"] = hasBundle ? (bundled / "android/gfx-gles-retrace").u8string() : "";
     tools["gles_index"] = std::filesystem::is_regular_file(bundled/("gfx-gles-window-index"+suffix))?(bundled/("gfx-gles-window-index"+suffix)).u8string():"";
-    tools["apitrace"] = hasBundle ? (bundled / "apitrace.exe").u8string() : FindExecutablePath("apitrace");
+    const auto apitrace = bundled / ("apitrace" + suffix);
+    tools["apitrace"] = std::filesystem::is_regular_file(apitrace) ? apitrace.u8string() : FindExecutablePath("apitrace");
     auto localConfig = std::filesystem::current_path() / "local-tools.json";
     if (!std::filesystem::is_regular_file(localConfig)) {
         auto parent = dir;
@@ -95,8 +96,8 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
             for (auto it = config.begin(); it != config.end(); ++it) {
                 if (!tools.count(it.key()) || !it.value().is_string()) continue;
                 const auto& value = it.value().get_ref<const std::string&>();
-                // Older portable settings may have saved an empty decoder path.
-                if (it.key() == "renderdoccmd" && value.empty()) continue;
+                // An empty optional decoder or indexer path inherits the discovered tool.
+                if ((it.key() == "renderdoccmd" || it.key() == "gles_index") && value.empty()) continue;
                 tools[it.key()] = value;
             }
         } catch (const std::exception& e) { LOGW("tools") << e.what(); }

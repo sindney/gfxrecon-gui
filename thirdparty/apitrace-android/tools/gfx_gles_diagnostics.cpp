@@ -1,11 +1,15 @@
 // Source-backed diagnostic rendering. Original resources are returned by the
 // host alongside these real GPU masks; masks are never checkpoint state.
 #include "gfx_gles_state.hpp"
-#include "gfx_gles_replay.hpp"
 #include "gfx_gles_clone.hpp"
 #include "glproc.hpp"
 #include "trace_model.hpp"
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+#include "gfx_gl_inspect.hpp"
+#include "glstate.hpp"
+#else
 #include <EGL/egl.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -80,7 +84,7 @@ GLenum inverse(GLenum function){switch(function){case GL_LESS:return GL_GEQUAL;c
 bool wireIndices(const Json& mesh,const char* directory,std::vector<uint32_t>& result,std::string& error){
     const auto count=number(mesh,"count"),mode=number(mesh,"mode");const auto indexed=mesh.value("indexed",false);const auto type=number(mesh,"index_type");const unsigned size=type==GL_UNSIGNED_BYTE?1:type==GL_UNSIGNED_SHORT?2:type==GL_UNSIGNED_INT?4:0;
     std::vector<uint8_t> bytes;if(indexed){if(!size||!mesh.contains("index_file")){error="Wireframe needs a readable element buffer";return false;}std::ifstream in(std::string(directory)+"/"+mesh.at("index_file").get<std::string>(),std::ios::binary);bytes.resize(count*size);in.read(reinterpret_cast<char*>(bytes.data()),bytes.size());if(!in){error="Wireframe element readback is truncated";return false;}}
-    std::vector<std::vector<uint32_t>> segments(1);for(uint64_t i=0;i<count;++i){uint32_t vertex=uint32_t(number(mesh,"first")+i);if(indexed){vertex=0;memcpy(&vertex,bytes.data()+i*size,size);const auto stop=size==4?UINT32_MAX:(uint32_t{1}<<(size*8))-1;if(mesh.value("primitive_restart",false)&&vertex==stop){segments.emplace_back();continue;}}segments.back().push_back(vertex);}
+    std::vector<std::vector<uint32_t>> segments(1);for(uint64_t i=0;i<count;++i){uint32_t vertex=uint32_t(number(mesh,"first")+i);if(indexed){vertex=0;memcpy(&vertex,bytes.data()+i*size,size);const auto stop=mesh.value("primitive_restart_index",size==4?UINT32_MAX:(uint32_t{1}<<(size*8))-1);if(mesh.value("primitive_restart",false)&&vertex==stop){segments.emplace_back();continue;}}segments.back().push_back(vertex);}
     auto edge=[&](uint32_t a,uint32_t b){result.push_back(a);result.push_back(b);};
     for(const auto& vertices:segments){const auto n=vertices.size();if(mode==GL_TRIANGLES)for(size_t i=0;i+2<n;i+=3){edge(vertices[i],vertices[i+1]);edge(vertices[i+1],vertices[i+2]);edge(vertices[i+2],vertices[i]);}
         else if(mode==GL_TRIANGLE_STRIP)for(size_t i=2;i<n;++i){edge(vertices[i-2],vertices[i-1]);edge(vertices[i-1],vertices[i]);edge(vertices[i],vertices[i-2]);}
@@ -101,6 +105,14 @@ Json diagnosticCapabilities(const Json& state){
     for(const auto& uniform:info.value("uniforms",Json::array())){const auto type=uniform.value("type",std::string{});if(type.find("IMAGE")!=std::string::npos||type.find("ATOMIC")!=std::string::npos)reason="Image/atomic shader side effects require isolated diagnostic resources";}
     if(reason.empty()&&number(state["multisample"],"samples")>1)reason="Multisample diagnostics require a per-sample path";
     if(reason.empty()&&state.contains("mesh")&&!state["mesh"].value("unavailable",std::string{}).empty())reason=state["mesh"]["unavailable"].get<std::string>();
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    const auto function=state.at("draw").value("function",std::string{});
+    if(reason.empty()&&((function.rfind("glDrawArrays",0)!=0&&function.rfind("glDrawElements",0)!=0&&
+       function.rfind("glDrawRangeElements",0)!=0)||function.find("Indirect")!=std::string::npos))
+        reason="Desktop diagnostics currently need one direct draw command";
+    if(reason.empty()&&number(state.value("mesh",Json::object()),"base_instance"))
+        reason="Base-instance diagnostic execution requires its native extension";
+#endif
     if(reason.empty()){
         result["supported"]=true;result["modes"]={1,2,3,5};const auto choices=uvCandidates(tokens(fragment));result["uv_candidates"]=choices;
         bool uv=false;for(auto name:choices){std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});uv|=name.find("uv")!=std::string::npos||name.find("texcoord")!=std::string::npos;}if(uv)result["modes"].push_back(4);
@@ -113,8 +125,8 @@ void finishDiagnostic(){
     if(framebuffer)glDeleteFramebuffers(1,&framebuffer);if(color)glDeleteTextures(1,&color);if(depth)glDeleteRenderbuffers(1,&depth);if(wireBuffer)glDeleteBuffers(1,&wireBuffer);if(program)glDeleteProgram(program);
     framebuffer=color=depth=wireBuffer=program=0;handled=UINT64_MAX;clear();
 }
-bool renderDiagnostic(const trace::Call& call,Json& state,const char* directory){
-    const auto* requested=std::getenv("GFX_GLES_DIAGNOSTIC");if(!requested||!strcmp(requested,"original"))return true;
+bool renderDiagnostic(const trace::Call& call,Json& state,const char* directory,const char* requested){
+    if(!requested)requested=std::getenv("GFX_GLES_DIAGNOSTIC");if(!requested||!strcmp(requested,"original"))return true;
     const std::string mode=requested;const auto started=std::chrono::steady_clock::now();Json report{{"mode",mode},{"available",false}};
     auto fail=[&](const std::string& error){report["unavailable"]=error;state["diagnostic"]=report;return false;};
     if(mode!="solid"&&mode!="wire"&&mode!="depth"&&mode!="uv"&&mode!="outline")return fail("Unknown GLES diagnostic mode");
@@ -133,44 +145,177 @@ bool renderDiagnostic(const trace::Call& call,Json& state,const char* directory)
     if(subdraws.value("count",1)>1){if(selected<0)return fail("Choose one actual subdraw for diagnostic rendering");if(vertex.find("gl_DrawID")!=std::string::npos)return fail("This diagnostic needs draw-ID specialization for the selected multi-draw shader");}
     std::string output;for(const auto& item:info.value("outputs",Json::array()))if(item.value("location",-1)==0){if(item.value("type",std::string{})!="GL_FLOAT_VEC4")return fail("Diagnostic color output currently requires a floating vec4 output");output=item.at("name").get<std::string>();break;}
     std::string declaration="uniform highp vec4 gfxrecon_diag_color;\n";int version=100;const auto directive=fragment.find("#version");if(directive!=std::string::npos)version=std::atoi(fragment.c_str()+directive+8);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    declaration="uniform vec4 gfxrecon_diag_color;\n";
+    // With no fragment varyings, a minimal color shader keeps the original
+    // vertex executable and avoids conflicts with captured MRT declarations.
+    if(mode!="uv"){
+        fragment="#version "+std::to_string(version)+"\nvoid main() {}\n";
+        output.clear();
+    }else if(output.empty()&&version>=330){
+        // GL 4.1 has no program-output interface query. Confirm declarations
+        // against the original linked program before replacing the entry point.
+        const auto code=tokens(fragment);
+        const auto original=info.at("replay_program").get<GLuint>();
+        for(size_t i=0;i+2<code.size();++i){
+            if(code[i].braces||code[i].parens||code[i].text!="out"||code[i+1].text!="vec4")continue;
+            const auto& candidate=code[i+2].text;
+            if(glGetFragDataLocation(original,candidate.c_str())==0){output=candidate;break;}
+        }
+    }
+    if(output.empty()){
+        if(version>=330){output="gfxrecon_diag_target0";declaration+="layout(location=0) out vec4 gfxrecon_diag_target0;\n";}
+        else if(version<=120)output="gl_FragColor";
+        else return fail("This desktop GLSL version needs an explicit diagnostic output binding");
+    }
+#else
     if(output.empty()){if(version>=300){output="gfxrecon_diag_target0";declaration+="layout(location=0) out highp vec4 gfxrecon_diag_target0;\n";}else output="gl_FragColor";}
+#endif
     std::string body=output+"=gfxrecon_diag_color;";
     if(mode=="uv"){
-        const auto candidates=uvCandidates(tokens(fragment));std::string chosen;const auto* explicitName=std::getenv("GFX_GLES_UV_VARYING");
-        int best=100;
-        for(const auto& candidate:candidates){auto lower=candidate;std::transform(lower.begin(),lower.end(),lower.begin(),[](unsigned char c){return char(std::tolower(c));});
-            int rank=100;for(const auto* name:{"uv","texcoord"}){const auto at=lower.find(name);if(at==std::string::npos)continue;rank=std::min(rank,10);const auto index=at+strlen(name);if(index<lower.size()&&lower[index]=='0'&&(index+1==lower.size()||!std::isdigit(static_cast<unsigned char>(lower[index+1]))))rank=0;}
-            if(explicitName?candidate==explicitName:rank<best){chosen=candidate;best=rank;}
-        }
-        if(chosen.empty())return fail("No supported retained UV/texcoord fragment input was identified; interface blocks and opaque varying semantics need explicit instrumentation");
+        const auto candidates=uvCandidates(tokens(fragment));
+        const auto* explicitName=std::getenv("GFX_GLES_UV_VARYING");
+        const auto rank=[](std::string name){
+            std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});
+            int result=100;
+            for(const auto* prefix:{"uv","texcoord"}){
+                const auto at=name.find(prefix);
+                if(at==std::string::npos)continue;
+                result=std::min(result,10);
+                const auto next=at+strlen(prefix);
+                if(next<name.size()&&name[next]=='0'&&(next+1==name.size()||!std::isdigit(static_cast<unsigned char>(name[next+1]))))
+                    result=0;
+            }
+            return result;
+        };
+        std::vector<std::string> choices;
+        for(const auto& choice:candidates)
+            if(explicitName?choice==explicitName:rank(choice)<100)choices.push_back(choice);
+        std::stable_sort(choices.begin(),choices.end(),[&](const auto& a,const auto& b){return rank(a)<rank(b);});
+        if(choices.empty())return fail("No supported retained UV/texcoord fragment input was identified; interface blocks and opaque varying semantics need explicit instrumentation");
         int width=1,height=1,unit=-1,base=0;std::string uniform;
         for(const auto& texture:state.value("textures",Json::array()))if(texture.value("target",std::string{})=="GL_TEXTURE_2D"){
-            unit=texture.at("unit").get<int>();GLint active=0;glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glActiveTexture(GL_TEXTURE0+unit);glGetTexParameteriv(GL_TEXTURE_2D,GL_TEXTURE_BASE_LEVEL,&base);glGetTexLevelParameteriv(GL_TEXTURE_2D,base,GL_TEXTURE_WIDTH,&width);glGetTexLevelParameteriv(GL_TEXTURE_2D,base,GL_TEXTURE_HEIGHT,&height);glActiveTexture(active);uniform=texture.value("uniform",std::string{});break;}
+            GLint active=0,textureWidth=0,textureHeight=0,level=0;
+            const auto candidate=texture.at("unit").get<int>();
+            glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
+            glActiveTexture(GL_TEXTURE0+candidate);
+            glGetTexParameteriv(GL_TEXTURE_2D,GL_TEXTURE_BASE_LEVEL,&level);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D,level,GL_TEXTURE_WIDTH,&textureWidth);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D,level,GL_TEXTURE_HEIGHT,&textureHeight);
+            glActiveTexture(active);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+            if(textureWidth<=0||textureHeight<=0)continue;
+            const bool hasExtent=width>1||height>1, candidateHasExtent=textureWidth>1||textureHeight>1;
+            if(unit>=0&&(hasExtent!=candidateHasExtent?hasExtent:unit<=candidate))continue;
+#endif
+            unit=candidate;base=level;width=textureWidth;height=textureHeight;
+            uniform=texture.value("uniform",std::string{});
+#ifndef GFXRECON_DESKTOP_GL_INSPECTION
+            break;
+#endif
+        }
         if(width<1||height<1)return fail("UV reference texture dimensions are unavailable");
-        report["uv_basis"]={{"varying",chosen+".xy"},{"texture_uniform",uniform},{"texture_unit",unit},{"base_mip",base},{"texel_extent",{width,height}},{"metric","log2 texels per pixel; blue magnified, green one-to-one, red minified"}};
-        body="vec2 uv=("+chosen+").xy*vec2("+std::to_string(width)+".0,"+std::to_string(height)+".0);float d=log2(max(max(length(dFdx(uv)),length(dFdy(uv))),1e-8));float t=clamp(d*.25,-1.0,1.0);"+output+"=vec4(max(t,0.0),1.0-abs(t),max(-t,0.0),1.0);";
+        const auto uvBody=[&](const std::string& varying){
+            return "vec2 uv=("+varying+").xy*vec2("+std::to_string(width)+".0,"+std::to_string(height)+
+                ".0);float d=log2(max(max(length(dFdx(uv)),length(dFdy(uv))),1e-8));float t=clamp(d*.25,-1.0,1.0);"+
+                output+"=vec4(max(t,0.0),1.0-abs(t),max(-t,0.0),1.0);";
+        };
+        auto chosen=choices.front();
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        // Source can contain both stage entry points under preprocessor guards.
+        // Rename main before preprocessing, then let the native compiler resolve
+        // which candidate variables exist in the actual fragment stage.
+        const auto versionEnd=fragment.find('\n',directive);
+        if(versionEnd==std::string::npos)return fail("The desktop fragment shader has no usable GLSL version line");
+        fragment.insert(versionEnd+1,"#define main gfxrecon_original_main\n");
+        fragment+="\n#undef main\n"+declaration;
+        const auto attempts=std::min<size_t>(choices.size(),16);
+        for(size_t i=0;i<attempts;++i){
+            chosen=choices[i];
+            error.clear();
+            const auto instrumented=fragment+"\nvoid main() {"+uvBody(chosen)+"}\n";
+            program=cloneProgram(info,{{"fragment",instrumented}},false,error,true,false);
+            if(program)break;
+        }
+        if(!program)return fail("No retained UV input could be used by the desktop fragment shader. "+error);
+#else
+        body=uvBody(chosen);
         if(version<300){const auto line=fragment.find('\n');fragment.insert(directive==std::string::npos?0:line+1,"#extension GL_OES_standard_derivatives : enable\n");}
+#endif
+        report["uv_basis"]={{"varying",chosen+".xy"},{"texture_uniform",uniform},{"texture_unit",unit},{"base_mip",base},{"texel_extent",{width,height}},{"metric","log2 texels per pixel; blue magnified, green one-to-one, red minified"}};
     }
-    if(!replaceMain(fragment,declaration,body))return fail("The retained fragment entry point could not be instrumented without guessing its interface");
-    program=cloneProgram(info,{{"fragment",fragment}},false,error,true,false);if(!program)return fail(error);
+    if(!program){
+        if(!replaceMain(fragment,declaration,body))return fail("The retained fragment entry point could not be instrumented without guessing its interface");
+        program=cloneProgram(info,{{"fragment",fragment}},false,error,true,false);if(!program)return fail(error);
+    }
     GLint originalProgram=0,oldElement=0,oldRenderbuffer=0,active=0,oldTexture=0,depthFunction=GL_LESS;GLboolean depthMask=GL_TRUE;GLfloat clearColor[4]{};
     glGetIntegerv(GL_CURRENT_PROGRAM,&originalProgram);glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&sourceDraw);glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&sourceRead);glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING,&oldElement);glGetIntegerv(GL_RENDERBUFFER_BINDING,&oldRenderbuffer);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);glActiveTexture(GL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D,&oldTexture);glGetIntegerv(GL_DEPTH_FUNC,&depthFunction);glGetBooleanv(GL_DEPTH_WRITEMASK,&depthMask);glGetFloatv(GL_COLOR_CLEAR_VALUE,clearColor);
     const bool depthEnabled=glIsEnabled(GL_DEPTH_TEST),stencil=glIsEnabled(GL_STENCIL_TEST),blend=glIsEnabled(GL_BLEND),scissor=glIsEnabled(GL_SCISSOR_TEST),cull=glIsEnabled(GL_CULL_FACE);GLboolean colorMask[4]{};glGetBooleanv(GL_COLOR_WRITEMASK,colorMask);
     if(subdraws.value("count",1)>1)for(int index=0;index<selected;++index)if(!execute(subdraws.at("parameters")[index].at("parameters"),error))return fail(error);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,sourceDraw);ImageDescription dimensions,sourceDepth;
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    if(sourceDraw){
+        sourceDepth=attachment(GL_DEPTH_ATTACHMENT);
+        const auto slots=glstate::getDrawBufferImageCount();
+        for(int slot=0;slot<slots&&dimensions.width<=0;++slot){
+            GLint target=GL_NONE;glGetIntegerv(GL_DRAW_BUFFER0+slot,&target);
+            if(target!=GL_NONE)dimensions=attachment(GLenum(target));
+        }
+        if(dimensions.width<=0)dimensions=sourceDepth;
+    }else{
+        if(!glstate::getDrawableBounds(&dimensions.width,&dimensions.height))return fail("OpenGL drawable bounds are unavailable");
+        GLint bits=0,stencilBits=0;
+        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,GL_DEPTH,GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,&bits);
+        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,GL_STENCIL,GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,&stencilBits);
+        if(bits){
+            sourceDepth=dimensions;
+            sourceDepth.format=stencilBits?(bits==32?GL_DEPTH32F_STENCIL8:GL_DEPTH24_STENCIL8):
+                bits==16?GL_DEPTH_COMPONENT16:bits==24?GL_DEPTH_COMPONENT24:GL_DEPTH_COMPONENT32F;
+        }
+    }
+    if(mode=="depth"&&depthEnabled&&!sourceDepth.width&&sourceDraw&&
+       std::any_of(state.at("framebuffer").at("attachments").begin(),state.at("framebuffer").at("attachments").end(),
+           [](const auto& entry){return entry.value("aspect",std::string{})=="DEPTH";}))
+        return fail("The pre-draw depth attachment could not be inspected");
+    if(mode!="depth"||!depthEnabled)sourceDepth={};
+#else
     if(sourceDraw){dimensions=attachment(GL_COLOR_ATTACHMENT0);sourceDepth=attachment(GL_DEPTH_ATTACHMENT);if(dimensions.width<=0)dimensions=sourceDepth;}
     else{EGLint width=0,height=0;eglQuerySurface(eglGetCurrentDisplay(),eglGetCurrentSurface(EGL_DRAW),EGL_WIDTH,&width);eglQuerySurface(eglGetCurrentDisplay(),eglGetCurrentSurface(EGL_DRAW),EGL_HEIGHT,&height);dimensions.width=width;dimensions.height=height;GLint bits=0,stencilBits=0;glGetIntegerv(GL_DEPTH_BITS,&bits);glGetIntegerv(GL_STENCIL_BITS,&stencilBits);if(bits){sourceDepth=dimensions;sourceDepth.format=stencilBits?GL_DEPTH24_STENCIL8:bits==16?GL_DEPTH_COMPONENT16:GL_DEPTH_COMPONENT24;}}
+#endif
     if(dimensions.width<=0||dimensions.height<=0||uint64_t(dimensions.width)*dimensions.height>16*1024*1024)return fail("Diagnostic attachment size exceeds bounded coverage");
     if(sourceDepth.width&&(sourceDepth.width!=dimensions.width||sourceDepth.height!=dimensions.height))return fail("Diagnostic attachments need matching depth/color extents");
-    glGenTextures(1,&color);glBindTexture(GL_TEXTURE_2D,color);glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,dimensions.width,dimensions.height);glBindTexture(GL_TEXTURE_2D,oldTexture);glActiveTexture(active);
+    glGenTextures(1,&color);glBindTexture(GL_TEXTURE_2D,color);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    GLint unpackBuffer=0;glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpackBuffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,dimensions.width,dimensions.height,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,unpackBuffer);
+#else
+    glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,dimensions.width,dimensions.height);
+#endif
+    glBindTexture(GL_TEXTURE_2D,oldTexture);glActiveTexture(active);
     glGenFramebuffers(1,&framebuffer);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,framebuffer);glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,color,0);const GLenum draw=GL_COLOR_ATTACHMENT0;glDrawBuffers(1,&draw);
     if(sourceDepth.width){glGenRenderbuffers(1,&depth);glBindRenderbuffer(GL_RENDERBUFFER,depth);glRenderbufferStorage(GL_RENDERBUFFER,sourceDepth.format,dimensions.width,dimensions.height);glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER,sourceDepth.format==GL_DEPTH24_STENCIL8||sourceDepth.format==GL_DEPTH32F_STENCIL8?GL_DEPTH_STENCIL_ATTACHMENT:GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth);glBindRenderbuffer(GL_RENDERBUFFER,oldRenderbuffer);}
     clear();if(glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)return fail("Diagnostic framebuffer is incomplete");
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    // A captured scissor would clip the depth copy before either comparison pass.
+    glDisable(GL_SCISSOR_TEST);
+#endif
     if(sourceDepth.width){glBlitFramebuffer(0,0,dimensions.width,dimensions.height,0,0,dimensions.width,dimensions.height,GL_DEPTH_BUFFER_BIT,GL_NEAREST);if(glGetError()!=GL_NO_ERROR)return fail("Exact pre-draw depth could not be copied to the diagnostic target");}
     glDisable(GL_SCISSOR_TEST);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);glClearColor(0,0,0,0);glClear(GL_COLOR_BUFFER_BIT);if(scissor)glEnable(GL_SCISSOR_TEST);glDisable(GL_STENCIL_TEST);glDisable(GL_BLEND);glDepthMask(GL_FALSE);glUseProgram(program);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDisable(GL_DITHER);
+    glPolygonMode(GL_FRONT_AND_BACK,GL_FILL);
+#endif
     const auto rgba=glGetUniformLocation(program,"gfxrecon_diag_color");
     bool rendered=true;
     if(mode=="wire"){
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        glDisable(GL_PRIMITIVE_RESTART);
+        if(gfxgl::versionAtLeast(4,3))glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+#endif
         std::vector<uint32_t> edges;if(!wireIndices(mesh,directory,edges,error))rendered=false;
         else{glGenBuffers(1,&wireBuffer);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,wireBuffer);glBufferData(GL_ELEMENT_ARRAY_BUFFER,GLsizeiptr(edges.size()*4),edges.data(),GL_STATIC_DRAW);glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);glUniform4f(rgba,1,1,1,1);auto line=command;line["indices"]="0x0";line["type"]=GL_UNSIGNED_INT;rendered=execute(line,error,GL_LINES,GLsizei(edges.size()));}
     }else if(mode=="depth"){

@@ -5,7 +5,7 @@ namespace gfx {
 inline std::string ImageDisplayFormat(const Json& metadata){
     // Presentation bytes use the same display interpretation as frame previews;
     // the actual native storage format stays in the metadata.
-    if(metadata.value("api",std::string{})=="gles"&&metadata.value("display_encoding",std::string{})=="srgb")return {};
+    if(metadata.value("display_encoding",std::string{})=="srgb")return {};
     return metadata.value("format",std::string{});
 }
 inline std::string ImageDetails(const Json& m){
@@ -13,7 +13,8 @@ inline std::string ImageDetails(const Json& m){
     std::string format=m.value("format",std::string("Decoded RGB"));if(format.rfind("VK_FORMAT_",0)==0)format.erase(0,10);
     std::string text="Image "+number("imageId");const auto aspect=m.value("aspect",std::string{});if(!aspect.empty())text+=" | "+aspect;
     text+="\n"+format;
-    if(m.value("api",std::string{})=="gles"){
+    const auto api=m.value("api",std::string{});
+    if(api=="gles"||api=="opengl"){
         if(m.contains("sourceFormat"))text+="\nSource: "+m.value("sourceFormat",std::string{});
         if(m.contains("readback_format"))text+="\n"+m.value("readback_format",std::string{});
         if(m.contains("uniform"))text+="\nUniform: "+m.value("uniform",std::string{});

@@ -11,6 +11,10 @@
 #include <stdexcept>
 #include <thread>
 #include <cstdlib>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <limits.h>
+#endif
 
 namespace gfx {
 namespace {
@@ -237,5 +241,88 @@ CaptureResult CaptureWindows(const ProcessRequest& p, const std::string& layerDi
     if (captured.files.empty()) throw std::runtime_error("No capture was produced. Verify Vulkan/layer compatibility and run the GUI without elevation.\n" + result.output);
     if (!result.Success()) throw std::runtime_error("Capture process failed; inspect capture.log before using incomplete output.");
     return captured;
+}
+
+std::filesystem::path ResolveOpenGlApplication(const std::filesystem::path& application) {
+    if (application.empty()) throw std::runtime_error("Choose an OpenGL application.");
+    auto executable = std::filesystem::absolute(application);
+#ifdef __APPLE__
+    if (executable.extension() == ".app" && std::filesystem::is_directory(executable)) {
+        const auto& path = executable.native();
+        auto url = CFURLCreateFromFileSystemRepresentation(nullptr,
+            reinterpret_cast<const UInt8*>(path.data()), path.size(), true);
+        auto bundle = url ? CFBundleCreate(nullptr, url) : nullptr;
+        auto binary = bundle ? CFBundleCopyExecutableURL(bundle) : nullptr;
+        UInt8 bytes[PATH_MAX];
+        const bool resolved = binary && CFURLGetFileSystemRepresentation(binary, true, bytes, sizeof(bytes));
+        if (binary) CFRelease(binary);
+        if (bundle) CFRelease(bundle);
+        if (url) CFRelease(url);
+        if (!resolved) throw std::runtime_error("Could not find the executable inside " + path);
+        executable = reinterpret_cast<const char*>(bytes);
+    }
+#endif
+    if (!std::filesystem::is_regular_file(executable) || FindExecutablePath(executable.u8string()).empty())
+        throw std::runtime_error("OpenGL executable not found: " + executable.u8string());
+    return executable;
+}
+
+CaptureResult CaptureOpenGl(const ProcessRequest& application, const std::string& apitrace,
+                            const std::filesystem::path& output, const std::atomic_bool* cancel) {
+    const auto tool = FindExecutablePath(apitrace);
+    if (tool.empty()) throw std::runtime_error("Configure a desktop apitrace installation in Settings > Tools and devices.");
+    const auto executable = ResolveOpenGlApplication(std::filesystem::u8path(application.executable));
+    const auto working = application.workingDirectory.empty() ? executable.parent_path() :
+        std::filesystem::absolute(std::filesystem::u8path(application.workingDirectory));
+    if (!std::filesystem::is_directory(working))
+        throw std::runtime_error("Working directory does not exist: " + working.u8string());
+
+    const auto directory = std::filesystem::absolute(output);
+    const auto capture = directory / "capture.trace";
+    const auto recording = directory / "opengl-recording";
+    const auto log = recording / "capture.log";
+    const auto staged = recording / capture.filename();
+    std::filesystem::create_directories(directory);
+    if (std::filesystem::exists(capture) || !std::filesystem::create_directory(recording))
+        throw std::runtime_error("Choose a new capture directory. It already contains an OpenGL recording: " + directory.u8string());
+    // Recheck once we own the staging directory.
+    if (std::filesystem::exists(capture)) {
+        std::filesystem::remove(recording);
+        throw std::runtime_error("OpenGL capture already exists: " + capture.u8string());
+    }
+
+    auto request = application;
+    request.executable = tool;
+    request.workingDirectory = working.u8string();
+    request.arguments = {"trace", "--api=gl", "--output=" + staged.u8string(), "--", executable.u8string()};
+    request.arguments.insert(request.arguments.end(), application.arguments.begin(), application.arguments.end());
+    constexpr uintmax_t recordingLimit = 4ull * 1024 * 1024 * 1024;
+    request.stagedFileLimits[staged] = recordingLimit;
+    const auto process = RunProcess(request, cancel);
+    { std::ofstream out(log, std::ios::binary); out << process.output; }
+    if (!process.Success()) {
+        const std::string reason = process.cancelled ? "OpenGL capture cancelled." :
+            process.timedOut ? "Timed out waiting for the OpenGL app to exit." :
+            process.fileLimitExceeded ? "The OpenGL trace exceeded the 4 GiB recording limit." :
+            "apitrace exited with code " + std::to_string(process.exitCode) + ".";
+        throw std::runtime_error(reason + " See " + log.u8string() + "\n" + process.output.substr(0, 2000));
+    }
+    if (!std::filesystem::is_regular_file(staged))
+        throw std::runtime_error("apitrace produced no trace. Check the app's OpenGL backend and the apitrace wrapper. See " + log.u8string());
+    if (std::filesystem::file_size(staged) > recordingLimit)
+        throw std::runtime_error("The OpenGL trace exceeded the 4 GiB recording limit. See " + log.u8string());
+
+    // Use a relative filename because apitrace 14 writes the FileName field without JSON escaping.
+    ProcessRequest inspect{tool, {"info", staged.filename().u8string()}};
+    inspect.workingDirectory = recording.u8string();
+    const auto info = RunProcess(inspect, cancel);
+    const auto metadata = Json::parse(info.output, nullptr, false);
+    if (!info.Success() || !metadata.is_object() || metadata.value("API", std::string{}) != "OpenGL + GLX/WGL/CGL" ||
+        !metadata.value("FramesCount", uint64_t{0}))
+        throw std::runtime_error("apitrace did not produce a desktop OpenGL trace with a completed frame. See " + log.u8string() + "\n" + info.output);
+    if (std::filesystem::exists(capture))
+        throw std::runtime_error("A trace appeared at " + capture.u8string() + ". The new recording remains at " + staged.u8string());
+    std::filesystem::rename(staged, capture);
+    return {{capture}, {}};
 }
 } // namespace gfx

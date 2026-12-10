@@ -1,7 +1,11 @@
 // Query before any terminal readback changes GL bindings. All object handles in
-// queried state are replay handles, scoped by the recorded/native EGL context.
+// queried state are replay handles, scoped by the native GL context.
 #include "gfx_gles_state.hpp"
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+#include "gfx_gl_inspect.hpp"
+#else
 #include <EGL/egl.h>
+#endif
 #include "glproc.hpp"
 #include "glstate.hpp"
 #include "trace_model.hpp"
@@ -128,7 +132,21 @@ Json blocks(GLuint program,bool interfaces,bool extended,std::set<std::string>& 
         std::vector<char> text(length+1);glGetActiveUniformBlockName(program,i,length,nullptr,text.data());
         glGetActiveUniformBlockiv(program,i,GL_UNIFORM_BLOCK_BINDING,&binding);glGetActiveUniformBlockiv(program,i,GL_UNIFORM_BLOCK_DATA_SIZE,&size);
         Json row{{"name",text.data()},{"index",i},{"binding",binding},{"layout_bytes",size},{"range",indexedBuffer(GL_UNIFORM_BUFFER_BINDING,GL_UNIFORM_BUFFER_START,GL_UNIFORM_BUFFER_SIZE,binding)}};
-        if(interfaces){const auto refs=references(program,GL_UNIFORM_BLOCK,i,extended);row["referenced_by"]=refs;stages.insert(refs.begin(),refs.end());}result.push_back(row);
+        if(interfaces){const auto refs=references(program,GL_UNIFORM_BLOCK,i,extended);row["referenced_by"]=refs;stages.insert(refs.begin(),refs.end());}
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        else {
+            const GLenum properties[]{GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER,GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER,
+                GL_UNIFORM_BLOCK_REFERENCED_BY_GEOMETRY_SHADER,GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_CONTROL_SHADER,GL_UNIFORM_BLOCK_REFERENCED_BY_TESS_EVALUATION_SHADER};
+            const char* names[]{"vertex","fragment","geometry","tessellationControl","tessellationEvaluation"};
+            Json refs=Json::array();
+            for(int stage=0;stage<(extended?5:3);++stage){
+                GLint used=0;glGetActiveUniformBlockiv(program,i,properties[stage],&used);
+                if(used)refs.push_back(names[stage]);
+            }
+            row["referenced_by"]=std::move(refs);
+        }
+#endif
+        result.push_back(row);
     }return result;
 }
 Json interfaceRows(GLuint program,GLenum interface,bool extended,std::set<std::string>& stages){
@@ -152,6 +170,14 @@ Json samplers(GLuint program,const Json& uniforms,bool objects){
         const auto type=uniform.value("type",std::string{});GLenum target=0,binding=0;
         if(type.find("SAMPLER")==std::string::npos)continue;
         if(type.find("2D_ARRAY")!=std::string::npos){target=GL_TEXTURE_2D_ARRAY;binding=GL_TEXTURE_BINDING_2D_ARRAY;}
+        #ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        else if(type.find("CUBE_MAP_ARRAY")!=std::string::npos||type.find("CUBE_ARRAY")!=std::string::npos){target=GL_TEXTURE_CUBE_MAP_ARRAY;binding=GL_TEXTURE_BINDING_CUBE_MAP_ARRAY;}
+        else if(type.find("2D_RECT")!=std::string::npos){target=GL_TEXTURE_RECTANGLE;binding=GL_TEXTURE_BINDING_RECTANGLE;}
+        else if(type.find("1D_ARRAY")!=std::string::npos){target=GL_TEXTURE_1D_ARRAY;binding=GL_TEXTURE_BINDING_1D_ARRAY;}
+        else if(type.find("1D")!=std::string::npos){target=GL_TEXTURE_1D;binding=GL_TEXTURE_BINDING_1D;}
+        else if(type.find("2D_MULTISAMPLE_ARRAY")!=std::string::npos){target=GL_TEXTURE_2D_MULTISAMPLE_ARRAY;binding=GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY;}
+        else if(type.find("2D_MULTISAMPLE")!=std::string::npos){target=GL_TEXTURE_2D_MULTISAMPLE;binding=GL_TEXTURE_BINDING_2D_MULTISAMPLE;}
+#endif
         else if(type.find("CUBE")!=std::string::npos){target=GL_TEXTURE_CUBE_MAP;binding=GL_TEXTURE_BINDING_CUBE_MAP;}
         else if(type.find("3D")!=std::string::npos){target=GL_TEXTURE_3D;binding=GL_TEXTURE_BINDING_3D;}
         else if(type.find("EXTERNAL")!=std::string::npos){target=0x8D65;binding=0x8D67;}
@@ -163,7 +189,7 @@ Json samplers(GLuint program,const Json& uniforms,bool objects){
             const auto location=glGetUniformLocation(program,text.c_str());if(location<0)continue;GLint unit=0;glGetUniformiv(program,location,&unit);
             if(unit<0||unit>=integer(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS))continue;glActiveTexture(GL_TEXTURE0+unit);
             const auto texture=integers(binding);GLint sampler=0;if(objects)glGetIntegeri_v(GL_SAMPLER_BINDING,unit,&sampler);
-            Json row{{"uniform",text},{"array_index",element},{"unit",unit},{"target",name(target)},{"replay_texture",texture},{"replay_sampler",sampler},{"referenced_by",uniform.value("referenced_by",Json::array())}};
+            Json row{{"uniform",text},{"array_index",element},{"unit",unit},{"target",name(target)},{"texture_target",target},{"replay_texture",texture},{"replay_sampler",sampler},{"referenced_by",uniform.value("referenced_by",Json::array())}};
             if(texture.is_number_integer()&&texture.get<int>()!=0){
                 for(const auto& prop:{std::pair<GLenum,const char*>{GL_TEXTURE_MIN_FILTER,"min_filter"},{GL_TEXTURE_MAG_FILTER,"mag_filter"},{GL_TEXTURE_WRAP_S,"wrap_s"},{GL_TEXTURE_WRAP_T,"wrap_t"},{GL_TEXTURE_WRAP_R,"wrap_r"},{GL_TEXTURE_COMPARE_MODE,"compare_mode"},{GL_TEXTURE_COMPARE_FUNC,"compare_function"}}){
                     GLint value=0;clear();if(sampler)glGetSamplerParameteriv(sampler,prop.first,&value);else glGetTexParameteriv(target,prop.first,&value);row[prop.second]=glGetError()==GL_NO_ERROR?Json(name(value)):Json(nullptr);
@@ -203,7 +229,13 @@ Json draw(const trace::Call& call){
 }
 Json describeProgram(GLuint program,Json provenance,bool interfaces,bool extended){
     Json info=std::move(provenance);info["replay_program"]=program;info["linked"]=program?Json(programInt(program,GL_LINK_STATUS)!=0):Json(nullptr);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    const bool separatePrograms=gfxgl::versionAtLeast(4,1);
+    info["separable"]=program&&separatePrograms&&programInt(program,GL_PROGRAM_SEPARABLE)!=0;
+    info["retrievable_binary_bytes"]=program&&separatePrograms?programInt(program,GL_PROGRAM_BINARY_LENGTH):0;
+#else
     info["separable"]=program?Json(programInt(program,GL_PROGRAM_SEPARABLE)!=0):Json(nullptr);info["retrievable_binary_bytes"]=program?programInt(program,GL_PROGRAM_BINARY_LENGTH):0;
+#endif
     if(program&&!info.value("linked",false)){
         info["stages"]=Json::array();info["source_available"]=false;
         info["source_reason"]="The most recent link/binary load did not succeed; its sources cannot identify an older still-current executable";
@@ -233,23 +265,51 @@ Json activeProgramBindings(){
     for(const auto& [program,stages]:programs)result.push_back({{"program",program},{"stages",stages}});clear();return result;
 }
 Json pipelineState(const trace::Call& call){
-    const auto* version=glGetString(GL_VERSION);GLint major=integer(GL_MAJOR_VERSION),minor=integer(GL_MINOR_VERSION);const bool interfaces=major>3||(major==3&&minor>=1),extended=major>3||(major==3&&minor>=2);
+    const auto* version=glGetString(GL_VERSION);
+    const GLint major=integer(GL_MAJOR_VERSION),minor=integer(GL_MINOR_VERSION);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    const bool interfaces=major>4||(major==4&&minor>=3),extended=major>=4;
+    const bool separatePrograms=major>4||(major==4&&minor>=1),indirect=major>=4;
+    const auto context=gfxgl::contextIdentity();
+    const char* api="opengl";
+#else
+    const bool interfaces=major>3||(major==3&&minor>=1),extended=major>3||(major==3&&minor>=2);
+    const bool separatePrograms=interfaces,indirect=interfaces;
+    const auto context=hex(reinterpret_cast<uintptr_t>(eglGetCurrentContext()));
+    const char* api="gles";
+#endif
     const auto program=GLuint(integer(GL_CURRENT_PROGRAM));const auto framebuffer=integer(GL_DRAW_FRAMEBUFFER_BINDING);
-    Json info=describeProgram(program,recordedProgram(call.thread_id),interfaces,extended);Json textureRows=Json::array();
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    Json info=describeProgram(program,gfxgl::programProvenance(program),interfaces,extended);
+#else
+    Json info=describeProgram(program,recordedProgram(call.thread_id),interfaces,extended);
+#endif
+    Json textureRows=Json::array();
     if(program)textureRows=samplers(program,info.value("uniforms",Json::array()),major>=3);
-    else if(interfaces&&integer(GL_PROGRAM_PIPELINE_BINDING)){
-        const auto recorded=recordedPipeline(call.thread_id),bindings=activeProgramBindings();
-        info["binding_kind"]="program_pipeline";info["trace_pipeline"]=recorded.at("trace_pipeline");info["replay_pipeline"]=integer(GL_PROGRAM_PIPELINE_BINDING);
+    else if(separatePrograms&&integer(GL_PROGRAM_PIPELINE_BINDING)){
+        const auto bindings=activeProgramBindings();
+        info["binding_kind"]="program_pipeline";info["replay_pipeline"]=integer(GL_PROGRAM_PIPELINE_BINDING);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        info["trace_pipeline"]=0;
+#else
+        const auto recorded=recordedPipeline(call.thread_id);
+        info["trace_pipeline"]=recorded.at("trace_pipeline");
+#endif
         info["executables"]=Json::object();info["stage_programs"]=Json::object();info["stages"]=Json::array();info["separable"]=true;info["linked"]=true;info["source_available"]=false;
         info["source_reason"]="Choose an active separate-program stage to inspect its retained source";info["origin"]="Recorded separate program pipeline";
         for(const auto* name:{"attributes","uniforms","uniform_blocks","storage_blocks","outputs"})info[name]=Json::array();
         for(const auto& binding:bindings){
-            const auto native=binding.at("program").get<GLuint>();const auto key=std::to_string(native);Json provenance=recordedProgram(call.thread_id);
+            const auto native=binding.at("program").get<GLuint>();const auto key=std::to_string(native);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+            Json provenance=gfxgl::programProvenance(native);
+#else
+            Json provenance=recordedProgram(call.thread_id);
             provenance["stages"]=Json::array();provenance["trace_program"]=0;provenance["source_available"]=false;provenance["source_reason"]="No matching recorded stage assignment for this native executable";
             for(const auto& stage:binding.at("stages"))if(recorded.at("stages").contains(stage.get<std::string>())){
                 const auto& candidate=recorded.at("stages").at(stage.get<std::string>());const auto original=candidate.value("trace_program",GLuint{0});
                 if(original&&candidate.value("generation",uint64_t{0})&&candidate.value("link_call",uint64_t{0})&&gfxGlesMappedProgram(original)==native){provenance=candidate;break;}
             }
+#endif
             auto executable=describeProgram(native,provenance,interfaces,extended);info["executables"][key]=executable;
             info["linked"]=info.at("linked").get<bool>()&&executable.value("linked",false);info["source_available"]=info.at("source_available").get<bool>()||executable.value("source_available",false);
             auto relevant=[&](const Json& row){const auto references=row.value("referenced_by",Json::array());for(const auto& stage:binding.at("stages"))if(std::find(references.begin(),references.end(),stage)!=references.end())return true;return !row.contains("referenced_by");};
@@ -263,12 +323,12 @@ Json pipelineState(const trace::Call& call){
             for(auto row:samplers(native,executable.value("uniforms",Json::array()),true))if(relevant(row)){row["replay_program"]=native;textureRows.push_back(row);}
         }
     }
-    Json state{{"schema","gfx-gles-state/1"},{"call",call.no},{"api","gles"},{"draw",draw(call)},
-        {"gl_version",version?reinterpret_cast<const char*>(version):"unknown"},{"replay_context",hex(reinterpret_cast<uintptr_t>(eglGetCurrentContext()))},
-        {"object_identity","Queried object handles are replay GL objects scoped by this EGL context; recorded program identities are separate"},{"program",info},
-        {"program_pipeline_binding",interfaces?integers(GL_PROGRAM_PIPELINE_BINDING):Json(nullptr)},
+    Json state{{"schema","gfx-gles-state/1"},{"call",call.no},{"api",api},{"draw",draw(call)},
+        {"gl_version",version?reinterpret_cast<const char*>(version):"unknown"},{"replay_context",context},
+        {"object_identity","Queried object handles are replay GL objects scoped by this GL context; recorded program identities are separate"},{"program",info},
+        {"program_pipeline_binding",separatePrograms?integers(GL_PROGRAM_PIPELINE_BINDING):Json(nullptr)},
         {"textures",textureRows},
-        {"vertex_input",{{"replay_vao",integers(GL_VERTEX_ARRAY_BINDING)},{"element_buffer",integers(GL_ELEMENT_ARRAY_BUFFER_BINDING)},{"indirect_buffer",interfaces?integers(GL_DRAW_INDIRECT_BUFFER_BINDING):Json(nullptr)}}},
+        {"vertex_input",{{"replay_vao",integers(GL_VERTEX_ARRAY_BINDING)},{"element_buffer",integers(GL_ELEMENT_ARRAY_BUFFER_BINDING)},{"indirect_buffer",indirect?integers(GL_DRAW_INDIRECT_BUFFER_BINDING):Json(nullptr)}}},
         {"rasterizer",{{"cull_enabled",enabled(GL_CULL_FACE)},{"cull_face",enumeration(GL_CULL_FACE_MODE)},{"front_face",enumeration(GL_FRONT_FACE)},{"discard",enabled(GL_RASTERIZER_DISCARD)},
             {"polygon_offset",enabled(GL_POLYGON_OFFSET_FILL)},{"offset_factor",floats(GL_POLYGON_OFFSET_FACTOR)},{"offset_units",floats(GL_POLYGON_OFFSET_UNITS)},{"line_width",floats(GL_LINE_WIDTH)}}},
         {"viewport",integers(GL_VIEWPORT,4)},{"scissor",{{"enabled",enabled(GL_SCISSOR_TEST)},{"box",integers(GL_SCISSOR_BOX,4)}}},

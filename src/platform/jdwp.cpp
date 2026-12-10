@@ -149,7 +149,8 @@ private:
         DWORD value = milliseconds; setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&value), sizeof(value));
         setsockopt(socket_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&value), sizeof(value));
 #else
-        timeval value{0, milliseconds * 1000}; setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
+        timeval value{milliseconds / 1000, static_cast<suseconds_t>((milliseconds % 1000) * 1000)};
+        setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
         setsockopt(socket_, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
 #endif
     }
