@@ -78,7 +78,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="gfx-desktop-") as scratch, ExitStack() as registrations:
             scratch = Path(scratch)
             environment = {key: value for key, value in os.environ.items() if not key.startswith("GFXRECON_GUI_")}
-            system_path = str(Path(environment["SystemRoot"]) / "System32")
+            system_path = str(Path(os.environ["SystemRoot"]) / "System32")
             environment["PATH"] = (os.environ.get("GFXRECON_TEST_VULKAN_DIR", "") + os.pathsep if args.verify_vulkan else "") + system_path
             (scratch / "cli").mkdir()
             distribution.verify_cli(stage, scratch / "cli")

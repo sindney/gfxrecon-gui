@@ -8,6 +8,10 @@
 #include <fstream>
 #include <set>
 #include <thread>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace gfx::cli {
 namespace {
@@ -186,7 +190,23 @@ public:
         while (Running() && (closeApp || (Ready() && !fs::exists(control_ / "closed"))) &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(30ms);
+#ifdef _WIN32
+        if (!Running()) {
+            const auto history = control_ / "history.trace";
+            // Job termination can report zero active processes before Windows releases their file handles.
+            const auto removeDeadline = std::chrono::steady_clock::now() + 2s;
+            for (;;) {
+                std::error_code error;
+                fs::remove(history, error);
+                if (!error) break;
+                if (error.value() != ERROR_SHARING_VIOLATION || std::chrono::steady_clock::now() >= removeDeadline)
+                    throw fs::filesystem_error("remove", history, error);
+                std::this_thread::sleep_for(30ms);
+            }
+        }
+#else
         if (!Running()) fs::remove(control_ / "history.trace");
+#endif
     }
 
 private:
