@@ -1,11 +1,15 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
+#ifdef LoadImage
+#undef LoadImage
+#endif
 #include "core/image_io.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--check-pixel") {

@@ -24,12 +24,15 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build and test Windows x64 application
+        shell: cmd
         run: |
-          cmake -S . -B build -A x64 -DCMAKE_CXX_FLAGS=/MP2
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build --config Release --parallel 4 --target gfxrecon_gui gfxrecon_cli gfxrecon_core_tests gfxrecon_desktop_gl_fixture
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release -R '^(core|rdc_conversion)$' --output-on-failure
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release --parallel 5 --target gfxrecon_gui gfxrecon_cli gfxrecon_core_tests gfxrecon_desktop_gl_fixture
+          if errorlevel 1 exit /b 1
+          ctest --test-dir build -C Release -R "^(core|rdc_conversion)$" --output-on-failure --timeout 240
       - uses: actions/upload-artifact@v4
         with:
           name: windows-application
