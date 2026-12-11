@@ -95,7 +95,16 @@
  #include "glretrace.hpp"
  #include "os_time.hpp"
  #include "os_memory.hpp"
-@@ -872,6 +875,9 @@
+@@ -97,5 +100,8 @@
+ checkGlError(trace::Call &call) {
+     GLenum error = glGetError();
+     while (error != GL_NO_ERROR) {
++#ifdef GFXRECON_DESKTOP_GL_INSPECTION
++        gfxgl::recordOverrideDrawError(call.no, error);
++#endif
+         uint64_t errorHash = call.sig->id ^ uint64_t(error) << 32;
+         size_t errorCount = errorCounts[errorHash]++;
+@@ -872,6 +878,9 @@
  retrace::setUp(void) {
      glws::init();
      dumper = &glDumper;

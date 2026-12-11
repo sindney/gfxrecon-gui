@@ -1,5 +1,6 @@
 #include "gfx_gl_inspect.hpp"
 
+#include "gfx_gles_clone.hpp"
 #include "gfx_gles_state.hpp"
 #include "glstate_internal.hpp"
 #include "glretrace.hpp"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -26,6 +28,13 @@ constexpr uint64_t sourceBudget = 32ull * 1024 * 1024;
 uint64_t retainedSourceBytes = 0;
 std::map<std::pair<uint64_t, GLuint>, Json> linkedPrograms;
 Json state;
+struct ShaderOverride {
+    GLuint original = 0;
+    GLuint replacement = 0;
+    GLenum drawError = GL_NO_ERROR;
+    Json provenance;
+};
+ShaderOverride shaderOverride;
 
 struct Selection {
     const char* directory = std::getenv("GFXRECON_GL_INSPECTION_DIR");
@@ -225,6 +234,144 @@ void readOutputs(ImageExport& images) {
     read(-1, "DEPTH", GL_DEPTH_ATTACHMENT);
     read(-2, "STENCIL", GL_STENCIL_ATTACHMENT);
 }
+void writeInspection(const trace::Call& call, const ImageExport& images) {
+    writeJson(images.directory + "/pipeline.json", state);
+    writeJson(images.directory + "/inspection.json", {{"schema","gfx-gles-inspection/1"},{"api","opengl"},
+        {"call",call.no},{"primary",images.primary},{"resources",images.resources},{"unavailable",images.unavailable}});
+}
+
+void restoreShader() {
+    if (!shaderOverride.replacement) return;
+    glUseProgram(shaderOverride.original);
+    glretrace::getCurrentContext()->currentProgram = shaderOverride.original;
+    glDeleteProgram(shaderOverride.replacement);
+    shaderOverride = {};
+}
+
+bool preservesRows(const Json& captured, const Json& effective, const char* section,
+                   std::initializer_list<const char*> fields, std::string& error) {
+    const auto original = captured.value(section,Json::array());
+    for (const auto& row : effective.value(section,Json::array())) {
+        const auto same = [&](const Json& prior) {
+            if (prior.at("name") != row.at("name")) return false;
+            return std::all_of(fields.begin(), fields.end(), [&](const char* field) {
+                return prior.value(field,Json{}) == row.value(field,Json{});
+            });
+        };
+        if (std::none_of(original.begin(),original.end(),same)) {
+            error = std::string("Edited shader introduces an incompatible ") + section + " binding for "
+                + row.at("name").get<std::string>();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool applyShaderOverride(const trace::Call& call, const char* file, const char* directory) {
+    auto& report = state["shader_override"];
+    report = {{"success",false},{"applied",false},{"scope","selected native draw"}};
+    const auto fail = [&](const char* code, const std::string& error) {
+        restoreShader();
+        report["code"] = code;
+        report["error"] = error;
+        return false;
+    };
+
+    std::ifstream input(file, std::ios::binary);
+    const auto request = Json::parse(input,nullptr,false);
+    if (!request.is_object() || request.value("schema",std::string{}) != "gfx-gl-shader-override/1")
+        return fail("shader_override_invalid", "Invalid desktop OpenGL shader override request");
+    const bool compileOnly = request.value("compile_only",false);
+    report["compile_only"] = compileOnly;
+    const std::string function = call.name();
+    if (function.rfind("glDraw",0) != 0 && function.rfind("glMultiDraw",0) != 0)
+        return fail("shader_override_unavailable", "Shader replacement requires a graphics draw");
+    auto& program = state.at("program");
+    if (!program.value("trace_program",0u) || !program.contains("link_call"))
+        return fail("shader_override_unavailable", "The draw has no source-backed monolithic program identity");
+    if (request.at("call") != state.at("call") || request.at("trace_program") != program.at("trace_program") ||
+        request.at("share_group") != program.at("share_group") || request.at("link_call") != program.at("link_call"))
+        return fail("shader_override_mismatch", "The request belongs to another native call or linked program");
+    const auto native = program.at("replay_program").get<GLuint>();
+    if (!native || program.value("separable",false))
+        return fail("shader_override_unavailable", "Shader replacement requires one linked monolithic program");
+
+    auto sources = Json::object();
+    for (const auto& stage : program.at("stages")) {
+        const auto name = stage.at("stage").get<std::string>();
+        sources[name] = stage.value("source",std::string{});
+    }
+    if (sources.size() != 2 || sources.value("vertex",std::string{}).empty() ||
+        sources.value("fragment",std::string{}).empty())
+        return fail("shader_override_unavailable", "Complete retained vertex and fragment GLSL is required");
+    const auto& edits = request.at("stages");
+    if (!edits.is_object() || edits.empty()) return fail("shader_override_invalid", "No edited stage source supplied");
+    GLboolean transformFeedback = GL_FALSE;
+    if (versionAtLeast(4,0)) glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE,&transformFeedback);
+    if (transformFeedback) return fail("shader_override_unavailable", "The draw has active transform feedback");
+    program["outputs"] = fragmentOutputs(native, sources.at("fragment").get_ref<const std::string&>());
+    if (program["outputs"].empty() && integer(GL_DRAW_BUFFER0) != GL_NONE)
+        return fail("shader_override_unavailable", "The captured fragment outputs could not be identified by name");
+
+    std::string error;
+    const auto replacement = gfxgles::cloneProgram(program,edits,false,error);
+    if (!replacement) return fail("shader_compile_failed",error);
+    shaderOverride.original = native;
+    shaderOverride.replacement = replacement;
+    shaderOverride.provenance = programProvenance(native);
+    shaderOverride.provenance["origin"] = "Source override for the selected native draw";
+    for (auto& stage : shaderOverride.provenance.at("stages")) {
+        const auto name = stage.at("stage").get<std::string>();
+        if (!edits.contains(name)) continue;
+        stage["source"] = edits.at(name);
+        stage["source_origin"] = "user override";
+    }
+
+    glUseProgram(replacement);
+    const GLenum bindError = glGetError();
+    if (bindError != GL_NO_ERROR) return fail("shader_replay_failed",glstate::enumToString(bindError));
+    glretrace::getCurrentContext()->currentProgram = replacement;
+    glValidateProgram(replacement);
+    GLint valid = GL_FALSE;
+    glGetProgramiv(replacement,GL_VALIDATE_STATUS,&valid);
+    if (!valid) {
+        char log[4096]{};
+        glGetProgramInfoLog(replacement,sizeof(log),nullptr,log);
+        return fail("shader_replay_failed",std::string("Program validation: ") + log);
+    }
+
+    auto effective = gfxgles::pipelineState(call);
+    auto& executable = effective.at("program");
+    const auto fragment = edits.value("fragment",sources.at("fragment").get<std::string>());
+    executable["outputs"] = fragmentOutputs(replacement,fragment);
+    if (executable["outputs"] != program["outputs"]) {
+        const auto sort = [](Json outputs) {
+            std::sort(outputs.begin(),outputs.end(),[](const auto& a,const auto& b){return a.at("name") < b.at("name");});
+            return outputs;
+        };
+        if (sort(executable["outputs"]) != sort(program["outputs"]))
+            return fail("shader_interface_changed", "Edited GLSL changed the active fragment output names or locations");
+    }
+    if (!executable.value("storage_blocks",Json::array()).empty())
+        return fail("shader_interface_changed", "Storage-block programs need explicit binding and layout validation");
+    if (!preservesRows(program,executable,"attributes",{"location","shader_type","array_element","matrix_column"},error) ||
+        !preservesRows(program,executable,"uniforms",{"type","array_size","block_index","offset","array_stride","matrix_stride","row_major"},error) ||
+        !preservesRows(program,executable,"uniform_blocks",{"layout_bytes","binding"},error))
+        return fail("shader_interface_changed",error);
+
+    if (compileOnly) {
+        restoreShader();
+    } else {
+        gfxgles::captureBuffers(call,effective,directory);
+        for (const auto* key : {"mesh","buffers","buffer_readback_bytes","textures"})
+            state[key] = std::move(effective.at(key));
+        state["effective_program"] = std::move(executable);
+        report["replacement_replay_program"] = replacement;
+    }
+    report["success"] = true;
+    return true;
+}
+
 }
 
 bool enabled() { return selection().directory != nullptr; }
@@ -237,6 +384,8 @@ bool versionAtLeast(int major, int minor) {
 uint64_t contextIdentity() { return glretrace::getCurrentContext()->inspectionContext; }
 
 Json programProvenance(unsigned nativeProgram) {
+    if (shaderOverride.replacement && nativeProgram == shaderOverride.replacement)
+        return shaderOverride.provenance;
     const auto found = linkedPrograms.find({shareGroup(),nativeProgram});
     Json info = found != linkedPrograms.end() ? found->second : Json{{"trace_program",0},{"stages",Json::array()},
         {"source_reason","No GLSL was retained for the linked replay program"}};
@@ -310,10 +459,13 @@ void exportDiagnostic(const trace::Call& call, ImageExport& images, const char* 
         }
     }
     gfxgles::finishDiagnostic();
-    writeJson(images.directory + "/pipeline.json", state);
-    writeJson(images.directory + "/inspection.json", {{"schema","gfx-gles-inspection/1"},{"api","opengl"},
-        {"call",call.no},{"primary",images.primary},{"resources",images.resources},{"unavailable",images.unavailable}});
+    writeInspection(call,images);
     std::exit(0);
+}
+
+void recordOverrideDrawError(unsigned call, unsigned error) {
+    if (shaderOverride.replacement && selection().call == call && shaderOverride.drawError == GL_NO_ERROR)
+        shaderOverride.drawError = error;
 }
 
 void inspectCall(const trace::Call& call, bool after) {
@@ -324,8 +476,14 @@ void inspectCall(const trace::Call& call, bool after) {
         ImageExport images{selected.directory};
         if (!after) {
             state = gfxgles::pipelineState(call);
+            if (const char* file = std::getenv("GFXRECON_GL_SHADER_OVERRIDE"); file && *file) {
+                if (!applyShaderOverride(call,file,selected.directory)) {
+                    writeInspection(call,images);
+                    std::exit(0);
+                }
+            }
             // Inputs must reflect their contents before the selected draw.
-            gfxgles::captureBuffers(call, state, selected.directory);
+            if (!state.contains("effective_program")) gfxgles::captureBuffers(call,state,selected.directory);
             state["diagnostic_capabilities"] = gfxgles::diagnosticCapabilities(state);
             if (const char* mode = std::getenv("GFXRECON_GL_DIAGNOSTIC"); mode && *mode && std::strcmp(mode,"original") != 0)
                 exportDiagnostic(call, images, mode);
@@ -337,6 +495,20 @@ void inspectCall(const trace::Call& call, bool after) {
             return;
         }
         if (state.empty()) return;
+        if (shaderOverride.replacement) {
+            const GLenum error = shaderOverride.drawError != GL_NO_ERROR ? shaderOverride.drawError : glGetError();
+            restoreShader();
+            auto& report = state.at("shader_override");
+            if (error != GL_NO_ERROR) {
+                report["success"] = false;
+                report["code"] = "shader_replay_failed";
+                report["error"] = std::string("The selected draw returned ") + glstate::enumToString(error);
+                state.erase("effective_program");
+                writeInspection(call,images);
+                std::exit(0);
+            }
+            report["applied"] = true;
+        }
         images.resources = std::move(state["input_preview_assets"]);
         images.unavailable = std::move(state["input_preview_unavailable"]);
         images.remaining = state.at("image_readback_remaining").get<uint64_t>();
@@ -344,10 +516,9 @@ void inspectCall(const trace::Call& call, bool after) {
         state.erase("input_preview_unavailable");
         state.erase("image_readback_remaining");
         readOutputs(images);
-        writeJson(images.directory + "/pipeline.json", state);
-        writeJson(images.directory + "/inspection.json", {{"schema","gfx-gles-inspection/1"},{"api","opengl"},
-            {"call",call.no},{"primary",images.primary},{"resources",images.resources},{"unavailable",images.unavailable}});
+        writeInspection(call,images);
     } catch (const std::exception& error) {
+        restoreShader();
         state.clear();
         std::cerr << call.no << ": warning: OpenGL draw inspection: " << error.what() << '\n';
     }

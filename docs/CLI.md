@@ -345,6 +345,36 @@ bytes used by the GUI. Depth-only outputs are grayscale PNG previews with
 to a selected draw to export its diagnostic preview. The JSON report includes
 the original image and the separate overlay path.
 
+Use `--shader-override FILE` to replace the vertex shader, fragment shader,
+or both at a selected `--execution`. First replay that execution with no
+override. Copy `call` from the CLI result and `trace_program`, `share_group`,
+and `link_call` from `program` in the reported `pipeline_state` file. Use the
+retained GLSL in `program.stages` as the starting point for your edits.
+
+```sh
+./build/gfxrecon-cli replay opengl --capture /tmp/fury-opengl/capture.trace \
+  --execution 599 --shader-override edit.json
+```
+
+```json
+{
+  "schema": "gfx-gl-shader-override/1",
+  "call": 19268,
+  "trace_program": 14,
+  "share_group": 2,
+  "link_call": 663,
+  "stages": {
+    "fragment": "#version 330\nlayout(location=0) out vec4 fragment_output;\nvoid main() { fragment_output = vec4(1.0, 0.0, 1.0, 1.0); }"
+  }
+}
+```
+
+The IDs above are from one Fury capture. Replacement requires retained
+vertex and fragment source for one linked program and compatible draw
+bindings. The capture stays intact. `"compile_only": true` checks the edit
+and renders the original draw. `--shader-override` and `--diagnostic` are
+separate replay modes. The CLI reports compiler and validation errors.
+
 ```powershell
 .\gfxrecon-cli.exe capture opengl --exe C:\fury3d\examples\fury.exe --cwd C:\fury3d\examples --args 'FeatureGame.lua --rhi=opengl' --out captured-fury
 .\gfxrecon-cli.exe replay opengl --capture captured-fury/capture.trace --frame 2

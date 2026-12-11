@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <set>
 #include <vector>
 namespace gfxgles {
 namespace {
@@ -95,6 +96,40 @@ bool wireIndices(const Json& mesh,const char* directory,std::vector<uint32_t>& r
     return !result.empty()&&result.size()<=6000000;
 }
 }
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+}
+nlohmann::json gfxgl::fragmentOutputs(unsigned program, const std::string& source) {
+    auto outputs = nlohmann::json::array();
+    const auto append = [&](const std::string& name) {
+        const GLint location = glGetFragDataLocation(program, name.c_str());
+        if (location >= 0) outputs.push_back({{"name",name},{"location",location},
+            {"index",glGetFragDataIndex(program,name.c_str())}});
+    };
+    if (versionAtLeast(4,3)) {
+        GLint count = 0, length = 0;
+        glGetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_ACTIVE_RESOURCES, &count);
+        glGetProgramInterfaceiv(program, GL_PROGRAM_OUTPUT, GL_MAX_NAME_LENGTH, &length);
+        if (length <= 0 || length > 65536) return outputs;
+        std::vector<char> name(length);
+        for (GLint index = 0; index < count; ++index) {
+            GLsizei written = 0;
+            glGetProgramResourceName(program, GL_PROGRAM_OUTPUT, index, length, &written, name.data());
+            append(std::string(name.data(), written));
+        }
+    } else {
+        // GL 4.1 exposes locations by name. Ask the driver which source
+        // identifiers are actual linked outputs, including preprocessed GLSL.
+        std::set<std::string> seen;
+        for (const auto& token : gfxgles::tokens(source)) {
+            const auto& name = token.text;
+            if ((std::isalpha(static_cast<unsigned char>(name.front())) || name.front() == '_') &&
+                name.rfind("gl_",0) != 0 && seen.insert(name).second) append(name);
+        }
+    }
+    return outputs;
+}
+namespace gfxgles {
+#endif
 bool handledCall(const trace::Call& call){return handled==call.no;}
 Json diagnosticCapabilities(const Json& state){
     Json result{{"supported",false},{"modes",Json::array()},{"uv_candidates",Json::array()}};const auto info=state.value("effective_program",state["program"]);std::string vertex,fragment,reason;

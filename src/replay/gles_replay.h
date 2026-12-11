@@ -54,6 +54,9 @@ GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelecti
                                const std::filesystem::path& retrace, const std::filesystem::path& cache,
                                const std::atomic_bool* cancel = nullptr, int diagnostic = 0,
                                bool allowDiagnosticFallback = false);
+GlesReplayResult ReplayOpenGlShaderOverride(const Capture& capture, const GlesReplaySelection& selection,
+                                          const std::filesystem::path& retrace, const std::filesystem::path& cache,
+                                          const Json& shaderOverride, const std::atomic_bool* cancel = nullptr);
 // Our Android EGL pbuffer runner executes on the selected device, not a RenderDoc server.
 GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture, const GlesReplaySelection& selection,
                                       const AdbConnection& adb, const std::optional<std::string>& packageOverride,

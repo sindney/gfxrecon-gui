@@ -140,7 +140,7 @@ GlesReplayResult ComposeDiagnostic(const GlesReplayResult& baseline, GlesReplayR
 }
 static GlesReplayResult RunGlesTrace(const Capture& capture, const GlesReplaySelection& selection,
                                     const std::filesystem::path& retrace, const std::filesystem::path& cache,
-                                    const std::atomic_bool* cancel, int diagnostic) {
+                                    const std::atomic_bool* cancel, int diagnostic, const Json* shaderOverride = nullptr) {
     if (capture.IsGles()) CheckInitialState(capture, selection.call);
     if (selection.call > std::numeric_limits<unsigned>::max())
         throw std::runtime_error("unsupported_capture: apitrace replay call number exceeds supported range");
@@ -154,6 +154,7 @@ static GlesReplayResult RunGlesTrace(const Capture& capture, const GlesReplaySel
     Json identity{{"schema", inspectDraw ? 3 : 1}, {"trace_sha256", traceHash}, {"tool_sha256", toolHash},
                   {"call", selection.call}, {"draw", selection.draw}};
     if (inspectDraw) identity["diagnostic"] = diagnostic;
+    if (shaderOverride) identity["shader_override_sha256"] = Sha256Text(shaderOverride->dump());
     const auto directory = cache / (std::string(capture.IsDesktopGl() ? "opengl-" : "gles-") + Sha256Text(identity.dump()));
     const auto marker = directory / "replay.json", image = directory / "output.png", log = directory / "replay.log";
     if (std::filesystem::is_regular_file(marker)) {
@@ -202,6 +203,8 @@ static GlesReplayResult RunGlesTrace(const Capture& capture, const GlesReplaySel
         request.environment["GFXRECON_GL_INSPECTION_DIR"] = ".";
         request.environment["GFXRECON_GL_INSPECTION_CALL"] = std::to_string(selection.call);
         request.environment["GFXRECON_GL_DIAGNOSTIC"] = DiagnosticModes[diagnostic];
+        request.environment["GFXRECON_GL_SHADER_OVERRIDE"] = shaderOverride ? "shader-override.json" : "";
+        if (shaderOverride) AtomicJson(run / "shader-override.json", *shaderOverride);
     }
     request.timeout = std::chrono::seconds(180);
     const auto process = RunProcess(request, cancel);
@@ -221,6 +224,8 @@ static GlesReplayResult RunGlesTrace(const Capture& capture, const GlesReplaySel
         metadata["inspection_sha256"] = Sha256File(run / "inspection.json", cancel);
         metadata["pipeline_sha256"] = Sha256File(run / "pipeline.json", cancel);
     }
+    if (shaderOverride && !result.pipeline.value("shader_override",Json::object()).value("success",false))
+        return result;
     if (result.image.empty()) {
         std::filesystem::path snapshot;
         for (const auto& file : std::filesystem::directory_iterator(run)) {
@@ -277,6 +282,41 @@ GlesReplayResult ReplayGlesTrace(const Capture& capture, const GlesReplaySelecti
         return unavailable(report.value("unavailable", std::string("The desktop retracer produced no diagnostic mask")));
     try { return ComposeDiagnostic(baseline, std::move(result), selection.call, diagnostic, -1, started); }
     catch (const DiagnosticUnavailable& error) { return unavailable(error.what()); }
+}
+GlesReplayResult ReplayOpenGlShaderOverride(const Capture& capture, const GlesReplaySelection& selection,
+                                          const std::filesystem::path& retrace, const std::filesystem::path& cache,
+                                          const Json& shaderOverride, const std::atomic_bool* cancel) {
+    if (!capture.IsDesktopGl() || !selection.draw || !shaderOverride.is_object() ||
+        shaderOverride.value("schema",Json{}) != "gfx-gl-shader-override/1" ||
+        shaderOverride.dump().size() > 4*1024*1024)
+        throw std::invalid_argument("Shader override requires a selected OpenGL draw and a gfx-gl-shader-override/1 request of up to 4 MiB");
+    for (const auto* key : {"call","trace_program","share_group","link_call"}) {
+        const auto value = shaderOverride.value(key,Json{});
+        if (!value.is_number_unsigned() || (std::string_view(key) != "call" && value == 0))
+            throw std::invalid_argument(std::string("Shader override requires a valid ") + key + " from pipeline_state");
+    }
+    if (shaderOverride.at("call") != selection.call)
+        throw std::invalid_argument("Shader override call differs from the selected execution's native call");
+    if (shaderOverride.contains("compile_only") && !shaderOverride.at("compile_only").is_boolean())
+        throw std::invalid_argument("Shader override compile_only must be a boolean");
+    const auto stages = shaderOverride.value("stages",Json{});
+    if (!stages.is_object() || stages.empty()) throw std::invalid_argument("Shader override requires edited GLSL in stages");
+    for (auto entry = stages.begin(); entry != stages.end(); ++entry) {
+        if ((entry.key() != "vertex" && entry.key() != "fragment") ||
+            !entry.value().is_string() || entry.value().get_ref<const std::string&>().empty())
+            throw std::invalid_argument("Shader override stages must contain nonempty vertex or fragment GLSL strings");
+    }
+
+    auto result = RunGlesTrace(capture,selection,retrace,cache,cancel,0,&shaderOverride);
+    const auto report = result.pipeline.value("shader_override",Json::object());
+    if (report.value("success",false)) {
+        const bool compileOnly = shaderOverride.value("compile_only",false);
+        if (report.value("compile_only",!compileOnly) != compileOnly ||
+            report.value("applied",compileOnly) == compileOnly ||
+            result.pipeline.contains("effective_program") == compileOnly)
+            throw std::runtime_error("invalid_readback: The desktop OpenGL shader override result does not match its requested action");
+    }
+    return result;
 }
 GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint64_t call, bool desktop) {
     std::ifstream input(directory/"inspection.json");
@@ -360,8 +400,8 @@ GlesReplayResult ReadGlesInspection(const std::filesystem::path& directory, uint
             const auto report=result.pipeline.value("shader_override",Json::object());
             if(!effective.is_object()||!effective.at("stages").is_array()||!report.value("success",false)||report.value("compile_only",false)||effective.at("replay_program")!=report.at("replacement_replay_program"))
                 throw std::runtime_error("invalid_readback: Effective GLES executable does not match the applied source override");
-            for(const auto* key:{"trace_program","share_group","generation"})if(effective.at(key)!=captured.at(key))
-                throw std::runtime_error("invalid_readback: Effective GLES executable belongs to another captured program generation");
+            for(const auto* key:{"trace_program","share_group",desktop?"link_call":"generation"})if(effective.at(key)!=captured.at(key))
+                throw std::runtime_error("invalid_readback: Effective executable belongs to another captured program generation");
         }
         uint64_t bytes=0;
         for(const auto& metadata:result.pipeline.value("buffers",Json::array())){

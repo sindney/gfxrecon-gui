@@ -296,7 +296,8 @@ void RegisterGlesCommands() {
     Register({"replay", "opengl", "Replay a desktop apitrace frame or draw locally and return its PNG", {},
         {{"capture", "FILE", "Desktop OpenGL .trace", false, true}, {"frame", "N", "One-based frame (default 1)"},
          {"execution", "N", "Zero-based draw/dispatch execution, instead of --frame"},
-         {"diagnostic", "MODE", "Selected draw visualization: original|solid|wire|depth|uv|outline"}},
+         {"diagnostic", "MODE", "Selected draw visualization: original|solid|wire|depth|uv|outline"},
+         {"shader-override", "FILE", "Selected-draw gfx-gl-shader-override/1 JSON with edited GLSL"}},
         [](Context& context, const Args& args) -> Json {
             if (args.Has("frame") && args.Has("execution")) throw Usage("Choose --frame or --execution");
             const auto opened = OpenCapture(context, std::filesystem::u8path(args.Get("capture")));
@@ -319,13 +320,40 @@ void RegisterGlesCommands() {
             if (mode == modes.end() || (args.Has("diagnostic") && execution < 0))
                 throw Usage("Choose a diagnostic mode with --execution");
             const auto selected = SelectGlesReplay(capture, static_cast<uint32_t>(frame), execution);
-            const auto result = ReplayGlesTrace(capture, selected, retrace, context.ReplayCache(), context.cancel,
-                                               static_cast<int>(mode - modes.begin()));
+            const auto result = [&]() {
+                if (!args.Has("shader-override"))
+                    return ReplayGlesTrace(capture, selected, retrace, context.ReplayCache(), context.cancel,
+                                          static_cast<int>(mode - modes.begin()));
+                if (!selected.draw || mode != modes.begin())
+                    throw Usage("Choose --execution and Original mode for an OpenGL shader override");
+                const auto file = std::filesystem::u8path(args.Get("shader-override"));
+                std::error_code error;
+                const auto bytes = std::filesystem::file_size(file,error);
+                if (error || bytes > 4*1024*1024)
+                    throw Usage("OpenGL shader override requires a readable JSON file of up to 4 MiB");
+                std::ifstream input(file,std::ios::binary);
+                const auto request = Json::parse(input,nullptr,false);
+                try {
+                    auto replay = ReplayOpenGlShaderOverride(capture, selected, retrace, context.ReplayCache(), request, context.cancel);
+                    const auto report = replay.pipeline.value("shader_override",Json::object());
+                    if (!report.value("success",false)) {
+                        const bool available = !report.empty();
+                        throw GlesError(available ? kFailed : kMissingTool,
+                            report.value("code",std::string("shader_override_unavailable")),
+                            report.value("error",std::string("Shader override requires the Inspector glretrace and a supported OpenGL draw context")),
+                            {{"diagnostics",replay.diagnostics.u8string()},{"shader_override",report}});
+                    }
+                    return replay;
+                } catch (const std::invalid_argument& validation) {
+                    throw Usage(validation.what());
+                }
+            }();
             return {{"image", result.image.u8string()}, {"diagnostics", result.diagnostics.u8string()}, {"frame", selected.frame},
                     {"call", selected.call}, {"draw", selected.draw}, {"cache_hit", result.cacheHit},
                     {"image_aspect", result.image.empty() ? "none" : result.depthPreview ? "depth" : "color"},
                     {"resource_count", result.resources.size()}, {"unavailable", result.unavailable},
                     {"diagnostic", result.pipeline.value("diagnostic", Json::object())},
+                    {"shader_override", result.pipeline.value("shader_override", Json::object())},
                     {"pipeline_state", result.pipeline.empty() ? std::string{} : (result.diagnostics.parent_path() / "pipeline.json").u8string()}};
         }});
     Register({"replay", "gles", "Replay a frame or draw with complete GLES initial state, locally or on Android", {},

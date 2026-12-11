@@ -51,6 +51,15 @@ unsigned components(GLenum type){
     case GL_FLOAT_MAT2x3:case GL_FLOAT_MAT3x2:return 6;
     case GL_FLOAT_MAT2x4:case GL_FLOAT_MAT4x2:return 8;
     case GL_FLOAT_MAT3x4:case GL_FLOAT_MAT4x3:return 12;
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+    case GL_DOUBLE_VEC2:return 2;
+    case GL_DOUBLE_VEC3:return 3;
+    case GL_DOUBLE_VEC4:case GL_DOUBLE_MAT2:return 4;
+    case GL_DOUBLE_MAT3:return 9;case GL_DOUBLE_MAT4:return 16;
+    case GL_DOUBLE_MAT2x3:case GL_DOUBLE_MAT3x2:return 6;
+    case GL_DOUBLE_MAT2x4:case GL_DOUBLE_MAT4x2:return 8;
+    case GL_DOUBLE_MAT3x4:case GL_DOUBLE_MAT4x3:return 12;
+#endif
     default:return 1;
     }
 }

@@ -15,7 +15,7 @@ GLuint retainedOverride=0;
 void clear(){while(glGetError()!=GL_NO_ERROR){}}
 GLenum stage(const std::string& name){return name=="vertex"?GL_VERTEX_SHADER:name=="fragment"?GL_FRAGMENT_SHADER:0;}
 bool copyUniform(GLuint original,GLint from,GLint to,GLenum type){
-    GLfloat f[16]{};GLint i[4]{};GLuint u[4]{};
+    GLfloat f[16]{};GLint i[16]{};GLuint u[4]{};
     switch(type){
     case GL_FLOAT:case GL_FLOAT_VEC2:case GL_FLOAT_VEC3:case GL_FLOAT_VEC4:
     case GL_FLOAT_MAT2:case GL_FLOAT_MAT3:case GL_FLOAT_MAT4:
@@ -89,6 +89,11 @@ unsigned cloneProgram(const Json& info,const Json& edits,bool positions,std::str
         if(positions)names.push_back("gl_Position");
         else for(int index=0;index<count;++index){std::vector<char> text(std::max(maximum,1));GLsizei length=0;GLsizei size=0;GLenum type=0;glGetTransformFeedbackVarying(original,index,maximum,&length,&size,&type,text.data());names.emplace_back(text.data(),length);}
         for(const auto& name:names)pointers.push_back(name.c_str());if(!pointers.empty())glTransformFeedbackVaryings(result,GLsizei(pointers.size()),pointers.data(),positions?GL_INTERLEAVED_ATTRIBS:mode);
+#ifdef GFXRECON_DESKTOP_GL_INSPECTION
+        if (validateOutputs) for (const auto& output : info.value("outputs", Json::array()))
+            glBindFragDataLocationIndexed(result, output.at("location").get<GLuint>(),
+                output.at("index").get<GLuint>(), output.at("name").get_ref<const std::string&>().c_str());
+#endif
         glLinkProgram(result);GLint okay=0;glGetProgramiv(result,GL_LINK_STATUS,&okay);
         if(!okay){char log[16384]{};glGetProgramInfoLog(result,sizeof(log),nullptr,log);error=std::string("Program linker:\n")+log;}
         if(error.empty()){
