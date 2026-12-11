@@ -114,12 +114,13 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
     Json header{{"api", "gles"}, {"backend", "apitrace"}, {"source", traceFile.filename().u8string()}};
     // Full-history captures retain startup replay data but browse only the requested window.
     const auto manifestPath = GlesTraceManifestPath(traceFile, cancel);
-    bool hasGlesManifest = false;
+    bool hasApiManifest = false;
+    bool desktopWindow = false;
     if (std::filesystem::is_regular_file(manifestPath)) {
         try {
             std::ifstream manifestInput(manifestPath); const auto manifest = Json::parse(manifestInput);
             if (manifest.value("api", std::string{}) == "gles") {
-                hasGlesManifest = true;
+                hasApiManifest = true;
                 const auto& hash = sourceHash;
                 if (manifest.at("trace").value("sha256", std::string{}) != hash ||
                     manifest.at("trace").value("bytes", uint64_t{0}) != std::filesystem::file_size(traceFile))
@@ -129,14 +130,33 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
                     header["replay"] = manifest.at("replay");
                     header["replay"]["verified_trace_sha256"] = hash;
                 }
+            } else if (manifest.value("schema", std::string{}) == "gfxrecon-desktop-session/1" &&
+                       manifest.value("api", std::string{}) == "opengl") {
+                if (manifest.at("trace").at("sha256") != sourceHash ||
+                    manifest.at("trace").at("bytes") != std::filesystem::file_size(traceFile))
+                    throw std::runtime_error("OpenGL capture manifest does not match the trace");
+                const auto& replay = manifest.at("replay");
+                const auto first = replay.at("first_call").get<uint64_t>();
+                const auto last = replay.at("last_call").get<uint64_t>();
+                if (first > last || !replay.at("window_frames").get<uint64_t>())
+                    throw std::runtime_error("Invalid OpenGL capture frame window");
+                header["api"] = "opengl";
+                header["replay"] = replay;
+                header["replay"]["indexed_window"] = true;
+                header["frame_range"] = manifest.at("frame_range");
+                hasApiManifest = desktopWindow = true;
             }
-        } catch (const Json::exception&) { throw std::runtime_error("Invalid GLES manifest beside trace"); }
+        } catch (const Json::exception&) { throw std::runtime_error("Invalid capture manifest beside trace"); }
     }
     const auto dumpFile = jsonlFile.parent_path() / "apitrace.dump";
     ProcessRequest req{apitraceExe, {"dump", "--color=never", "--thread-ids=true", "--multiline=false"}};
     bool nativeWindow=false;
     uint64_t expectedNativeCalls=0,convertedCalls=0;
-    if (header.contains("replay") && header["replay"].value("warmup_frames", uint64_t{0})) {
+    if (desktopWindow) {
+        const auto& replay = header.at("replay");
+        req.arguments.push_back("--calls=" + std::to_string(replay.at("first_call").get<uint64_t>()) +
+                                "-" + std::to_string(replay.at("last_call").get<uint64_t>()));
+    } else if (header.contains("replay") && header["replay"].value("warmup_frames", uint64_t{0})) {
         const auto warmup=header["replay"].at("warmup_frames").get<uint64_t>();
         const auto window=header["replay"].at("window_frames").get<uint64_t>();
         if(!indexerExe.empty()){
@@ -193,7 +213,7 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
     std::ifstream in(dumpFile, std::ios::binary);
     std::ofstream out(jsonlFile, std::ios::binary | std::ios::trunc);
     if (!in || !out) throw std::runtime_error("Cannot open apitrace conversion streams");
-    if (!hasGlesManifest) {
+    if (!hasApiManifest) {
         std::string line;
         while (std::getline(in, line)) {
             if (cancel && cancel->load()) throw std::runtime_error("Operation cancelled");

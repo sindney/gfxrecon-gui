@@ -11,8 +11,9 @@
 ```
 
 No arguments, `help`, `--help` and `-h` show text help. `describe` exposes commands
-and options as JSON. Normal commands write one JSON document to stdout; progress
-goes to stderr. Read `ok` and `result`, or `error.code` and `error.message`.
+and options as JSON. Normal commands write one JSON document to stdout. Read
+`ok` and `result`, or `error.code` and `error.message`. The desktop session
+command streams one JSON event per line. Progress goes to stderr.
 
 | Exit | Meaning |
 | --- | --- |
@@ -316,6 +317,91 @@ memory-translation, and selected-definition provenance. Unsupported or
 incompatible numerical comparisons remain suppressed.
 
 ## Capture
+
+### Desktop capture sessions
+
+`gfxrecon-cli doctor desktop` reports the current host and each API's
+`supported`, `available`, `code` and any `reason` under `result.apis`.
+`describe` exposes the same information under `result.desktop_capture` and
+lists `capture desktop` with `"output":"jsonl"`. OpenGL sessions support
+Windows WGL and macOS CGL. Vulkan sessions use the Windows GFXReconstruct
+layer. macOS Vulkan session requests fail with `unsupported_platform` and
+exit code 4. Availability checks verify the capture tools. The launched
+application still needs a working graphics driver and must present frames.
+
+Launch Fury through the controller and keep its stdout open.
+
+```powershell
+.\gfxrecon-cli.exe capture desktop --api vulkan --exe C:\fury3d\examples\furye.exe --cwd C:\fury3d\examples --arg=--rhi=vulkan --frames 3 --out C:\captures\editor-session
+```
+
+```sh
+./gfxrecon-cli capture desktop --api opengl --exe /path/to/furye \
+  --arg=--rhi=opengl --frames 3 --out /tmp/editor-session
+```
+
+Use `--arg` for each literal argument, or `--args` for one quoted command line.
+`--exe` accepts a macOS `.app` or its executable. Use a development build that
+permits loading the CGL interposer. `--frames` is fixed at launch (default 3,
+range 1 to 1,000,000). `--timeout` bounds startup and each capture request
+separately (default 120 seconds). An armed, idle controller can run indefinitely.
+
+1. Wait for the `armed` event. It contains the absolute `session` directory,
+   the `requests` inbox, the `stop_file` path, and the `launcher_pid`. For Windows
+   OpenGL this PID belongs to the launcher that starts the app.
+2. Write `{}` to a temporary file in the inbox, close it and atomically rename
+   it to `<request-id>.json`. Use 1 to 64 lowercase ASCII letters, digits,
+   hyphens or underscores. Each ID can be used once per session. Temporary
+   files with other extensions are ignored. The controller moves published
+   requests out of the inbox and processes them one at a time in filename
+   order. Submit the next request after completion if ordering matters.
+3. Read `recording` and then `capture_complete` or `capture_failed`. A
+   completion contains the absolute capture path and the inclusive, one-based
+   application frame range. Frame numbers inside the Inspector start at 1
+   within the captured window. The application can continue presenting while
+   the controller finalizes the artifact.
+4. Create the empty file at `stop_file` to end the controller. It drains an
+   active capture and leaves queued requests unprocessed. The stop file stays
+   in the session directory. Each launch uses a new directory. Ctrl+C or
+   SIGTERM cancels the controller. The application stays running by default.
+   Pass `--close-app` at launch to close it when the controller ends.
+
+All session events include `schema`, `event`, `api` and `status`. Once a session
+directory exists, events also carry its absolute path in `session`.
+
+```json
+{"schema":"gfxrecon-desktop-session/1","event":"capture_complete","status":"complete","api":"opengl","session":"/tmp/editor-session","request_id":"viewport-1","capture_path":"/tmp/editor-session/captures/capture-viewport-1/capture.trace","frame_range":{"first":181,"last":183,"count":3}}
+```
+
+`capture_failed` provides `error.code` and `error.message`. A session-level
+failure has a null request ID. Invalid or duplicate requests leave the
+controller armed. A backend failure or request timeout ends the controller.
+`session_ended` reports `reason`, `game_running` and `close_app`. Options that
+fail CLI parsing before a session starts use the normal CLI error format.
+
+OpenGL traces include the startup and earlier calls as replay history. The
+Inspector uses the adjacent `capture.trace.assets` manifest to index the
+requested frames and uses the earlier calls for frame and draw replay. Keep
+the trace and its asset directory together when moving a capture. History
+uses temporary disk space while the controller runs and is limited to 4 GiB.
+The wrapper stops writing history when it sees the session end at a present
+boundary. If the controller disappears, the wrapper expires its heartbeat
+after two minutes.
+
+#### Open a completed capture in the GUI
+
+```powershell
+.\gfxrecon-gui.exe --open "C:\captures\editor-session\captures\capture-1.gfxr"
+```
+
+```sh
+open -n /path/to/gfxrecon-gui.app --args --open "/tmp/editor-session/captures/capture-viewport-1/capture.trace"
+```
+
+You can also invoke `gfxrecon-gui.app/Contents/MacOS/gfxrecon-gui` directly.
+Pass an absolute path when using Launch Services. The GUI opens `.gfxr` and
+`.trace` files after initialization and reads adjacent assets in place. A
+missing argument or unreadable capture opens a problem dialog.
 
 ### Desktop OpenGL
 

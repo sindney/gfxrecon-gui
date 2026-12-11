@@ -7,6 +7,7 @@ from pathlib import Path
 
 from build_apitrace_desktop import enable_inspection
 from build_gles_agent import APITRACE_SOURCE, ROOT, prepare_source, run
+from desktop_gl_capture import enable_capture, write_capability
 
 
 def build(work: Path, arch: str | None) -> Path:
@@ -14,6 +15,7 @@ def build(work: Path, arch: str | None) -> Path:
     source = prepare_source(APITRACE_SOURCE, work, capture=False)
     run(["git", "apply", ROOT / "cmake/apitrace-macos.patch"], cwd=source)
     enable_inspection(source)
+    enable_capture(source)
     directory = work / "build"
     configure = [
         "cmake", "-S", source, "-B", directory, "-G", "Ninja",
@@ -27,6 +29,7 @@ def build(work: Path, arch: str | None) -> Path:
         configure.append("-DCMAKE_OSX_ARCHITECTURES=" + arch)
     run(configure)
     run(["cmake", "--build", directory, "--target", "apitrace", "cgltrace", "glretrace"])
+    write_capability(directory / "wrappers/gfxrecon-cgltrace.dylib")
     return directory / "apitrace"
 
 

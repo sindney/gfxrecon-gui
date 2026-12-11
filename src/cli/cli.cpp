@@ -169,10 +169,13 @@ Json Describe() {
         return result;
     };
     Json commands = Json::array();
-    for (const auto& c : Commands())
-        commands.push_back({{"name", c.Name()}, {"summary", c.summary}, {"arguments", c.positional}, {"options", options(c.options)}});
+    for (const auto& c : Commands()) {
+        Json command{{"name", c.Name()}, {"summary", c.summary}, {"arguments", c.positional}, {"options", options(c.options)}};
+        if (c.stream) command["output"] = "jsonl";
+        commands.push_back(std::move(command));
+    }
     return {{"schema", kCliSchema}, {"dump_schema", kDumpSchema}, {"query_schema", kRelationQuerySchema}, {"usage", "gfxrecon-cli <command> [<verb>] [arguments] [--options]"},
-        {"output", "Commands: stdout is one JSON document {ok, command, result | error{code,message,detail}}; stderr: progress and logs. Help is plain text."},
+        {"output", "Commands: stdout is one JSON document {ok, command, result | error{code,message,detail}}, unless the command declares JSON lines. stderr: progress and logs. Help is plain text."},
         {"gles", GlesCapabilities({}, {}, kGlesReleased)},
         {"help", "gfxrecon-cli help [command [verb]], --help or -h"},
         {"global_options", options(GlobalOptions())}, {"commands", commands},
@@ -296,6 +299,11 @@ int Main(const std::vector<std::string>& argv, std::ostream& out, std::atomic_bo
             for (const auto& [key, value] : extra.items()) if (value.is_string()) context.tools[key] = value.get<std::string>();
         }
         ConfigureDeviceLocks(context.settingsDir / "locks", context.waitDevice);
+        if (parsed.command->stream)
+            return parsed.command->stream(context, parsed.args, [&](const Json& event) {
+                out << event.dump(-1, ' ', false, Json::error_handler_t::replace) << std::endl;
+                if (!out) cancel = true;
+            });
         auto result = parsed.command->run(context, parsed.args);
         if (cancel.load()) throw CliError(kCancelled, "cancelled", "Operation cancelled");
         emit(true, result);

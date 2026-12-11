@@ -60,6 +60,7 @@ Json Doctor(Context& context, const Args& args) {
                               {"available", ready["validation_layer"]}}},
         {"caches", {{"capture_index", context.CaptureCache().u8string()}, {"replay", context.ReplayCache().u8string()}}}};
     if (!deviceError.empty()) result["device_error"] = deviceError;
+    result["desktop_capture"] = DesktopCapabilities(context);
     const auto decoder = InspectRdcDecoder(context.tools, context.cancel, !args.Has("no-versions"));
     result["rdc_to_trace"] = {{"decoder", decoder.path}, {"decoder_version", decoder.identity},
                               {"decoder_verified", decoder.available},
@@ -76,7 +77,11 @@ Json Doctor(Context& context, const Args& args) {
 } // namespace
 void RegisterCoreCommands() {
     Register({"describe", "", "Print every command, option, exit code and the dump schema version", {}, {},
-        [](Context&, const Args&) { return Describe(); }});
+        [](Context& context, const Args&) {
+            auto result = Describe();
+            result["desktop_capture"] = DesktopCapabilities(context);
+            return result;
+        }});
     Register({"doctor", "", "Report tools with availability/versions, Android devices, replay APK and validation layer", {},
         {{"no-versions", "", "Skip running each tool's version command"}},
         Doctor});

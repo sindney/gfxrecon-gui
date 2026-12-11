@@ -129,7 +129,18 @@ python scripts/build_apitrace_desktop.py
 ```
 
 Use the resulting `glretrace.exe` beside `bin/apitrace.exe` in the extracted
-desktop distribution. The macOS builder already includes the draw inspector.
+desktop distribution. For runtime sessions, copy the Inspector-built
+`wrappers/opengl32.dll` and `opengl32.dll.capabilities.json` to the distribution's
+`lib/wrappers` directory or configure `desktop_gl_wrapper` with its full path.
+Keep the macOS wrapper and its capability descriptor together as well.
+
+To verify live capture using the SDK-independent OpenGL fixture, build
+`gfxrecon_desktop_gl_fixture` with the default SDL3 backend and run
+`python scripts/verify_desktop_capture.py --cli <cli> --gui <gui> --fixture <fixture> --gfxr samples/indexed-cube.gfxr --tools local-tools.json`.
+This verifies two runtime captures, application survival, direct GUI opening,
+and frame and draw replay with a texture created at startup. On Windows,
+`--vulkan-exe` and `--vulkan-cwd` also run the session against the Vulkan
+workload and replay its result.
 
 The Windows GUI integration test accepts `GFXRECON_GUI_OPENGL_FIXTURE` pointing
 to a JSON file with `executable`, `directory`, `arguments`, `frames`, `execution`,
@@ -391,7 +402,9 @@ This builds, tests and verifies an extracted ZIP with a clean PATH. Results are
 `dist/gfxrecon-gui`, the ZIP and its checksum. To bundle desktop OpenGL, set
 `apitrace` to `bin/apitrace.exe` in the full Windows x64 apitrace 14.0 archive and
 set `glretrace` to the `glretrace.exe` built by `scripts/build_apitrace_desktop.py`
-in `local-tools.json` or the file passed to `--tools-config`. The extracted
+in `local-tools.json` or the file passed to `--tools-config`. The packager takes
+the session wrapper from that build or the explicit `desktop_gl_wrapper` path.
+The extracted
 distribution will discover these bundled tools automatically. When preserving an
 installation's sessions/settings, package to a separate staging destination first:
 

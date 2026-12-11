@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <chrono>
 #include <map>
 #include <string>
@@ -24,6 +25,7 @@ struct ProcessRequest {
     // cancellable, but its child services may outlive the client/job. Ordinary
     // compiler/replay/test requests retain whole-tree cleanup by default.
     bool allowChildServices = false;
+    bool capturePulse = false; // Windows GameProcess: use an auto-reset event for bounded triggers.
     // Optional progress callback for bounded lines from the captured output pipe.
     // It may run on the pipe reader thread and completes before RunProcess returns.
     std::function<void(std::string_view)> onOutputLine;
@@ -49,6 +51,7 @@ class GameProcess {
 public:
     explicit GameProcess(const ProcessRequest& request);
     ~GameProcess();
+    uint64_t Pid() const;
     bool Running() const;
     void Stop();
     void SetCaptureEnabled(bool enabled);

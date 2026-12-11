@@ -47,12 +47,14 @@ struct Args {
     uint64_t Number(const std::string& name, uint64_t fallback) const;
 };
 struct Context;
+using EventSink = std::function<void(const Json&)>;
 struct Command {
     std::string group, verb;          // verb empty for single-word commands ("info")
     std::string summary;
     std::vector<std::string> positional; // names of positional arguments, "NAME..." for variadic, "[NAME]" optional
     std::vector<Option> options;
     std::function<Json(Context&, const Args&)> run;
+    std::function<int(Context&, const Args&, const EventSink&)> stream;
     std::string Name() const { return verb.empty() ? group : group + " " + verb; }
 };
 // Shared per-invocation state built from global options.
@@ -88,6 +90,7 @@ const std::vector<Option>& GlobalOptions();
 struct Parsed { const Command* command = nullptr; Args args; Args global; };
 Parsed Parse(const std::vector<std::string>& argv); // throws CliError(kUsage)
 Json Describe();
+Json DesktopCapabilities(const Context& context);
 // Commands write one JSON document; help writes text. Returns the exit code.
 int Main(const std::vector<std::string>& argv, std::ostream& out, std::atomic_bool& cancel);
 // Maps any exception to {exit, error json}.
@@ -98,11 +101,12 @@ void RegisterQueryCommands();   // info, frames, events, draw, pipeline, object
 void RegisterDumpCommands();    // dump
 void RegisterReplayCommands();  // replay frame/draw, compare, shader *, perf
 void RegisterCaptureCommands(); // capture *
+void RegisterDesktopCommands();
 void RegisterGlesCommands();    // capture android-gles, doctor gles
 void RegisterConvertCommands(); // convert rdc-to-trace, setup renderdoc
 void RegisterRelationCommands(); // index *, query *
 inline void RegisterAll() {
     if (!Commands().empty()) return;
-    RegisterCoreCommands(); RegisterQueryCommands(); RegisterDumpCommands(); RegisterReplayCommands(); RegisterCaptureCommands(); RegisterGlesCommands(); RegisterConvertCommands(); RegisterRelationCommands();
+    RegisterCoreCommands(); RegisterQueryCommands(); RegisterDumpCommands(); RegisterReplayCommands(); RegisterCaptureCommands(); RegisterDesktopCommands(); RegisterGlesCommands(); RegisterConvertCommands(); RegisterRelationCommands();
 }
 } // namespace gfx::cli

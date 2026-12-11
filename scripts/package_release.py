@@ -31,6 +31,7 @@ GLES_VALIDATOR_CAPABILITY = "apitrace.exe.capabilities.json"
 GLES_VALIDATOR_SHA256 = "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46"
 GLES_AGENT_CAPABILITY = GLES_AGENT + ".capabilities.json"
 WGL_WRAPPER = "lib/wrappers/opengl32.dll"
+WGL_CAPABILITY = WGL_WRAPPER + ".capabilities.json"
 WGL_FILES = ("tools/glretrace.exe", "tools/inject.exe", "tools/injectee_iat.dll", WGL_WRAPPER)
 WGL_LICENSES = ("LICENSE.txt", "LICENSE-brotli.txt", "LICENSE-devcon.rtf", "LICENSE-getopt.txt", "LICENSE-libpng.txt",
                 "LICENSE-snappy.txt", "LICENSE-zlib.txt", "LICENSE-zstd.txt")
@@ -99,7 +100,7 @@ def release_files(stage):
         tool_file = relative.parts[0] == "tools" and path.suffix.lower() in (".exe", ".dll", ".json", ".apk")
         sample_file = relative.parts[0] == "samples" and path.suffix.lower() in (".gfxr", ".md", ".spv")
         if not (relative.as_posix() in required or relative.parts[0] == "licenses" or tool_file or sample_file or
-                relative.as_posix() == WGL_WRAPPER or
+                relative.as_posix() in (WGL_WRAPPER, WGL_CAPABILITY) or
                 relative.as_posix() in ("dependencies.json", "tool-versions.json", "tools/android/gpu-counter-producer", "tools/android/gfxrecon-artifact-transport",
                     "tools/android/" + GLES_AGENT, "tools/android/" + GLES_AGENT_CAPABILITY, "tools/android/" + GLES_RETRACER) or
                 (len(relative.parts) == 1 and path.suffix.lower() == ".dll")):
@@ -114,9 +115,10 @@ def release_files(stage):
     return files
 
 
-def bundle_desktop_gl(stage, apitrace, retrace):
+def bundle_desktop_gl(stage, apitrace, retrace, wrapper=None):
     apitrace_root = apitrace.parent.parent
-    sources = (retrace, apitrace.parent / "inject.exe", apitrace.parent / "injectee_iat.dll", apitrace_root / WGL_WRAPPER)
+    wrapper = wrapper or apitrace_root / WGL_WRAPPER
+    sources = (retrace, apitrace.parent / "inject.exe", apitrace.parent / "injectee_iat.dll", wrapper)
     for source, target in zip(sources, WGL_FILES):
         if not source.is_file():
             raise ValueError(f"Missing desktop OpenGL tool {source}. Use the full apitrace 14.0 archive and the Inspector glretrace build.")
@@ -124,6 +126,12 @@ def bundle_desktop_gl(stage, apitrace, retrace):
         path = stage / target
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, path)
+    descriptor = Path(str(wrapper) + ".capabilities.json")
+    if descriptor.is_file():
+        capability = json.loads(descriptor.read_text(encoding="utf-8"))
+        if capability.get("desktop_gl_protocol") != 1 or capability.get("binary_sha256") != sha256(wrapper):
+            raise ValueError("Windows OpenGL wrapper capability/hash mismatch")
+        shutil.copy2(descriptor, stage / WGL_CAPABILITY)
     notices = stage / "licenses/apitrace-wgl"
     notices.mkdir()
     for name in WGL_LICENSES:
@@ -156,7 +164,12 @@ def bundle_tools(stage, config, runtimes):
                          directory / GLES_VALIDATOR_CAPABILITY)
             if config.get("glretrace"):
                 retrace = Path(config["glretrace"])
-                bundle_desktop_gl(stage, source, retrace)
+                wrapper = Path(config.get("desktop_gl_wrapper") or retrace.parent / "wrappers/opengl32.dll")
+                if not wrapper.is_file():
+                    raise ValueError("Build or configure the Inspector Windows session wrapper with build_apitrace_desktop.py")
+                bundle_desktop_gl(stage, source, retrace, wrapper)
+                if not (stage / WGL_CAPABILITY).is_file():
+                    raise ValueError("Missing Inspector Windows OpenGL wrapper capability descriptor")
                 versions["glretrace"] = "Inspector WGL retracer for apitrace 14.0; SHA-256: " + sha256(retrace)
             continue
         result = subprocess.run([str(source), "version" if key == "adb" else "--version"], capture_output=True,
@@ -442,6 +455,13 @@ def package_runtime(args):
             raise ValueError("Extracted app could not open its bundled capture with a clean PATH")
         with tempfile.TemporaryDirectory(prefix="cli-smoke-", dir=temporary) as settings:
             verify_cli(unpacked, settings)
+        fixture = build / "Release/gfxrecon_desktop_gl_fixture.exe"
+        if fixture.is_file() and (unpacked / WGL_CAPABILITY).is_file():
+            from verify_desktop_capture import verify
+            test_directory = temporary / "desktop"
+            test_directory.mkdir()
+            verify(unpacked / CLI, unpacked / "gfxrecon-gui.exe", unpacked / "samples/windows-triangle.gfxr",
+                   fixture, test_directory, environment)
         print("Extracted ZIP: gfxrecon-cli describe/doctor/usage smoke test passed", flush=True)
         # Tests are staged only in the extracted verification copy, never shipped.
         shutil.copy2(build / "Release/gfxrecon_gui_tests.exe", unpacked / "gfxrecon_gui_tests.exe")

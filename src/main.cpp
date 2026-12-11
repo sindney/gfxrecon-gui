@@ -163,8 +163,16 @@ int main(int argc, char** argv) {
     if (!ImGui::SFML::UpdateFontTexture()) LOGE("font") << "Could not upload the complete SFML font atlas";
 #endif
     const bool quitWhenReady = std::find(nativeArgs.begin(), nativeArgs.end(), "--quit-when-ready") != nativeArgs.end();
-    for (size_t i = 1; i + 1 < nativeArgs.size(); ++i)
-        if (nativeArgs[i] == "--open") app.Workspace().Open(nativeArgs[++i]);
+    bool startupOpen = false;
+    for (size_t i = 1; i < nativeArgs.size(); ++i) {
+        if (nativeArgs[i] != "--open") continue;
+        startupOpen = true;
+        if (i + 1 == nativeArgs.size() || nativeArgs[i + 1].empty() || nativeArgs[i + 1].rfind("--", 0) == 0)
+            app.Workspace().ReportProblem("Open capture", "--open requires a capture path.");
+        else
+            app.Workspace().Open(nativeArgs[++i]);
+        break;
+    }
     // Missing layout settings means first run: ask App to build
     // the default dock layout once the first frame begins.
     if (ImGui::GetIO().IniFilename) {
@@ -258,6 +266,7 @@ int main(int argc, char** argv) {
 #ifdef IMGUI_TEMPLATE_TESTS
     unsigned imguiErrorReports=0,idConflictFrames=0,openGlErrorFrames=0;
 #endif
+    bool startupOpenFailed = false;
     while (running) {
         ++frameCount;
         running = os::PumpEvents();
@@ -282,8 +291,11 @@ int main(int argc, char** argv) {
         imguiErrorReports+=static_cast<unsigned>(GImGui->ErrorCountCurrentFrame);
         if(GImGui->DebugDrawIdConflictsId!=0)++idConflictFrames;
 #endif
-        if (quitWhenReady && app.Workspace().CurrentCapture() && !app.Workspace().Busy())
-            running = false;
+        if (startupOpen && !app.Workspace().Busy()) {
+            startupOpenFailed = !app.Workspace().CurrentCapture();
+            if (quitWhenReady) running = false;
+            startupOpen = false;
+        }
 
 #ifdef IMGUI_TEMPLATE_TESTS
         if (runTests) {
@@ -304,7 +316,7 @@ int main(int argc, char** argv) {
     gfx::FlushRetiredTextures();
     LOGI("app") << "GFXReconstruct Inspector exiting";
 
-    int exitCode = 0;
+    int exitCode = startupOpenFailed ? 1 : 0;
 #ifdef IMGUI_TEMPLATE_TESTS
     if (runTests) {
         ImGuiTestEngine_TryAbortEngine(engine); // clears any Running status

@@ -33,10 +33,11 @@ int main(int argc, char** argv) {
     if (!words.empty()) words.erase(words.begin());
 #else
     std::signal(SIGINT, OnSignal); std::signal(SIGTERM, OnSignal);
+    std::signal(SIGPIPE, SIG_IGN);
     std::vector<std::string> words(argv + 1, argv + argc);
 #endif
     (void)argc; (void)argv;
-    // stdout carries exactly one JSON document; all logging goes to stderr.
+    // stdout carries command results; all logging goes to stderr.
     tpl::Log::Instance().SetConsoleStream(&std::cerr);
     tpl::Log::Instance().SetMinLevel(tpl::LogLevel::Warn);
     return gfx::cli::Main(words, std::cout, cancelled);

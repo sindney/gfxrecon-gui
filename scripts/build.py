@@ -46,10 +46,13 @@ def commands(args):
     else:
         configure.extend(["-A", "x64"])
     configure.append("-DIMGUI_TEMPLATE_OS_LAYER=" + args.os_layer)
+    targets = ["gfxrecon_gui", "gfxrecon_cli", "gfxrecon_gui_tests", "gfxrecon_core_tests"]
+    if args.os_layer == "SDL3":
+        targets.append("gfxrecon_desktop_gl_fixture")
     return [
         configure,
         ["cmake", "--build", str(args.build_dir), "--config", "Release", "--parallel", str(args.parallel),
-         "--target", "gfxrecon_gui", "gfxrecon_cli", "gfxrecon_gui_tests", "gfxrecon_core_tests"],
+         "--target", *targets],
         ["ctest", "--test-dir", str(args.build_dir), "-C", "Release", "--output-on-failure"],
     ]
 

@@ -10,6 +10,7 @@ struct LiveCaptureOptions {
     ProcessRequest process;
     std::string layerDirectory, infoTool;
     bool android = false;
+    bool desktopController = false;
     uint32_t frames = 3; // zero: record until StopCapture or End
 };
 struct LiveCaptureState {
@@ -18,7 +19,10 @@ struct LiveCaptureState {
     bool gameRunning = false;
     bool commandPending = false, endingSession = false;
     std::vector<std::filesystem::path> captures;
+    uint64_t firstFrame = 0, lastFrame = 0;
+    uint64_t launcherPid = 0;
 };
+void VerifyWindowsCaptureLayer(const std::filesystem::path& directory, bool desktopController);
 class LiveCaptureSession {
 public:
     LiveCaptureSession(LiveCaptureOptions options, const AdbConnection& device = {"",""});

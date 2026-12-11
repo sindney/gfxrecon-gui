@@ -5,6 +5,7 @@
 #include <optional>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -415,6 +416,18 @@ Json EndAndroidCapture(const AdbConnection& adb,const std::filesystem::path& dir
     state.ended=true;SaveAndroidSession(state);
     return {{"session",directory.u8string()},{"serial",state.serial},{"package",state.package},{"restored",true},{"captures",state.captures},{"game_running",running},{"game_closed",closeGame}};
 }
+void VerifyWindowsCaptureLayer(const std::filesystem::path& directory, bool desktopController) {
+    if (!std::filesystem::is_regular_file(directory / "VkLayer_gfxreconstruct.json"))
+        throw std::runtime_error("Configure the Vulkan capture layer directory");
+    std::ifstream input(directory / "capture-control.json");
+    if (!input) throw std::runtime_error("Build/configure the GfxReconGui host capture layer for on-demand control.");
+    const auto info = Json::parse(input);
+    if (info.value("gui_capture_protocol", 0) != 1 ||
+        (desktopController && info.value("desktop_capture_protocol", 0) != 1) ||
+        info.value("layer_sha256", std::string{}) != CachedSha256File(directory / "VkLayer_gfxreconstruct.dll"))
+        throw std::runtime_error("Capture-layer control capability does not match this controller; rebuild the host tools.");
+}
+
 struct LiveCaptureSession::Impl {
     LiveCaptureOptions options;
     std::atomic_bool abort{false};std::atomic_int command{0};
@@ -425,6 +438,7 @@ struct LiveCaptureSession::Impl {
     AndroidSessionState android;                       // Android: all session state lives in the shared stateless functions
     std::string activeFile,partial;size_t logOffset=0; // Windows layer-log cursor
     bool recording=false,ending=false,closeOnEnd=false,prepared=false,launched=false,armed=false;
+    uint64_t firstFrame = 0, lastFrame = 0;
     std::chrono::steady_clock::time_point lastTrigger{},lastRecord{},stopDeadline{};
     explicit Impl(LiveCaptureOptions o,const AdbConnection& device):options(std::move(o)),adb{device.executable,device.serial,&abort,device.transport}{worker=std::thread([this]{Run();});}
     ~Impl(){abort=true;if(worker.joinable())worker.join();}
@@ -458,10 +472,7 @@ struct LiveCaptureSession::Impl {
         {std::lock_guard<std::mutex> lock(mutex);state.gameRunning=alive;}return alive;
     }
     void PrepareWindows(){
-        if(!std::filesystem::is_regular_file(std::filesystem::u8path(options.layerDirectory)/"VkLayer_gfxreconstruct.json"))throw std::runtime_error("Configure the Vulkan capture layer directory");
-        const auto capability=std::filesystem::u8path(options.layerDirectory)/"capture-control.json";
-        if(!std::filesystem::is_regular_file(capability))throw std::runtime_error("Build/configure the GfxReconGui host capture layer for on-demand control.");
-        {std::ifstream in(capability);const auto info=Json::parse(in);if(info.value("gui_capture_protocol",0)!=1||info.value("layer_sha256",std::string{})!=Sha256File(std::filesystem::u8path(options.layerDirectory)/"VkLayer_gfxreconstruct.dll"))throw std::runtime_error("Capture-layer control capability does not match its binary; rebuild the host tools.");}
+        VerifyWindowsCaptureLayer(std::filesystem::u8path(options.layerDirectory), options.desktopController);
         auto request=options.process;request.stdoutFile=options.capture.output/"game.log";
         const auto inheritedPath=std::getenv("VK_LAYER_PATH"),inheritedLayers=std::getenv("VK_INSTANCE_LAYERS");
         request.environment["VK_LAYER_PATH"]=options.layerDirectory+(inheritedPath&&*inheritedPath?std::string(";")+inheritedPath:"");
@@ -471,9 +482,15 @@ struct LiveCaptureSession::Impl {
         request.environment["GFXRECON_CAPTURE_TRIGGER_BOUNDARY"]="frames";
         request.environment["GFXRECON_CAPTURE_TRIGGER_FRAMES"]=options.frames?std::to_string(options.frames):"";
         request.environment["GFXRECON_CAPTURE_FILE_TIMESTAMP"]="true";request.environment["GFXRECON_QUIT_AFTER_CAPTURE_FRAMES"]="false";
+        request.environment["GFXRECON_GUI_DESKTOP_CONTROLLER"] = options.desktopController ? "1" : "";
+        if (options.desktopController) {
+            request.capturePulse = true;
+            request.environment["GFXRECON_CAPTURE_USE_ASSET_FILE"] = "false";
+        }
         request.environment["GFXRECON_LOG_FILE"]=(options.capture.output/"layer.log").u8string();
         request.environment["GFXRECON_LOG_FILE_FLUSH_AFTER_WRITE"]="true";request.environment["GFXRECON_LOG_LEVEL"]="info";
         game=std::make_unique<GameProcess>(request);prepared=launched=true;
+        { std::lock_guard<std::mutex> lock(mutex); state.launcherPid = game->Pid(); }
     }
     // New complete layer-log lines since the last call.
     std::vector<std::string> NewLines(){
@@ -482,9 +499,18 @@ struct LiveCaptureSession::Impl {
             for(const auto& line:ReadAndroidLogLines(adb,android)){lines.push_back(line.text);AdvanceAndroidLog(android,line.end,false);}
             return lines;
         }
-        const auto log=Text(options.capture.output/"layer.log");
-        if(log.size()<logOffset)throw std::runtime_error("Capture log was replaced unexpectedly");partial+=log.substr(logOffset);logOffset=log.size();
+        std::ifstream log(options.capture.output / "layer.log", std::ios::binary | std::ios::ate);
+        if (!log) return lines;
+        const auto end = log.tellg();
+        if (end < 0 || static_cast<uint64_t>(end) < logOffset)
+            throw std::runtime_error("Capture log was replaced unexpectedly");
+        log.seekg(logOffset);
+        std::string chunk(static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(end) - logOffset, 1024 * 1024)), '\0');
+        log.read(chunk.data(), chunk.size());
+        partial.append(chunk.data(), static_cast<size_t>(log.gcount()));
+        logOffset += static_cast<size_t>(log.gcount());
         size_t newline;while((newline=partial.find('\n'))!=std::string::npos){lines.push_back(Trim(partial.substr(0,newline)));partial.erase(0,newline+1);}
+        if (partial.size() > 1024 * 1024) throw std::runtime_error("Capture log line exceeds 1 MiB");
         return lines;
     }
     void Trigger(bool enabled){
@@ -505,7 +531,12 @@ struct LiveCaptureSession::Impl {
         std::filesystem::rename(pending,target);
         if(std::filesystem::file_size(target)<=16)throw std::runtime_error("Capture output is empty");
         AtomicJson(directory/("capture-"+std::to_string(number)+".json"),Json{{"owner","gfxrecon_gui"},{"complete",true},{"file",target.filename().u8string()},{"sha256",Sha256File(target)},{"frames",options.frames},{"serial",adb.serial}});
-        {std::lock_guard<std::mutex> lock(mutex);state.captures.push_back(target);}
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state.firstFrame = firstFrame;
+            state.lastFrame = lastFrame;
+            state.captures.push_back(target);
+        }
     }
     void CloseGame(){if(options.android)adb.Stop(options.capture.package);else if(game)game->Stop();{std::lock_guard<std::mutex> lock(mutex);state.gameRunning=false;}}
     void Restore(){
@@ -538,14 +569,16 @@ struct LiveCaptureSession::Impl {
                     if(command.load()>=3){const int action=command.exchange(0);ending=true;closeOnEnd=action==4;break;}
                     if(!Alive())throw std::runtime_error("Game exited before the capture layer became ready");if(std::chrono::steady_clock::now()>readyDeadline)throw std::runtime_error("Capture layer did not initialize; check Vulkan/layer compatibility");std::this_thread::sleep_for(std::chrono::milliseconds(100));}
                 if(abort)throw std::runtime_error("Capture session cancelled while launching");
-                if(Text(options.capture.output/"layer.log").find(kRecordingStart)!=std::string::npos){CloseGame();throw std::runtime_error("Conflicting layer settings started capture at launch. The launched app was closed; remove those settings before arming again.");}
+                if(Text(options.capture.output/"layer.log").find(kRecordingStart)!=std::string::npos)
+                    throw std::runtime_error("Conflicting layer settings started capture at launch. Remove those settings before arming again.");
             }
             Alive();if(ending)FinishSession();else{armed=true;Phase(LivePhase::Armed,"Armed. Play the game, then trigger capture." );}
             while(!abort){
                 const int action=command.exchange(0);const auto phase=Snapshot().phase;
                 if(phase==LivePhase::Ended){if(action==3||action==4){closeOnEnd=action==4;FinishSession();}std::this_thread::sleep_for(std::chrono::milliseconds(100));continue;}
                 if(action==1&&phase==LivePhase::Armed){
-                    while(!abort&&std::chrono::steady_clock::now()-lastTrigger<std::chrono::milliseconds(1100))std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    while(!options.desktopController&&!abort&&std::chrono::steady_clock::now()-lastTrigger<std::chrono::milliseconds(1100))std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    firstFrame = lastFrame = 0;
                     Trigger(true);lastTrigger=std::chrono::steady_clock::now();Phase(LivePhase::Triggering,"Capture requested; waiting for the game's next frame");
                 }
                 if(action==2||action==3||action==4){
@@ -559,6 +592,12 @@ struct LiveCaptureSession::Impl {
                 }
                 const auto lines=NewLines();if(options.android&&!lines.empty())SaveAndroidSession(android);
                 for(const auto& line:lines){
+                    constexpr std::string_view startFrame = "GfxReconGui recording first frame ";
+                    constexpr std::string_view endFrame = "GfxReconGui recording ended before frame ";
+                    if (const auto at = line.find(startFrame); at != std::string::npos)
+                        firstFrame = std::stoull(line.substr(at + startFrame.size()));
+                    if (const auto at = line.find(endFrame); at != std::string::npos)
+                        lastFrame = std::stoull(line.substr(at + endFrame.size())) - 1;
                     const auto at=line.find(kRecordingStart);
                     if(at!=std::string::npos){activeFile=line.substr(at+kRecordingStart.size());recording=true;lastRecord=std::chrono::steady_clock::now();if(stopDeadline!=std::chrono::steady_clock::time_point{})stopDeadline=lastRecord+std::chrono::seconds(30);Phase(LivePhase::Recording,"Recording "+std::string(options.frames?std::to_string(options.frames)+" frames":"manually until finished"));}
                     if(line.find(kRecordingDone)!=std::string::npos&&recording){
@@ -586,7 +625,7 @@ struct LiveCaptureSession::Impl {
             std::string detail=error.what();
             if(options.android){prepared=android.prepared;launched=android.launched;}
             if(game)game->SetCaptureEnabled(false);
-            if(!abort&&!armed&&launched)try{CloseGame();}catch(...){}
+            if(!abort&&!armed&&launched&&!options.desktopController)try{CloseGame();}catch(...){}
             if(options.android&&prepared){try{SetAndroidTrigger(adb,android,false,true);Restore();}catch(const std::exception& restore){detail+="\nRecovery pending: "+std::string(restore.what());}}
             Phase(LivePhase::Failed,detail);
             while(!abort){const auto action=command.exchange(0);if(action==3||action==4){try{closeOnEnd=action==4;FinishSession();}catch(const std::exception& e){Phase(LivePhase::Failed,e.what());}}std::this_thread::sleep_for(std::chrono::milliseconds(100));}

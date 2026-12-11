@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "")
 endif()
 
-project(gfxrecon_gui VERSION 0.1.2 LANGUAGES C CXX)
+project(gfxrecon_gui VERSION 0.1.3 LANGUAGES C CXX)
 if(WIN32)
     enable_language(RC)
     configure_file(cmake/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
@@ -382,6 +382,7 @@ target_link_libraries(gfxrecon_gui_tests PRIVATE imgui_te ${TEST_APP_LIBS})
 target_compile_definitions(gfxrecon_gui_tests PRIVATE ${OSLAYER_DEFINE} IMGUI_TEMPLATE_TESTS IMGUI_ENABLE_TEST_ENGINE)
 
 foreach(_t gfxrecon_gui gfxrecon_gui_tests)
+    target_compile_definitions(${_t} PRIVATE GFXRECON_GUI_VERSION="${PROJECT_VERSION}")
     if(WIN32)
         target_sources(${_t} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
         target_link_libraries(${_t} PRIVATE dwmapi)
@@ -424,6 +425,10 @@ if(APPLE)
 endif()
 
 enable_testing()
+if(TARGET SDL3::SDL3 AND (WIN32 OR APPLE))
+    add_executable(gfxrecon_desktop_gl_fixture EXCLUDE_FROM_ALL src/tests/desktop_gl_fixture.cpp)
+    target_link_libraries(gfxrecon_desktop_gl_fixture PRIVATE gfxrecon_core SDL3::SDL3 OpenGL::GL)
+endif()
 # Agent CLI: console executable over the shared core (same tools, caches and sessions as the GUI).
 set(CLI_SOURCES
     src/cli/cli.cpp
@@ -433,6 +438,7 @@ set(CLI_SOURCES
     src/cli/commands_dump.cpp
     src/cli/commands_replay.cpp
     src/cli/commands_capture.cpp
+    src/cli/commands_desktop.cpp
     src/cli/commands_gles.cpp
     src/cli/commands_convert.cpp
 )

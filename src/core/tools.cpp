@@ -79,6 +79,7 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
     tools["gles_index"] = std::filesystem::is_regular_file(bundled/("gfx-gles-window-index"+suffix))?(bundled/("gfx-gles-window-index"+suffix)).u8string():"";
     const auto apitrace = bundled / ("apitrace" + suffix);
     tools["apitrace"] = std::filesystem::is_regular_file(apitrace) ? apitrace.u8string() : FindExecutablePath("apitrace");
+    tools["desktop_gl_wrapper"] = "";
     auto localConfig = std::filesystem::current_path() / "local-tools.json";
     if (!std::filesystem::is_regular_file(localConfig)) {
         auto parent = dir;
@@ -110,7 +111,8 @@ std::map<std::string, bool> ToolAvailability(const ToolMap& tools) {
         const auto file = std::filesystem::u8path(path);
         if (name == "validation_layer") { ready[name] = std::filesystem::is_regular_file(file / "VkLayer_khronos_validation.json"); continue; }
         ready[name] = !path.empty() && (name == "layer" ? std::filesystem::is_regular_file(file / "VkLayer_gfxreconstruct.json") :
-            name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" || name == "gles_retrace" ? std::filesystem::is_regular_file(file) : !FindExecutablePath(path).empty());
+            name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" ||
+            name == "gles_retrace" || name == "desktop_gl_wrapper" ? std::filesystem::is_regular_file(file) : !FindExecutablePath(path).empty());
     }
     return ready;
 }
@@ -119,7 +121,7 @@ std::map<std::string, std::string> ProbeToolVersions(const ToolMap& tools, std::
     std::map<std::string, std::string> versions;
     for (const auto& [name, path] : tools) {
         if (cancel && cancel->load()) break;
-        if (name == "layer" || name == "validation_layer" || name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" || name == "gles_retrace") {
+        if (name == "layer" || name == "validation_layer" || name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" || name == "gles_retrace" || name == "desktop_gl_wrapper") {
             ready[name] = std::filesystem::is_regular_file(std::filesystem::u8path(path) / (name == "layer" ? "VkLayer_gfxreconstruct.json" : ""));
             if (name == "validation_layer") ready[name] = std::filesystem::is_regular_file(std::filesystem::u8path(path) / "VkLayer_khronos_validation.json");
             else if (name != "layer") ready[name] = std::filesystem::is_regular_file(std::filesystem::u8path(path));

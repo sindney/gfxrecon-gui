@@ -156,7 +156,7 @@ struct GameProcess::Impl { Handle process, job, captureEvent; };
 GameProcess::GameProcess(const ProcessRequest& r) : impl_(std::make_unique<Impl>()) {
     std::wstring command=Quote(Wide(r.executable));for(const auto& a:r.arguments)command+=L" "+Quote(Wide(a));
     const auto eventName="Local\\GfxReconGuiCapture_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    impl_->captureEvent.value=CreateEventW(nullptr,TRUE,FALSE,Wide(eventName).c_str());if(!impl_->captureEvent.value||GetLastError()==ERROR_ALREADY_EXISTS)Fail("Create private capture event");
+    impl_->captureEvent.value=CreateEventW(nullptr,!r.capturePulse,FALSE,Wide(eventName).c_str());if(!impl_->captureEvent.value||GetLastError()==ERROR_ALREADY_EXISTS)Fail("Create private capture event");
     auto values=r.environment;values["GFXRECON_GUI_CONTROL_EVENT"]=eventName;
     auto env=Environment(values);const auto exe=Wide(r.executable),cwd=Wide(r.workingDirectory);
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
@@ -179,8 +179,9 @@ GameProcess::GameProcess(const ProcessRequest& r) : impl_(std::make_unique<Impl>
     if(ResumeThread(info.hThread)==DWORD(-1)){TerminateJobObject(impl_->job.value,1);Fail("Start game");}
 }
 GameProcess::~GameProcess()=default;
+uint64_t GameProcess::Pid() const { return GetProcessId(impl_->process.value); }
 bool GameProcess::Running()const{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};return QueryInformationJobObject(impl_->job.value,JobObjectBasicAccountingInformation,&info,sizeof(info),nullptr)&&info.ActiveProcesses>0;}
-void GameProcess::Stop(){TerminateJobObject(impl_->job.value,0);}
+void GameProcess::Stop(){if(!TerminateJobObject(impl_->job.value,0)&&Running())Fail("Stop game");}
 void GameProcess::SetCaptureEnabled(bool enabled){if(enabled)SetEvent(impl_->captureEvent.value);else ResetEvent(impl_->captureEvent.value);}
 
 ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel) {
@@ -313,12 +314,6 @@ extern char** environ;
 #endif
 
 namespace gfx {
-struct GameProcess::Impl {};
-GameProcess::GameProcess(const ProcessRequest&) { throw std::runtime_error("Game launching is currently supported on Windows"); }
-GameProcess::~GameProcess()=default;
-bool GameProcess::Running() const { return false; }
-void GameProcess::Stop() {}
-void GameProcess::SetCaptureEnabled(bool) { throw std::runtime_error("Windows capture control is unavailable"); }
 std::string FindExecutablePath(const std::string& name) {
     if (name.empty() || name.find('\0') != std::string::npos) return {};
     const auto executable = [](const std::filesystem::path& file) {
@@ -368,18 +363,26 @@ std::vector<std::string> SplitProcessArguments(const std::string& arguments) {
     if (started) result.push_back(std::move(word));
     return result;
 }
-ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel) {
+namespace {
+struct SpawnData {
+    std::string executable;
+    std::vector<std::string> words, environment;
+};
+std::vector<char*> SpawnPointers(std::vector<std::string>& strings) {
+    std::vector<char*> pointers;
+    for (auto& value : strings) pointers.push_back(value.data());
+    pointers.push_back(nullptr);
+    return pointers;
+}
+SpawnData PrepareSpawn(const ProcessRequest& r) {
     if (r.executable.empty()) throw std::runtime_error("No executable configured");
     const auto validate = [](const std::string& value) {
         if (value.find('\0') != std::string::npos) throw std::runtime_error("NUL in process request");
     };
     validate(r.executable); validate(r.workingDirectory);
     for (const auto& argument : r.arguments) validate(argument);
-    ProcessResult result;
-    if (cancel && cancel->load()) { result.cancelled = true; return result; }
     const auto executable = FindExecutablePath(r.executable);
     if (executable.empty()) throw std::runtime_error("Cannot find executable " + r.executable);
-
     std::map<std::string, std::string> environment;
 #ifdef __APPLE__
     auto inherited = *_NSGetEnviron();
@@ -399,47 +402,89 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     std::vector<std::string> words{r.executable}, entries;
     words.insert(words.end(), r.arguments.begin(), r.arguments.end());
     for (const auto& [key, value] : environment) entries.push_back(key + "=" + value);
-    const auto pointers = [](std::vector<std::string>& strings) {
-        std::vector<char*> out;
-        for (auto& value : strings) out.push_back(value.data());
-        out.push_back(nullptr); return out;
-    };
-    auto argv = pointers(words), env = pointers(entries);
-    const auto check = [](int error) {
-        if (error) throw std::runtime_error(std::string("Process setup failed: ") + std::strerror(error));
-    };
+    return {executable, std::move(words), std::move(entries)};
+}
+
+void CheckSpawn(int error) {
+    if (error) throw std::runtime_error(std::string("Process setup failed: ") + std::strerror(error));
+}
+
+struct SpawnActions {
+    posix_spawn_file_actions_t value;
+    SpawnActions() { CheckSpawn(posix_spawn_file_actions_init(&value)); }
+    ~SpawnActions() { posix_spawn_file_actions_destroy(&value); }
+};
+struct SpawnAttributes {
+    posix_spawnattr_t value;
+    SpawnAttributes() { CheckSpawn(posix_spawnattr_init(&value)); }
+    ~SpawnAttributes() { posix_spawnattr_destroy(&value); }
+};
+}
+
+struct GameProcess::Impl { pid_t pid = -1; mutable bool running = true; };
+GameProcess::GameProcess(const ProcessRequest& request) : impl_(std::make_unique<Impl>()) {
+    auto child = PrepareSpawn(request);
+    auto argv = SpawnPointers(child.words), env = SpawnPointers(child.environment);
+    SpawnActions actions;
+    SpawnAttributes attributes;
+    CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
+    CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDOUT_FILENO, request.stdoutFile.c_str(),
+                                               O_WRONLY | O_CREAT | O_TRUNC, 0666));
+    CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, STDOUT_FILENO, STDERR_FILENO));
+    if (!request.workingDirectory.empty())
+        CheckSpawn(posix_spawn_file_actions_addchdir_np(&actions.value, request.workingDirectory.c_str()));
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    CheckSpawn(posix_spawnattr_setsigdefault(&attributes.value, &defaults));
+    CheckSpawn(posix_spawnattr_setflags(&attributes.value, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF));
+    CheckSpawn(posix_spawnattr_setpgroup(&attributes.value, 0));
+    CheckSpawn(posix_spawn(&impl_->pid, child.executable.c_str(), &actions.value, &attributes.value, argv.data(), env.data()));
+}
+GameProcess::~GameProcess() { Running(); }
+uint64_t GameProcess::Pid() const { return impl_->pid; }
+bool GameProcess::Running() const {
+    if (impl_->running) {
+        int status = 0;
+        const auto waited = waitpid(impl_->pid, &status, WNOHANG);
+        if (waited == impl_->pid || (waited < 0 && errno == ECHILD)) impl_->running = false;
+    }
+    return impl_->running;
+}
+void GameProcess::Stop() {
+    if (Running() && kill(-impl_->pid, SIGKILL) < 0 && errno != ESRCH) CheckSpawn(errno);
+}
+void GameProcess::SetCaptureEnabled(bool) { throw std::runtime_error("Windows capture control is unavailable"); }
+
+ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel) {
+    ProcessResult result;
+    if (cancel && cancel->load()) { result.cancelled = true; return result; }
+    auto spawn = PrepareSpawn(r);
+    auto argv = SpawnPointers(spawn.words), env = SpawnPointers(spawn.environment);
     struct Pipe {
         int read = -1, write = -1;
         ~Pipe() { if (read >= 0) close(read); if (write >= 0) close(write); }
     } pipe;
     int descriptors[2];
-    if (::pipe(descriptors) != 0) check(errno);
+    if (::pipe(descriptors) != 0) CheckSpawn(errno);
     pipe.read = descriptors[0]; pipe.write = descriptors[1];
-    if (fcntl(pipe.read, F_SETFD, FD_CLOEXEC) == -1 || fcntl(pipe.write, F_SETFD, FD_CLOEXEC) == -1) check(errno);
+    if (fcntl(pipe.read, F_SETFD, FD_CLOEXEC) == -1 || fcntl(pipe.write, F_SETFD, FD_CLOEXEC) == -1) CheckSpawn(errno);
     const auto flags = fcntl(pipe.read, F_GETFL);
-    if (flags == -1 || fcntl(pipe.read, F_SETFL, flags | O_NONBLOCK) == -1) check(errno);
-    struct Actions {
-        posix_spawn_file_actions_t value;
-        Actions() { if (posix_spawn_file_actions_init(&value)) throw std::runtime_error("Cannot initialize process actions"); }
-        ~Actions() { posix_spawn_file_actions_destroy(&value); }
-    } actions;
-    struct Attributes {
-        posix_spawnattr_t value;
-        Attributes() { if (posix_spawnattr_init(&value)) throw std::runtime_error("Cannot initialize process attributes"); }
-        ~Attributes() { posix_spawnattr_destroy(&value); }
-    } attributes;
-    check(posix_spawn_file_actions_addopen(&actions.value, STDIN_FILENO,
+    if (flags == -1 || fcntl(pipe.read, F_SETFL, flags | O_NONBLOCK) == -1) CheckSpawn(errno);
+    SpawnActions actions;
+    SpawnAttributes attributes;
+    CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDIN_FILENO,
         r.stdinFile.empty() ? "/dev/null" : r.stdinFile.c_str(), O_RDONLY, 0));
-    if (r.stdoutFile.empty()) check(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDOUT_FILENO));
-    else check(posix_spawn_file_actions_addopen(&actions.value, STDOUT_FILENO, r.stdoutFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666));
-    check(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDERR_FILENO));
-    check(posix_spawn_file_actions_addclose(&actions.value, pipe.read));
-    check(posix_spawn_file_actions_addclose(&actions.value, pipe.write));
-    if (!r.workingDirectory.empty()) check(posix_spawn_file_actions_addchdir_np(&actions.value, r.workingDirectory.c_str()));
-    check(posix_spawnattr_setflags(&attributes.value, POSIX_SPAWN_SETPGROUP));
-    check(posix_spawnattr_setpgroup(&attributes.value, 0));
+    if (r.stdoutFile.empty()) CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDOUT_FILENO));
+    else CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDOUT_FILENO, r.stdoutFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666));
+    CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDERR_FILENO));
+    CheckSpawn(posix_spawn_file_actions_addclose(&actions.value, pipe.read));
+    CheckSpawn(posix_spawn_file_actions_addclose(&actions.value, pipe.write));
+    if (!r.workingDirectory.empty()) CheckSpawn(posix_spawn_file_actions_addchdir_np(&actions.value, r.workingDirectory.c_str()));
+    CheckSpawn(posix_spawnattr_setflags(&attributes.value, POSIX_SPAWN_SETPGROUP));
+    CheckSpawn(posix_spawnattr_setpgroup(&attributes.value, 0));
     pid_t pid;
-    check(posix_spawn(&pid, executable.c_str(), &actions.value, &attributes.value, argv.data(), env.data()));
+    CheckSpawn(posix_spawn(&pid, spawn.executable.c_str(), &actions.value, &attributes.value, argv.data(), env.data()));
     close(pipe.write); pipe.write = -1;
     struct Child {
         pid_t pid;
@@ -461,7 +506,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
             } else {
                 if (count == 0) eof = true;
                 else if (errno == EINTR) continue;
-                else if (errno != EAGAIN && errno != EWOULDBLOCK) check(errno);
+                else if (errno != EAGAIN && errno != EWOULDBLOCK) CheckSpawn(errno);
                 break;
             }
         }
@@ -469,7 +514,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
         if (!exited) {
             const auto waited = waitpid(pid, &status, WNOHANG);
             if (waited == pid) { exited = true; exitedAt = now; child.pid = -1; }
-            else if (waited < 0 && errno != EINTR) check(errno);
+            else if (waited < 0 && errno != EINTR) CheckSpawn(errno);
         }
         if (!exited && !terminated) {
             result.cancelled = cancel && cancel->load();

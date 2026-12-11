@@ -101,7 +101,7 @@ bool App::Draw() {
 
     DrawSettings();
 
-    AboutInfo about{"GFXReconstruct Inspector", "0.1.0", lastOpenedFile_};
+    AboutInfo about{"GFXReconstruct Inspector", GFXRECON_GUI_VERSION, lastOpenedFile_};
     ShowAboutModal(about);
 
     return !quitRequested_;

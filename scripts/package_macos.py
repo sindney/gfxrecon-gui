@@ -140,6 +140,8 @@ def verify_extracted(directory, scratch, build):
             raise ValueError("Packaged apitrace is not resolved from the app bundle")
         run([bundled / "apitrace", "version"], cwd=scratch, env=environment)
         run([bundled / "glretrace", "--version"], cwd=scratch, env=environment)
+        if not invoke(["doctor", "desktop"])["apis"]["opengl"]["available"]:
+            raise ValueError("Packaged desktop OpenGL session wrapper is unavailable")
     for key, name in GLES_REPLAY_TOOLS.items():
         if key in manifest.get("gles_replay_tools", []):
             if not tools[key]["available"] or Path(tools[key]["path"]).resolve() != (bundled / name).resolve():
@@ -194,11 +196,20 @@ def verify_extracted(directory, scratch, build):
     # Check Launch Services/Finder-style launch as well as direct executable launch.
     run(["/usr/bin/open", "-n", "-W", directory / APP, "--args", "--settings-dir", settings,
          "--quit-after", "60"], cwd=scratch, env=environment)
+    fixture = build / "gfxrecon_desktop_gl_fixture"
+    desktop_tested = manifest.get("desktop_opengl_included") and fixture.is_file()
+    if desktop_tested:
+        from verify_desktop_capture import verify
+        test_directory = scratch / "desktop"
+        test_directory.mkdir()
+        verify(cli, directory / APP / "Contents/MacOS/gfxrecon-gui", samples / "indexed-cube.gfxr",
+               fixture, test_directory, environment)
     verify_manifest(directory)  # launching GUI/CLI must not modify the signed app or distribution
     (build / "packaged-macos-workflow.log").write_text("\n".join(logs))
     return {"architecture": manifest["platform"], "hashes_and_signature": "passed", "icon": "passed",
             "clean_path_tools": "passed", "astc_roundtrip": "passed", "samples_decoded": len(packaged_samples), "shader_roundtrip": "passed",
             "desktop_opengl_tools": "passed" if manifest.get("desktop_opengl_included") else "not bundled",
+            "desktop_capture_session": "passed" if desktop_tested else "fixture or wrapper unavailable",
             "gui_sample_and_launch_services": "passed", "package_unchanged_after_launch": True,
             "local_frame_and_full_draw_replays": 6 if runtime else "skipped; no explicit Vulkan loader configured",
             "device_access": "disabled", "vulkan_runtime": "external; local replay requires SDK environment"}
@@ -264,6 +275,9 @@ def package_runtime(args):
             wrapper_source = directory / OPENGL_WRAPPER
             if not wrapper_source.is_file():
                 wrapper_source = directory.parent / "lib" / OPENGL_WRAPPER
+            capability = json.loads(Path(str(wrapper_source) + ".capabilities.json").read_text(encoding="utf-8"))
+            if capability.get("desktop_gl_protocol") != 1 or capability.get("binary_sha256") != sha256(wrapper_source):
+                raise ValueError("Rebuild the Inspector macOS OpenGL session wrapper before packaging")
             for name, source in zip(OPENGL_TOOLS, (apitrace, directory / "glretrace", wrapper_source)):
                 if not source.is_file():
                     raise ValueError(f"Missing macOS OpenGL tool {name}. Build it with scripts/build_apitrace_macos.py.")
@@ -301,6 +315,9 @@ def package_runtime(args):
         for binary in binaries:
             require_native(binary, architecture)
             run(["/usr/bin/codesign", "--force", "--sign", "-", binary])
+        if config.get("apitrace"):
+            from desktop_gl_capture import write_capability as write_gl_capability
+            write_gl_capability(tools / OPENGL_WRAPPER)
         for key, capability in gles_descriptors.items():
             target = tools / GLES_REPLAY_TOOLS[key]
             capability["binary_sha256"] = sha256(target)

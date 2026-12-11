@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from build_gles_agent import APITRACE_SOURCE, ROOT, prepare_source, run
+from desktop_gl_capture import enable_capture, write_capability
 
 
 def enable_inspection(source: Path) -> None:
@@ -23,6 +24,7 @@ def build_windows(work: Path) -> Path:
     work = work.resolve()
     source = prepare_source(APITRACE_SOURCE, work, capture=False)
     enable_inspection(source)
+    enable_capture(source)
     directory = work / "build"
     run([
         "cmake", "-S", source, "-B", directory, "-G", "Ninja",
@@ -33,7 +35,12 @@ def build_windows(work: Path) -> Path:
         "-DGFXRECON_JSON_INCLUDE_DIR=" + str(ROOT / "thirdparty/json/include"),
         "-DPython3_EXECUTABLE=" + sys.executable,
     ])
-    run(["cmake", "--build", directory, "--target", "glretrace"])
+    run(["cmake", "--build", directory, "--target", "glretrace", "wgltrace"])
+    wrapper = directory / "wrappers/opengl32.dll"
+    if not wrapper.is_file():
+        wrapper.parent.mkdir(exist_ok=True)
+        shutil.copy2(directory / "opengl32.dll", wrapper)
+    write_capability(wrapper)
     return directory / "glretrace.exe"
 
 

@@ -53,7 +53,7 @@ CaptureSaveResult SaveCaptureFile(const std::filesystem::path& input, std::files
             std::ifstream inputMetadata(metadata);auto manifest=Json::parse(inputMetadata);
             if(manifest.at("trace").value("sha256",std::string{})!=hash ||
                manifest.at("trace").value("bytes",uint64_t{0})!=std::filesystem::file_size(source))
-                throw std::runtime_error("GLES manifest does not match the saved trace");
+                throw std::runtime_error("Capture manifest does not match the saved trace");
             const auto assets=std::filesystem::u8path(destination.u8string()+".assets")/hash;
             std::filesystem::create_directories(assets);
             // Trace blobs are embedded in .trace. Preserve capture evidence and

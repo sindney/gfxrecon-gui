@@ -1,0 +1,56 @@
+name: Windows desktop release
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build Windows x64 application
+        run: |
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel 4 --target gfxrecon_gui gfxrecon_cli gfxrecon_core_tests gfxrecon_desktop_gl_fixture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release -R '^(core|rdc_conversion)$' --output-on-failure
+      - name: Build Windows Vulkan capture layer
+        run: |
+          cmake -S thirdparty/gfxreconstruct -B build-tools/desktop-vulkan -A x64 -DD3D12_SUPPORT=OFF -DGFXRECON_ENABLE_OPENXR=OFF -DGFXRECON_TOCPP_SUPPORT=OFF -DGFXRECON_INCLUDE_TEST_APPS=OFF -DBUILD_WERROR=OFF "-DCMAKE_PROJECT_GFXReconstruct_INCLUDE=$pwd/cmake/backend_gui.cmake"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-tools/desktop-vulkan --config Release --parallel 4 --target VkLayer_gfxreconstruct_json
+      - name: Build WGL wrapper and retracer
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          python scripts/build_apitrace_desktop.py
+      - name: Verify and package Windows x64
+        run: |
+          $releaseRoot = "$env:RUNNER_TEMP\gr"
+          mkdir $releaseRoot | Out-Null
+          curl.exe -fsSL --retry 3 -o "$releaseRoot\base.zip" "https://github.com/sindney/gfxrecon-gui/releases/download/v0.1.2/gfxrecon-gui-windows-x64.zip"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $chrome = Get-ChildItem 'C:\Program Files\Google\Chrome\Application' -Directory |
+            Where-Object { Test-Path "$($_.FullName)\vk_swiftshader_icd.json" } | Select-Object -First 1
+          if (-not $chrome) { throw 'Chrome SwiftShader Vulkan driver unavailable on the Windows runner' }
+          $env:GFXRECON_TEST_VULKAN_DIR = $chrome.FullName
+          $env:VK_DRIVER_FILES = "$($chrome.FullName)\vk_swiftshader_icd.json"
+          $env:VK_ICD_FILENAMES = $env:VK_DRIVER_FILES
+          python scripts/package_windows_update.py --base "$releaseRoot\base.zip" --build build --apitrace-build build-tools/apitrace-windows/build --layer build-tools/desktop-vulkan/layer/Release --out "$releaseRoot\dist" --verify-vulkan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gfxrecon-gui-windows-x64
+          path: ${{ runner.temp }}/gr/dist/gfxrecon-gui-windows-x64.zip*
+          if-no-files-found: error

@@ -595,7 +595,7 @@ void Workspace::Open(const std::string& path) {
         captureLaunchPending_=captureResumeLaunch_=false;
         pendingOpen_ = path; deferredJob_.reset(); cancel_ = true; pendingFrame_ = 0; thumbnailQueue_.clear(); return;
     }
-    auto file = std::filesystem::u8path(path);
+    auto file = std::filesystem::absolute(std::filesystem::u8path(path));
     auto tools = tools_;
     const bool deferReplay = CaptureSessionActive();
     Start("Opening " + file.filename().u8string(), [this, file, tools, deferReplay] {

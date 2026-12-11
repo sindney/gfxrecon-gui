@@ -1,4 +1,10 @@
-// GfxReconGui protocol 1: per-launched-process, read-only manual-reset event.
+// GfxReconGui protocol 1: manual GUI control and single-pulse desktop triggers.
+static bool GuiDesktopCapturePulse()
+{
+    static const bool pulse = util::platform::GetEnv("GFXRECON_GUI_DESKTOP_CONTROLLER") == "1";
+    return pulse;
+}
+
 static bool UpdateGuiCaptureEvent()
 {
 #if defined(_WIN32)
