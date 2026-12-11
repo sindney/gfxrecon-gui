@@ -125,7 +125,10 @@ GlesReplayResult ComposeDiagnostic(const GlesReplayResult& baseline, GlesReplayR
         const uint8_t color[]{r,g,b};for(int channel=0;channel<3;++channel){const auto base=range.MapColor(original.rgba[at+channel],encoding,true);composite.rgba[at+channel]=uint8_t((unsigned(base)*(255-alpha)+unsigned(color[channel])*alpha+127)/255);}composite.rgba[at+3]=255;
     }
     auto publish=[&](const std::filesystem::path& path,const Image& image){
-        const auto temporary=path.parent_path()/(path.stem().u8string()+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".tmp.png");WritePng(temporary,image);
+        // The cache directory and published name already contain hashes.
+        const auto temporary = path.parent_path() / ("image-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp");
+        WritePng(temporary,image);
         std::error_code error;std::filesystem::rename(temporary,path,error);if(error){if(!std::filesystem::is_regular_file(path)||Sha256File(path)!=Sha256File(temporary)){std::filesystem::remove(temporary);throw std::runtime_error("diagnostic_failed: Could not atomically publish diagnostic view");}std::filesystem::remove(temporary);}
     };
     publish(overlayFile,overlay);publish(compositeFile,composite);result.image=compositeFile;result.resources=baseline.resources;result.pipeline=baseline.pipeline;result.pipeline["diagnostic"]=report;

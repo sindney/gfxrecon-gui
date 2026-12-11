@@ -78,7 +78,7 @@ bool Workspace::PrepareGlesShaderDocument(){
     if(inserted)document={source,source,"","",programKey,glesShaderStage_};
     const bool changed=glesShaderDocumentKey_!=key;
     if(changed){
-        glesShaderDocumentKey_=key;representation_=source.empty()?packaged.empty()?3:2:0;readOnly_=capture_->IsDesktopGl()||document.readOnly;
+        glesShaderDocumentKey_=key;representation_=source.empty()?packaged.empty()?3:2:0;readOnly_=document.readOnly;
         glsl_=document.text;originalGlsl_=document.original;capturedSource_=packaged;exportedGlsl_.clear();originalAssembly_.clear();
         resetShaderScroll_=true;
     }
@@ -99,6 +99,9 @@ bool Workspace::PrepareGlesShaderDocument(){
     else if(representation_==0&&glsl_!=document.text){glsl_=document.text;editor_.SetText(glsl_);}
     const auto* vertex=shaderStage(program,"vertex");const auto* fragment=shaderStage(program,"fragment");
     if(shaderEditLimitation_.empty()&&(!vertex||!fragment||vertex->value("source",std::string{}).empty()||fragment->value("source",std::string{}).empty()||program.at("stages").size()!=2))shaderEditLimitation_="Native shader replacement currently needs the complete vertex/fragment source pair; other stages remain available for inspection";
+    if (capture_->IsDesktopGl() && shaderEditLimitation_.empty() &&
+        (!program.value("trace_program", uint64_t{0}) || !program.value("link_call", uint64_t{0})))
+        shaderEditLimitation_ = "Shader replacement requires the recorded program link.";
     dirty_=document.text!=document.original;return true;
 }
 void Workspace::LoadGlesApplicationSources(){
@@ -138,30 +141,54 @@ void Workspace::LoadGlesApplicationSources(){
         AttachGlesProgramSourceBatch(*capture,association.at("programs"),&cancel_);WorkspaceResult result;result.selectionGeneration=generation;result.glesSourcesAttached=true;result.message="Persisted application GLSL for "+std::to_string(association.at("programs").size())+" matching programs; refreshing selected draw";return result;
     },JobKind::Shader);
 }
-void Workspace::EditGlesShader(int operation){
+void Workspace::CheckOpenGlShaderResult(const GlesReplayResult& result) {
+    const auto report = result.pipeline.value("shader_override", Json::object());
+    if (!report.value("success", false))
+        throw std::runtime_error(report.value("error", std::string("Shader replacement requires the Inspector glretrace and a supported OpenGL draw.")));
+}
+
+void Workspace::EditGlShader(int operation){
     if(Busy()||CaptureSessionActive()||!capture_||selectedExecution_<0||dumpExecution_!=selectedExecution_)return;
     const auto found=glesShaderDocuments_.find(glesShaderDocumentKey_);if(found==glesShaderDocuments_.end())return;
     auto& document=found->second;
     if(operation!=2&&(representation_!=0||readOnly_||document.original.empty()||!shaderEditLimitation_.empty())){status_=shaderEditLimitation_.empty()?"Choose editable captured GLSL before compiling":shaderEditLimitation_;return;}
     if(operation!=2)document.text=editor_.GetText();
     const auto& program=glesState_.at("program");const auto call=glesState_.at("call").get<uint64_t>();
-    Json request{{"schema","gfx-gles-shader-override/1"},{"call",call},{"trace_program",program.at("trace_program")},{"share_group",program.at("share_group")},{"generation",program.at("generation")},{"stages",Json::object()}};
+    const bool desktop = capture_->IsDesktopGl();
+    Json request{{"schema",desktop ? "gfx-gl-shader-override/1" : "gfx-gles-shader-override/1"},
+        {"call",call},{"trace_program",program.at("trace_program")},{"share_group",program.at("share_group")},{"stages",Json::object()}};
+    const auto* identity = desktop ? "link_call" : "generation";
+    request[identity] = program.at(identity);
     const auto requestKey=capture_->fingerprint+":"+std::to_string(call);const auto active=glesShaderRequests_.find(requestKey);
     if(active!=glesShaderRequests_.end())request["stages"]=active->second.at("stages");
     std::map<std::string,std::string> applied;
     if(operation==2){request["stages"].erase(document.stage);applied[glesShaderDocumentKey_]="";}
     else{if(operation==1&&document.compiled!=document.text)return;request["stages"][document.stage]=document.text;applied[glesShaderDocumentKey_]=document.text;}
-    if(operation!=0){drawVisualization_=0;if(request.at("stages").empty())request=Json::object();ReplayGlesFrame(0,selectedExecution_,request,applied);return;}
+    if(operation!=0){
+        drawVisualization_=0;
+        if(request.at("stages").empty())request=Json::object();
+        if(desktop)ReplayOpenGlFrame(static_cast<uint32_t>(frame_),selectedExecution_,request,applied);
+        else ReplayGlesFrame(0,selectedExecution_,request,applied);
+        return;
+    }
     request["compile_only"]=true;
     const auto capture=capture_;const auto tools=tools_;const auto serial=androidSerial_;const auto generation=selectionGeneration_;
     const auto key=glesShaderDocumentKey_,source=document.text;const auto selection=SelectGlesReplay(*capture,1,selectedExecution_);
     const auto replaySettings=GlesReplaySettings();
-    Start("Compiling GLES shader on device",[this,capture,tools,serial,generation,key,source,selection,request,replaySettings]{
-        const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);auto options=replaySettings;options.shaderOverride=request;
-        ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},std::nullopt,
-            std::filesystem::u8path(tools.at("gles_retrace")),sessionsDir_.parent_path()/"replay-cache",options);
+    Start(desktop ? "Compiling OpenGL shader" : "Compiling GLES shader on device",
+          [this,capture,tools,serial,generation,key,source,selection,request,replaySettings,desktop]{
+        const auto cache = sessionsDir_.parent_path()/"replay-cache";
+        if (desktop) {
+            CheckOpenGlShaderResult(ReplayOpenGlShaderOverride(*capture, selection, FindGlRetrace(tools.at("apitrace")), cache, request, &cancel_));
+        } else {
+            const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);auto options=replaySettings;options.shaderOverride=request;
+            ReplayGlesTraceAndroid(*capture,selection,{tools.at("adb"),target.serial,&cancel_},std::nullopt,
+                std::filesystem::u8path(tools.at("gles_retrace")),cache,options);
+        }
         WorkspaceResult result;result.selectionGeneration=generation;result.glesShaderCompile=true;result.glesShaderDocument=key;result.glesShaderCompiledText=source;
-        result.message="GLES candidate compiled and linked on the replay device; Apply replays the selected draw.";return result;
+        result.message=desktop ? "OpenGL candidate compiled and linked. Apply replays the selected draw." :
+            "GLES candidate compiled and linked on the replay device; Apply replays the selected draw.";
+        return result;
     },JobKind::Compile);
 }
 }

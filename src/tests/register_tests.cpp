@@ -2188,6 +2188,73 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         std::filesystem::remove(file);
     };
 
+#ifdef _WIN32
+    if (std::getenv("GFXRECON_GUI_OPENGL_FIXTURE")) {
+        t = IM_REGISTER_TEST(engine, "integration", "Windows OpenGL capture replay and shader edit");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            std::ifstream input(std::filesystem::u8path(std::getenv("GFXRECON_GUI_OPENGL_FIXTURE")));
+            const auto fixture = gfx::Json::parse(input);
+            auto& workspace = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            ctx->MenuClick("//##MainMenuBar/File/Capture application...");
+            CaptureTargetAction(ctx, workspace, "Local Windows");
+            IM_CHECK(ComboDiscovered(ctx, "##desktop-capture-api", "OpenGL (apitrace)"));
+            ctx->SetRef("//Capture application");
+            ctx->ItemInputValue("##capture-executable", fixture.at("executable").get_ref<const std::string&>().c_str());
+            ctx->ItemInputValue("##capture-directory", fixture.at("directory").get_ref<const std::string&>().c_str());
+            ctx->ItemInputValue("##capture-arguments", fixture.at("arguments").get_ref<const std::string&>().c_str());
+            ctx->ItemClick("Launch");
+            IM_CHECK(WaitForCondition(ctx, [&] { return workspace.CurrentCapture() && workspace.CurrentCapture()->IsDesktopGl(); }));
+            IM_CHECK_EQ(workspace.CurrentCapture()->frames, fixture.at("frames").get<uint32_t>());
+            CloseCaptureControls(ctx);
+            workspace.SelectFrame(workspace.CurrentCapture()->frames);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK(workspace.BaselineImage().Width() > 0);
+            IM_CHECK(workspace.LastReplayTarget().find("Local glretrace") != std::string::npos);
+
+            const auto execution = fixture.at("execution").get<int>();
+            workspace.SelectExecution(execution, true);
+            WaitForWorkspace(ctx, workspace);
+            IM_CHECK_EQ(workspace.DisplayedExecution(), execution);
+            IM_CHECK(!workspace.Resources().empty());
+            const auto center = [&] {
+                const auto& image = workspace.BaselineImage();
+                return image.Pixel(image.Width() / 2, image.Height() / 2);
+            };
+            const auto original = center();
+            ImGui::SetWindowFocus("Shader"); ctx->Yield(3);
+            ctx->SetRef("//Shader");
+            IM_CHECK(ComboDiscovered(ctx, "##shader-stage", "fragment"));
+            ctx->SetRef("//Shader");
+            const auto source = workspace.Editor().GetText();
+            IM_CHECK(source.find("#version") != std::string::npos);
+            ctx->ItemClick("Edit");
+            auto* editor = EditorWindow();
+            IM_CHECK(editor != nullptr);
+            ctx->MouseMoveToPos(editor->InnerRect.GetCenter()); ctx->MouseClick();
+            ctx->KeyPress(kShortcutModifier | ImGuiKey_A);
+            ctx->KeyChars(fixture.at("fragment").get_ref<const std::string&>().c_str()); ctx->Yield(3);
+            IM_CHECK(workspace.HasUnsavedEdits());
+            ctx->ItemClick("Compile"); WaitForWorkspace(ctx, workspace);
+            IM_CHECK(workspace.Status().find("OpenGL candidate compiled and linked") != std::string::npos);
+            IM_CHECK(center() == original);
+            ctx->ItemClick("Apply"); WaitForWorkspace(ctx, workspace);
+            IM_CHECK(workspace.GlesState().at("shader_override").at("applied") == true);
+            IM_CHECK(center() != original);
+            const auto modified = center();
+            workspace.SelectExecution(execution - 1, true); WaitForWorkspace(ctx, workspace);
+            workspace.SelectExecution(execution, true); WaitForWorkspace(ctx, workspace);
+            IM_CHECK(center() == modified);
+            ImGui::SetWindowFocus("Shader"); ctx->Yield(3);
+            ctx->SetRef("//Shader"); ctx->ItemClick("Reset shader"); WaitForWorkspace(ctx, workspace);
+            IM_CHECK(!workspace.GlesState().contains("effective_program"));
+            IM_CHECK(center() == original);
+            IM_CHECK(workspace.Editor().GetText() == source);
+            IM_CHECK(!workspace.HasUnsavedEdits());
+        };
+    }
+#endif
+
     const auto desktopFixture = std::getenv("GFXRECON_GUI_TEST_CAPTURE");
     const auto androidFixture = std::getenv("GFXRECON_GUI_ANDROID_CAPTURE");
     const auto captureDeviceFixture = std::getenv("GFXRECON_GUI_CAPTURE_DEVICE");

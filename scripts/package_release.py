@@ -30,6 +30,10 @@ GLES_VALIDATOR = "apitrace.exe"
 GLES_VALIDATOR_CAPABILITY = "apitrace.exe.capabilities.json"
 GLES_VALIDATOR_SHA256 = "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46"
 GLES_AGENT_CAPABILITY = GLES_AGENT + ".capabilities.json"
+WGL_WRAPPER = "lib/wrappers/opengl32.dll"
+WGL_FILES = ("tools/glretrace.exe", "tools/inject.exe", "tools/injectee_iat.dll", WGL_WRAPPER)
+WGL_LICENSES = ("LICENSE.txt", "LICENSE-brotli.txt", "LICENSE-devcon.rtf", "LICENSE-getopt.txt", "LICENSE-libpng.txt",
+                "LICENSE-snappy.txt", "LICENSE-zlib.txt", "LICENSE-zstd.txt")
 # Tool keys that doctor must resolve to the bundled tools/ directory (same resolution as the GUI).
 BUNDLED_TOOL_KEYS = dict(convert="gfxrecon-convert", info="gfxrecon-info", extract="gfxrecon-extract", optimize="gfxrecon-optimize",
                          replay="gfxrecon-replay", compiler="glslangValidator", disassembler="spirv-dis", assembler="spirv-as",
@@ -95,15 +99,35 @@ def release_files(stage):
         tool_file = relative.parts[0] == "tools" and path.suffix.lower() in (".exe", ".dll", ".json", ".apk")
         sample_file = relative.parts[0] == "samples" and path.suffix.lower() in (".gfxr", ".md", ".spv")
         if not (relative.as_posix() in required or relative.parts[0] == "licenses" or tool_file or sample_file or
+                relative.as_posix() == WGL_WRAPPER or
                 relative.as_posix() in ("dependencies.json", "tool-versions.json", "tools/android/gpu-counter-producer", "tools/android/gfxrecon-artifact-transport",
                     "tools/android/" + GLES_AGENT, "tools/android/" + GLES_AGENT_CAPABILITY, "tools/android/" + GLES_RETRACER) or
                 (len(relative.parts) == 1 and path.suffix.lower() == ".dll")):
             raise ValueError(f"Unexpected release file: {relative}")
         files.append(path)
-    missing = required - {p.relative_to(stage).as_posix() for p in files}
+    inventory = {p.relative_to(stage).as_posix() for p in files}
+    if inventory.intersection(WGL_FILES):
+        required.update(WGL_FILES, ("licenses/apitrace-wgl/" + name for name in WGL_LICENSES))
+    missing = required - inventory
     if missing:
         raise ValueError(f"Missing release files: {', '.join(sorted(missing))}")
     return files
+
+
+def bundle_desktop_gl(stage, apitrace, retrace):
+    apitrace_root = apitrace.parent.parent
+    sources = (retrace, apitrace.parent / "inject.exe", apitrace.parent / "injectee_iat.dll", apitrace_root / WGL_WRAPPER)
+    for source, target in zip(sources, WGL_FILES):
+        if not source.is_file():
+            raise ValueError(f"Missing desktop OpenGL tool {source}. Use the full apitrace 14.0 archive and the Inspector glretrace build.")
+        require_x64(source)
+        path = stage / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, path)
+    notices = stage / "licenses/apitrace-wgl"
+    notices.mkdir()
+    for name in WGL_LICENSES:
+        shutil.copy2(apitrace_root / "doc" / name, notices / name)
 
 
 def bundle_tools(stage, config, runtimes):
@@ -130,6 +154,10 @@ def bundle_tools(stage, config, runtimes):
             versions[key] = "apitrace info 14.0 (pinned); SHA-256: " + GLES_VALIDATOR_SHA256
             shutil.copy2(ROOT / "thirdparty/apitrace-android/tools" / GLES_VALIDATOR_CAPABILITY,
                          directory / GLES_VALIDATOR_CAPABILITY)
+            if config.get("glretrace"):
+                retrace = Path(config["glretrace"])
+                bundle_desktop_gl(stage, source, retrace)
+                versions["glretrace"] = "Inspector WGL retracer for apitrace 14.0; SHA-256: " + sha256(retrace)
             continue
         result = subprocess.run([str(source), "version" if key == "adb" else "--version"], capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -293,6 +321,12 @@ def verify_cli(package, settings_dir):
             raise ValueError(f"{CLI} doctor resolved '{key}' to {reported}, expected the bundled {path}")
         if entry.get("available") is not True:
             raise ValueError(f"{CLI} doctor reports bundled tool '{key}' unavailable: {entry}")
+    retrace = package / WGL_FILES[0]
+    if retrace.is_file():
+        result = subprocess.run([str(retrace), "--help"], cwd=cwd, env=environment, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30)
+        if result.returncode or "--snapshot" not in result.stdout:
+            raise ValueError(f"Bundled glretrace could not start: {result.stdout}\n{result.stderr}")
     code, document = run_cli(package, ["bogus"], cwd, environment)
     if code != 2 or document.get("ok") is not False or document.get("error", {}).get("code") != "usage":
         raise ValueError(f"{CLI} bogus must exit 2 with a usage error, got {code}: {document}")

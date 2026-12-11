@@ -23,6 +23,7 @@
 
 namespace gfx {
 struct GlesReplayOptions;
+struct GlesReplayResult;
 enum class PanelState { Inactive, Running, Success, Failed, Warning };
 enum class JobKind { Import, Shader, Compile, Replay, Dump, Resource, Capture, Tools, Perf };
 struct PanelStatus { PanelState state = PanelState::Inactive; std::string detail; };
@@ -255,11 +256,13 @@ private:
     void ResetShaderText();
     void ReplayFrame(bool dump = false, bool revert = false, uint32_t requestedFrame = 0, bool thumbnailOnly = false, bool meshPreview = false, bool drawPreview = false, bool descriptorImages = false, bool fresh = false);
     void ReplayGlesFrame(uint32_t requestedFrame = 0, int execution = -1,const Json& shaderOverride = Json::object(),const std::map<std::string,std::string>& applied = {},bool postVs=false);
-    void ReplayOpenGlFrame(uint32_t frame, int execution = -1);
+    void ReplayOpenGlFrame(uint32_t frame, int execution = -1, const Json& shaderOverride = Json::object(),
+                           const std::map<std::string,std::string>& applied = {});
     void LoadReplayImage(const std::filesystem::path& file, const std::vector<ResourceArtifact>& resources,
                          bool depthPreview = false);
     GlesReplayOptions GlesReplaySettings() const;
-    void EditGlesShader(int operation);
+    void EditGlShader(int operation);
+    static void CheckOpenGlShaderResult(const GlesReplayResult& result);
     void LoadGlesApplicationSources();
     void TriggerGlesCaptureGui();
     void EndGlesCaptureGui(bool closeGame = true);

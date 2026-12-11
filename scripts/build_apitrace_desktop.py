@@ -10,7 +10,8 @@ from build_gles_agent import APITRACE_SOURCE, ROOT, prepare_source, run
 
 
 def enable_inspection(source: Path) -> None:
-    run(["git", "apply", ROOT / "cmake/apitrace-desktop-inspection.patch"], cwd=source)
+    patch = (ROOT / "cmake/apitrace-desktop-inspection.patch").read_bytes().replace(b"\r\n", b"\n")
+    run(["git", "apply", "-"], cwd=source, input=patch)
     for name in ("gfx_gl_inspect.cpp", "gfx_gl_inspect.hpp"):
         shutil.copy2(ROOT / "thirdparty/apitrace-desktop" / name, source / "retrace")
     for name in ("gfx_gles_state.cpp", "gfx_gles_state.hpp", "gfx_gles_buffers.cpp",

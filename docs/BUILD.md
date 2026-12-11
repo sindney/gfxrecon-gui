@@ -131,6 +131,14 @@ python scripts/build_apitrace_desktop.py
 Use the resulting `glretrace.exe` beside `bin/apitrace.exe` in the extracted
 desktop distribution. The macOS builder already includes the draw inspector.
 
+The Windows GUI integration test accepts `GFXRECON_GUI_OPENGL_FIXTURE` pointing
+to a JSON file with `executable`, `directory`, `arguments`, `frames`, `execution`,
+and `fragment` fields. Use an app that exits after a fixed number of frames, a
+zero-based draw execution greater than zero, and replacement fragment GLSL that
+changes the center pixel. Configure `apitrace` in the test settings and run
+`gfxrecon_gui_tests.exe --test` with `GFXRECON_GUI_TEST_FILTER` set to
+`Windows OpenGL capture replay and shader edit`.
+
 ## Android device capture and replay
 
 Using compatible prebuilt APKs requires:
@@ -380,8 +388,12 @@ python scripts/build.py release
 ```
 
 This builds, tests and verifies an extracted ZIP with a clean PATH. Results are
-`dist/gfxrecon-gui`, the ZIP and its checksum. When preserving an installation's
-sessions/settings, package to a separate staging destination first:
+`dist/gfxrecon-gui`, the ZIP and its checksum. To bundle desktop OpenGL, set
+`apitrace` to `bin/apitrace.exe` in the full Windows x64 apitrace 14.0 archive and
+set `glretrace` to the `glretrace.exe` built by `scripts/build_apitrace_desktop.py`
+in `local-tools.json` or the file passed to `--tools-config`. The extracted
+distribution will discover these bundled tools automatically. When preserving an
+installation's sessions/settings, package to a separate staging destination first:
 
 ```powershell
 python scripts/build.py package --output-dir .sessions/release-stage/gfxrecon-gui

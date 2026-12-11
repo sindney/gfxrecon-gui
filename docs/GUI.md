@@ -315,6 +315,13 @@ samples stay available. The chosen mode carries over to the next draw.
 A draw that cannot use that mode shows Original and the next compatible draw
 uses the chosen mode again. Hover over a disabled mode to see its replay limitation.
 
+To replace GLSL for a selected draw, open **Shader**, choose the vertex or
+fragment stage, and enable **Edit**. **Compile** checks the edit against the
+captured program on the local OpenGL driver. **Apply** presents the draw with
+your replacement. **Reset shader** restores the captured stage. This workflow
+requires retained GLSL for both stages of a linked vertex/fragment program.
+Draw diagnostics are available after resetting the active shader overrides.
+
 Open **File > Capture application**, choose a device and app, then click **Launch**.
 Click **Capture** once the scene is ready. Launch checks the environment automatically;
 missing prerequisites open focused setup guidance. **Probe** is optional.

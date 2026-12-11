@@ -126,6 +126,25 @@ class ReleasePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected release file"):
                 package.release_files(root)
 
+    def test_desktop_gl_bundle_copies_and_requires_wgl_tools(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, stage = root / "apitrace", root / "stage"
+            self.make_release(stage)
+            retrace = root / "inspector/glretrace.exe"
+            for binary in (retrace, source / "bin/inject.exe", source / "bin/injectee_iat.dll", source / package.WGL_WRAPPER):
+                fake_x64_executable(binary)
+            (source / "doc").mkdir()
+            for notice in package.WGL_LICENSES:
+                (source / "doc" / notice).write_text(notice, encoding="utf-8")
+            package.bundle_desktop_gl(stage, source / "bin/apitrace.exe", retrace)
+            files = package.release_files(stage)
+            for name in package.WGL_FILES:
+                self.assertIn(stage / name, files)
+            (stage / package.WGL_WRAPPER).unlink()
+            with self.assertRaisesRegex(ValueError, "Missing release files.*opengl32.dll"):
+                package.release_files(stage)
+
     def test_release_requires_cli_and_astcenc_in_inventory(self):
         for name in ("gfxrecon-cli.exe", "tools/astcenc/astcenc-avx2.exe", "tools/astcenc/astcenc-sse2.exe",
                      "licenses/astc-encoder.txt", "licenses/sqlite.txt", "dependencies.json", "docs/RELATIONS.md"):

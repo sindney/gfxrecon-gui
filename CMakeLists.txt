@@ -5,7 +5,7 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "")
 endif()
 
-project(gfxrecon_gui VERSION 0.1.0 LANGUAGES C CXX)
+project(gfxrecon_gui VERSION 0.1.2 LANGUAGES C CXX)
 if(WIN32)
     enable_language(RC)
     configure_file(cmake/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)

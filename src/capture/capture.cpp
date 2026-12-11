@@ -294,6 +294,11 @@ CaptureResult CaptureOpenGl(const ProcessRequest& application, const std::string
     auto request = application;
     request.executable = tool;
     request.workingDirectory = working.u8string();
+#ifdef _WIN32
+    // The injected apitrace 14 wrapper can leave buffered calls unwritten on
+    // Windows process shutdown, even when the application exits successfully.
+    if (!std::getenv("FLUSH_EVERY_MS")) request.environment.try_emplace("FLUSH_EVERY_MS", "10");
+#endif
     request.arguments = {"trace", "--api=gl", "--output=" + staged.u8string(), "--", executable.u8string()};
     request.arguments.insert(request.arguments.end(), application.arguments.begin(), application.arguments.end());
     constexpr uintmax_t recordingLimit = 4ull * 1024 * 1024 * 1024;
