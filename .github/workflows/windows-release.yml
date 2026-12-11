@@ -13,8 +13,15 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch pinned build dependencies
+        run: |
+          git -c core.longpaths=true submodule update --init --depth 1 --jobs 8 -- thirdparty/imgui thirdparty/imgui_test_engine thirdparty/SDL thirdparty/nativefiledialog-extended thirdparty/ImGuiColorTextEdit thirdparty/json thirdparty/SPIRV-Cross thirdparty/gfxreconstruct thirdparty/apitrace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C thirdparty/imgui_test_engine submodule update --init --depth 1 --jobs 4 -- imgui_test_suite/thirdparty/implot
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C thirdparty/gfxreconstruct submodule update --init --depth 1 --jobs 4 -- external/Vulkan-Headers external/SPIRV-Headers
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C thirdparty/apitrace -c core.longpaths=true submodule update --init --depth 1 --jobs 8
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

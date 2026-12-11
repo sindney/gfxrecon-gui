@@ -18,12 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def registered_layer(enabled, manifest):
+def registered_layer(enabled, manifest, registry_group="ExplicitLayers"):
     if not enabled or os.name != 'nt' or not ctypes.windll.shell32.IsUserAnAdmin():
         yield
         return
     import winreg
-    key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Khronos\Vulkan\ExplicitLayers',
+    key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Khronos\Vulkan' + '\\' + registry_group,
                             0, winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY)
     name = str(manifest.resolve())
     try:
@@ -31,7 +31,7 @@ def registered_layer(enabled, manifest):
             previous = winreg.QueryValueEx(key, name)
         except FileNotFoundError:
             previous = None
-        journal = ROOT / '.sessions/workflow-layer-journal.json'
+        journal = ROOT / '.sessions' / f'workflow-{registry_group}-journal.json'
         journal.parent.mkdir(exist_ok=True)
         state = dict(name=name, previous=previous, restored=False)
         journal.write_text(json.dumps(state, indent=2))

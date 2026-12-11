@@ -149,7 +149,7 @@ def verify(cli, gui, gfxr, fixture, scratch, environment=None, tools=None, vulka
             require(duplicate["error"]["code"] == "duplicate_request_id", duplicate)
             stop.touch()
             ended = controller.event("session_ended")
-            require(ended["game_running"] is not close and ended["reason"] == "stopped", ended)
+            require(ended["game_running"] == (not close) and ended["reason"] == "stopped", ended)
             controller.finish()
             return Path(output[-1]["capture_path"])
         finally:

@@ -1,6 +1,7 @@
 """Build a Windows release ZIP using the unchanged tools from the verified v0.1.2 ZIP."""
 import argparse
 from datetime import datetime, timezone
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import os
@@ -10,6 +11,7 @@ import tempfile
 import zipfile
 
 import package_release as distribution
+from test_workflow import registered_layer
 from verify_desktop_capture import verify
 
 BASE_URL = "https://github.com/sindney/gfxrecon-gui/releases/download/v0.1.2/gfxrecon-gui-windows-x64.zip"
@@ -73,12 +75,16 @@ def main():
                                for file in distribution.release_files(stage) if file != manifest_path})
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-        with tempfile.TemporaryDirectory(prefix="gfx-desktop-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="gfx-desktop-") as scratch, ExitStack() as registrations:
             scratch = Path(scratch)
             environment = {key: value for key, value in os.environ.items() if not key.startswith("GFXRECON_GUI_")}
             system_path = str(Path(environment["SystemRoot"]) / "System32")
             environment["PATH"] = (os.environ.get("GFXRECON_TEST_VULKAN_DIR", "") + os.pathsep if args.verify_vulkan else "") + system_path
+            (scratch / "cli").mkdir()
             distribution.verify_cli(stage, scratch / "cli")
+            if args.verify_vulkan:
+                registrations.enter_context(registered_layer(True, stage / "tools/layer/VkLayer_gfxreconstruct.json"))
+                registrations.enter_context(registered_layer(True, Path(environment["VK_DRIVER_FILES"]), "Drivers"))
             desktop = scratch / "desktop"
             desktop.mkdir()
             verify(stage / distribution.CLI, stage / "gfxrecon-gui.exe", stage / "samples/windows-triangle.gfxr",

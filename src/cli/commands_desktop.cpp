@@ -328,6 +328,10 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
             }
             if (requestId.empty()) {
                 if (fs::exists(stop)) break;
+                if (vk && (state.phase != LivePhase::Armed || state.commandPending)) {
+                    tick();
+                    continue;
+                }
                 std::vector<fs::path> queued;
                 for (const auto& entry : fs::directory_iterator(inbox))
                     if (entry.path().extension() == ".json") queued.push_back(entry.path());

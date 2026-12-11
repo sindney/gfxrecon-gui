@@ -1,6 +1,7 @@
 """Add the desktop capture protocol to a staged apitrace source tree."""
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -22,9 +23,11 @@ def enable_capture(source):
     shutil.copy2(ROOT / "thirdparty/apitrace-desktop/gfx_desktop_capture.hpp", source / trace)
     writer = source / trace / "trace_writer.cpp"
     # Keep the existing per-thread no-op path in the desktop build.
-    import re
-    writer.write_text(re.sub(r"#if defined\(GLES_AGENT\)\n(.*?)#endif\n",
-                             r"\1", writer.read_text(encoding="utf-8"), flags=re.S), encoding="utf-8")
+    patched, count = re.subn(r"#if defined\(GLES_AGENT\)\n(.*?)#endif\n",
+                            r"\1", writer.read_text(encoding="utf-8"), flags=re.S)
+    if count != 5:
+        raise ValueError("Pinned apitrace writer changed its per-thread trace guards")
+    writer.write_text(patched, encoding="utf-8")
     edit(source, trace + "trace_writer_local.hpp", [("void endLeave(void);", "void endLeave(unsigned present = unsigned(-1));")])
     edit(source, trace + "trace_writer_local.cpp", [
         ('#include "os_backtrace.hpp"', '#include "os_backtrace.hpp"\n#include "gfx_desktop_capture.hpp"'),
