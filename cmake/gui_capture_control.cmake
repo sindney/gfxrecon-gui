@@ -27,9 +27,9 @@ if(WIN32)
         endforeach()
         set(_start "trim_key_first_frame_ = current_boundary_count;")
         string(REPLACE "${_start}" "${_start}\n            GFXRECON_LOG_INFO(\"GfxReconGui recording first frame %u\", current_boundary_count);" _source "${_source}")
-        set(_name "util::filepath::InsertFilenamePostfix(base_filename_, \"_trim_trigger\")")
+        set(_name "CreateCaptureFile(api_family, util::filepath::InsertFilenamePostfix(base_filename_, \"_trim_trigger\"));")
         string(REPLACE "${_name}"
-            "util::filepath::InsertFilenamePostfix(base_filename_, \"_trim_trigger_\" + std::to_string(current_boundary_count))"
+            "CreateCaptureFile(api_family, util::filepath::InsertFilenamePostfix(base_filename_, \"_trim_trigger_\" + std::to_string(current_boundary_count)));"
             _source "${_source}")
         set(_end "DeactivateTrimming(current_lock);\n        GFXRECON_LOG_INFO(\"Finished recording graphics API capture\");")
         string(FIND "${_source}" "${_end}" _end_at)

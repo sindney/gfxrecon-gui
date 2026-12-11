@@ -193,9 +193,11 @@ def verify_extracted(directory, scratch, build):
     logs.append(result.stdout + result.stderr)
     if "160 recorded calls across 3 frames." not in result.stdout or "[shutdown] window done" not in result.stderr:
         raise ValueError("Extracted GUI did not load the bundled sample and shut down cleanly")
-    # Check Launch Services/Finder-style launch as well as direct executable launch.
-    run(["/usr/bin/open", "-n", "-W", directory / APP, "--args", "--settings-dir", settings,
-         "--quit-after", "60"], cwd=scratch, env=environment)
+    launch_log = scratch / "launch-services.log"
+    run(["/usr/bin/open", "-n", "-W", "--stdout", launch_log, directory / APP, "--args", "--settings-dir", settings,
+         "--open", samples / "indexed-cube.gfxr", "--quit-when-ready"], cwd=scratch, env=environment)
+    if "160 recorded calls across 3 frames." not in launch_log.read_text(encoding="utf-8"):
+        raise ValueError("Launch Services did not pass the capture path to the app bundle")
     fixture = build / "gfxrecon_desktop_gl_fixture"
     desktop_tested = manifest.get("desktop_opengl_included") and fixture.is_file()
     if desktop_tested:

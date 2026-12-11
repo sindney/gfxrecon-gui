@@ -31,7 +31,8 @@ def registered_layer(enabled, manifest, registry_group="ExplicitLayers"):
             previous = winreg.QueryValueEx(key, name)
         except FileNotFoundError:
             previous = None
-        journal = ROOT / '.sessions' / f'workflow-{registry_group}-journal.json'
+        journal_name = 'workflow-layer-journal.json' if registry_group == "ExplicitLayers" else 'workflow-driver-journal.json'
+        journal = ROOT / '.sessions' / journal_name
         journal.parent.mkdir(exist_ok=True)
         state = dict(name=name, previous=previous, restored=False)
         journal.write_text(json.dumps(state, indent=2))

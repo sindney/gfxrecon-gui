@@ -152,6 +152,15 @@ def verify(cli, gui, gfxr, fixture, scratch, environment=None, tools=None, vulka
             require(ended["game_running"] == (not close) and ended["reason"] == "stopped", ended)
             controller.finish()
             return Path(output[-1]["capture_path"])
+        except Exception as error:
+            logs = []
+            for name in ("game.log", "layer.log"):
+                log = session / name
+                if log.is_file():
+                    with log.open("rb") as stream:
+                        stream.seek(max(0, log.stat().st_size - 8192))
+                        logs.append(f"{name}\n{stream.read(8192).decode('utf-8', errors='replace')}")
+            raise ValueError(f"{error}\n" + "\n".join(logs)) from error
         finally:
             controller.cleanup(stop)
             if api == "vulkan" and launcher_pid and not close:
@@ -160,7 +169,7 @@ def verify(cli, gui, gfxr, fixture, scratch, environment=None, tools=None, vulka
     game = scratch / "game control"
     game.mkdir()
     try:
-        trace = captures("opengl", fixture, fixture.parent, ["--arg", game], "opengl")
+        trace = captures("opengl", fixture, fixture.parent, ["--arg", game], "OpenGL session")
         initial_ticks = (game / "ticks").stat().st_size
         deadline = time.monotonic() + 8
         while (game / "ticks").stat().st_size == initial_ticks and time.monotonic() < deadline:
