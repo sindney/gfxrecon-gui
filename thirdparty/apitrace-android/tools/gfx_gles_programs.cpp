@@ -84,7 +84,7 @@ std::vector<LinkedStage> associatedStages(const Json& binary){
             auto source=std::make_shared<Source>();source->packaged=shader.at("source").get<std::string>();
             if(source->packaged.size()>sourceBudget-retainedBytes){source->reason="Application shader source exceeds the bounded retention budget";continue;}retainedBytes+=source->packaged.size();
             source->provenance=shader;source->provenance.erase("source");source->provenance["binary_sha256"]=program.at("binary_sha256");source->provenance["format"]=program.at("format");
-            for(const auto* key:{"association","program_cache_offset","program_cache_sha256","shader_database_sha256"})if(program.contains(key))source->provenance[key]=program.at(key);
+            if(program.contains("association"))source->provenance["association"]=program.at("association");
             result.push_back({0,0,shader.at("stage").get<std::string>(),source});
         }break;
     }return result;

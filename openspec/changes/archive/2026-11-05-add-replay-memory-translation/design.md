@@ -1,6 +1,6 @@
 ## Context
 
-The failing GUI session is `dist/gfxrecon-gui/sessions/17936942524956872`. Android exit-info records native SIGABRT; the crash buffer identifies `vkAllocateMemory` at API index 5375 returning `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`. Original and optimized streams both allocate 4 MiB using memory type 2 and DEVICE_ADDRESS flags. The captured type has flags 0xf; a numeric memory-type index is not a portable property description. The original stream contains no nonzero opaque-address metadata, so this is not evidence of a recorded nonzero address that must be patched.
+On a different driver, captured memory-type indices can refer to different property sets. The native allocation failure identifies a compatibility problem. Preserve captured sizes and address flags while selecting compatible memory properties.
 
 Owned direct backend probes on the connected Adreno 840 completed frame 1 with both remap and rebind. Remap changes only the type index through upstream compatibility mapping, making it the smallest verified remedy. Realign failed during its initial tracking pass and is not a remedy for this capture. Frame success alone does not prove pixel equivalence to the original device or that every capture is portable.
 

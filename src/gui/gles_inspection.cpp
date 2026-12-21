@@ -5,6 +5,7 @@
 #include "shaders/syntax.h"
 #include "replay/gles_replay.h"
 #include "shaders/gles_source_cache.h"
+#include "platform/dialogs.h"
 #include <fstream>
 #include <sstream>
 #include <misc/cpp/imgui_stdlib.h>
@@ -104,43 +105,23 @@ bool Workspace::PrepareGlesShaderDocument(){
         shaderEditLimitation_ = "Shader replacement requires the recorded program link.";
     dirty_=document.text!=document.original;return true;
 }
-void Workspace::LoadGlesApplicationSources(){
-    if(Busy()||CaptureSessionActive()||!capture_||!capture_->IsGles()||glesState_.empty())return;
-    const auto program=glesState_.at("program");if(!program.contains("binary")||program.at("binary").is_null()){status_="The captured program has no binary identity for source association";return;}
-    const auto capture=capture_;const auto binaries=GlesSourceBinaries(glesState_);const auto tools=tools_;const auto serial=androidSerial_;const auto generation=selectionGeneration_;
-    const auto package=capture->header.value("replay_package",std::string{});const auto cacheRoot=settingsDir_/"gles-source-cache";
-    Start("Loading application shader sources",[this,capture,binaries,tools,serial,generation,package,cacheRoot]{
-        if(package.empty()||package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")!=std::string::npos||package.find("..")!=std::string::npos)throw std::runtime_error("A valid captured Android package is required for source discovery");
-        const auto root=cacheRoot/package;if(std::filesystem::weakly_canonical(root).parent_path()!=std::filesystem::weakly_canonical(cacheRoot))throw std::runtime_error("Source cache escaped its owned package directory");std::filesystem::create_directories(root);const auto registry=root/"sources.json";Json files=Json::object();
-        if(std::filesystem::is_regular_file(registry)){
-            std::ifstream input(registry);const auto existing=Json::parse(input);
-            if(existing.value("schema",std::string{})=="gfx-gles-source-cache/1"&&existing.value("package",std::string{})==package&&existing.contains("shader_database")){
-                const auto program=std::filesystem::u8path(existing.at("path").get<std::string>()),database=std::filesystem::u8path(existing.at("shader_database").at("path").get<std::string>());
-                if(std::filesystem::is_regular_file(program)&&std::filesystem::is_regular_file(database)&&CachedSha256File(program,&cancel_)==existing.at("sha256")&&CachedSha256File(database,&cancel_)==existing.at("shader_database").at("sha256"))files=existing;
-            }
-        }
-        if(files.empty()){
-            const auto target=ResolveReplayTarget(ReplayMode::Android,true,serial,tools.at("adb"),&cancel_);const AdbConnection adb{tools.at("adb"),target.serial,&cancel_};
-            const auto external="/sdcard/Android/data/"+package+"/files/";
-            auto paths=[](const std::string& text){std::vector<std::string> values;std::istringstream lines(text);std::string line;while(std::getline(lines,line)){if(!line.empty()&&line.back()=='\r')line.pop_back();if(!line.empty())values.push_back(line);}return values;};
-            const auto programs=paths(adb.Shell({"find",external+"ProgramBinaryCache","-maxdepth","1","-type","f","-name","GLSL_*"}));
-            const auto databases=paths(adb.Shell({"find",external+"UE4Game","-maxdepth","7","-type","f","-name","preloadshader.sqlite"}));
-            if(programs.size()!=1||databases.size()!=1)throw std::runtime_error("No unique supported application shader cache was found; use the CLI source-cache importer for an explicit cache file");
-            GlesCaptureOptions options;options.package=package;options.output=root;options.serial=target.serial;options.enabled=true;options.agent=std::filesystem::u8path(tools.at("gles_agent"));options.validator=std::filesystem::u8path(tools.at("apitrace"));
-            options.jobId=Sha256Text(capture->fingerprint+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())).substr(0,16);
-            files=CollectAndroidGlesProgramCache(adb,options,programs.front(),databases.front());
-            // Keep one immutable raw data set per package. Materialized trace
-            // companions remain independent of this bounded discovery cache.
-            auto retain=[&](Json& entry,const char* suffix){const auto from=std::filesystem::u8path(entry.at("path").get<std::string>()),to=root/(entry.at("sha256").get<std::string>()+suffix);
-                if(!std::filesystem::exists(to))std::filesystem::rename(from,to);else{if(CachedSha256File(to,&cancel_)!=entry.at("sha256"))throw std::runtime_error("Source cache content changed during publication");std::filesystem::remove(from);}entry["path"]=to.u8string();};
-            retain(files,".pbc");retain(files["shader_database"],".sqlite");AtomicJson(registry,files);
-            for(const auto& entry:std::filesystem::directory_iterator(root))if(entry.is_regular_file()&&!entry.is_symlink()&&(entry.path().extension()==".pbc"||entry.path().extension()==".sqlite")&&entry.path()!=std::filesystem::u8path(files.at("path").get<std::string>())&&entry.path()!=std::filesystem::u8path(files.at("shader_database").at("path").get<std::string>())&&entry.path().stem().u8string().size()==64)std::filesystem::remove(entry.path());
-        }
-        const auto association=ResolveGlesApplicationSourceBatch(std::filesystem::u8path(files.at("path").get<std::string>()),std::filesystem::u8path(files.at("shader_database").at("path").get<std::string>()),binaries,&cancel_);
-        if(association.at("programs").empty())throw std::runtime_error("No exact captured program binaries matched the saved application source cache");
-        AttachGlesProgramSourceBatch(*capture,association.at("programs"),&cancel_);WorkspaceResult result;result.selectionGeneration=generation;result.glesSourcesAttached=true;result.message="Persisted application GLSL for "+std::to_string(association.at("programs").size())+" matching programs; refreshing selected draw";return result;
-    },JobKind::Shader);
+void Workspace::LoadGlesApplicationSources() {
+    if (Busy() || CaptureSessionActive() || !capture_ || !capture_->IsGles()) return;
+    const auto chosen = tpl::OpenFileDialog("GLES shader source companion", "json");
+    if (!chosen) return;
+    const auto capture = capture_;
+    const auto path = std::filesystem::u8path(*chosen);
+    const auto generation = selectionGeneration_;
+    Start("Importing GLSL source companion", [this, capture, path, generation] {
+        const auto count = ImportGlesProgramSources(*capture, path, &cancel_);
+        WorkspaceResult result;
+        result.selectionGeneration = generation;
+        result.glesSourcesAttached = true;
+        result.message = "Imported GLSL for " + std::to_string(count) + " programs";
+        return result;
+    }, JobKind::Shader);
 }
+
 void Workspace::CheckOpenGlShaderResult(const GlesReplayResult& result) {
     const auto report = result.pipeline.value("shader_override", Json::object());
     if (!report.value("success", false))

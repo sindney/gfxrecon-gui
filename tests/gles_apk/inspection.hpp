@@ -10,6 +10,7 @@ bool inspection_requested(Fixture* fixture){
     if(intent){const auto intentType=env->GetObjectClass(intent);const auto getString=env->GetMethodID(intentType,"getStringExtra","(Ljava/lang/String;)Ljava/lang/String;");
         const auto key=env->NewStringUTF("args");const auto text=static_cast<jstring>(env->CallObjectMethod(intent,getString,key));
         if(text){const auto* value=env->GetStringUTFChars(text,nullptr);
+            if(value){fixture->density_indexed=std::strcmp(value,"density-indexed")==0;fixture->density=fixture->density_indexed||std::strcmp(value,"density")==0;}
             if(value){fixture->inspection_multidraw=std::strcmp(value,"inspection-multidraw")==0||std::strcmp(value,"inspection-multidraw-direct")==0;fixture->inspection_multi_direct=std::strcmp(value,"inspection-multidraw-direct")==0;fixture->inspection_pipeline=std::strcmp(value,"inspection-pipeline")==0;fixture->inspection_occluded=std::strcmp(value,"inspection-diagnostics")==0;result=std::strcmp(value,"inspection")==0||fixture->inspection_multidraw||fixture->inspection_pipeline||fixture->inspection_occluded;}
             if(value)env->ReleaseStringUTFChars(text,value);env->DeleteLocalRef(text);}
         env->DeleteLocalRef(key);env->DeleteLocalRef(intentType);env->DeleteLocalRef(intent);

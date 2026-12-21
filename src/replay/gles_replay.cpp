@@ -766,26 +766,10 @@ static GlesReplayResult RunGlesAndroid(const Capture& capture, const GlesReplayS
 GlesReplayResult ReplayGlesTraceAndroid(const Capture& capture,const GlesReplaySelection& selection,const AdbConnection& adb,const std::optional<std::string>& packageOverride,
                                       const std::filesystem::path& runner,const std::filesystem::path& cache,const GlesReplayOptions& options){
     const auto package = ResolveGlesReplayPackage(capture, adb, packageOverride);
-    auto runWithSources=[&](const GlesReplayOptions& request){
-        const auto started=std::chrono::steady_clock::now();
-        auto result=RunGlesAndroid(capture,selection,adb,package,runner,cache,request);
-        // Reuse only a previously collected, checksum-verified local cache.
-        // Ordinary replay must never cold-launch or stop the source application.
-        if(selection.draw&&!result.pipeline.empty()&&request.shaderOverride.empty()&&!request.diagnostic){
-            const auto lookupStarted=std::chrono::steady_clock::now();bool attached=false;std::string failure;
-            try{attached=AttachCachedGlesApplicationSources(capture,result.pipeline,cache.parent_path()/"gles-source-cache"/package/"sources.json",adb.cancel);}
-            catch(const std::exception& error){if(adb.cancel&&adb.cancel->load())throw;failure=error.what();}
-            const auto lookupMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-lookupStarted).count();
-            if(attached){const auto initial=result.timings;result=RunGlesAndroid(capture,selection,adb,package,runner,cache,request);result.timings["source_association_initial_replay"]=initial;}
-            result.timings["source_cache_lookup_ms"]=lookupMs;
-            result.timings["total_with_source_association_ms"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-            if(!failure.empty())result.timings["source_association_unavailable"]=failure;
-        }return result;
-    };
-    if(!options.diagnostic)return runWithSources(options);
+    if(!options.diagnostic)return RunGlesAndroid(capture,selection,adb,package,runner,cache,options);
     if(options.stageProbe||!options.imageView.empty())throw std::runtime_error("usage: GLES diagnostics cannot combine with stage/subresource probes");
     const auto started=std::chrono::steady_clock::now();auto baselineOptions=options;baselineOptions.diagnostic=0;baselineOptions.fresh=false;baselineOptions.profile=false;baselineOptions.uvVarying.clear();
-    auto baseline=runWithSources(baselineOptions);
+    auto baseline=RunGlesAndroid(capture,selection,adb,package,runner,cache,baselineOptions);
     const auto unavailable = [&](std::string reason) -> GlesReplayResult {
         if (reason.empty()) reason = "This draw does not support the selected visualization.";
         if (!options.allowDiagnosticFallback) throw std::runtime_error("diagnostic_unavailable: " + reason);

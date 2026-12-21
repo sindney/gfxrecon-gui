@@ -182,6 +182,12 @@ void Workspace::DrawCapture(){
             ImGui::Checkbox("Retain GLSL shader sources", &glesRetainShaderSources_);
             Tip("Asks compatible apps to submit GLSL by advertising program-binary caching as unavailable before startup. This can increase shader compilation time.");
             if (captureStyle_ != 2) {
+                ImGui::Checkbox("Live shader diagnostics", &glesLiveEnabled_);
+                Tip("Adds a panel for listing the programs the game has bound and replacing selected ones with built-in diagnostic views while the game runs. The session keeps the capture path's full hook coverage, so per-program draw counts are available.");
+                ImGui::BeginDisabled(!glesLiveEnabled_);
+                ImGui::Checkbox("Use the narrow hook profile (no draw counts)", &glesLiveDraws_);
+                Tip("Registers only glGet*, glUseProgram and glUniform*. Replacement still works, but per-program draw counts are reported as unavailable.");
+                ImGui::EndDisabled();
                 ImGui::Checkbox("Replayable capture (full startup history)", &glesFullHistory_);
                 Tip("Records startup and gameplay for replay. This increases recording overhead and can create large trace files.");
                 ImGui::BeginDisabled(!glesFullHistory_);
@@ -213,6 +219,102 @@ void Workspace::DrawCapture(){
     if(captureOpenTools_){captureOpenTools_=false;RequestTools();ImGui::CloseCurrentPopup();}
     if(!open){captureLaunchPending_=captureResumeLaunch_=false;captureDiscoverPending_=captureInspectPending_=false;}
     ImGui::EndPopup();
+}
+void Workspace::DrawGlesLivePanel(){
+    if(!glesSession_||!glesSession_->liveDiagnostics)return;
+    if(!ImGui::CollapsingHeader("Live shader diagnostics"))return;
+    ImGui::TextWrapped("Replace selected programs in the running game with a built-in view, then save a screenshot of the device. The screenshot shows the device screen, not a replayed frame.");
+    auto views=GlesLiveViews();
+    views.erase(std::remove(views.begin(),views.end(),"program_id"),views.end()); // this view needs a CLI rule-file palette slot
+    ImGui::BeginDisabled(Busy());
+    if(ImGui::Button("Refresh programs"))GlesLiveAction("list");
+    ImGui::SameLine();
+    if(ImGui::Button("Clear view"))GlesLiveAction("clear");
+    ImGui::SameLine();
+    if(ImGui::Button("Save screenshot"))GlesLiveAction("screenshot",{},"view");
+    ImGui::EndDisabled();
+    ImGui::TextUnformatted("View");ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize()*12);
+    if(ImGui::BeginCombo("##gles-live-view",views[size_t(std::clamp(glesLiveView_,0,int(views.size())-1))].c_str())){
+        for(int index=0;index<int(views.size());++index)
+            if(ImGui::Selectable(views[size_t(index)].c_str(),glesLiveView_==index)){glesLiveView_=index;try{SaveConfiguration();}catch(const std::exception& error){LOGE("settings")<<error.what();}}
+        ImGui::EndCombo();
+    }
+    ImGui::SetNextItemWidth(-1);
+    if(ImGui::InputTextWithHint("Match text","fragment source contains (leave empty to use the selection)",&glesLiveMatch_)){
+        try{SaveConfiguration();}catch(const std::exception& error){LOGE("settings")<<error.what();}
+    }
+    const auto& status=glesLiveStatus_;
+    const auto programs=status.value("programs",Json::array());
+    const bool counts=status.value("draw_counts_available",false);
+    if(ImGui::BeginTable("gles-live-programs",5,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY,ImVec2(0,ImGui::GetFrameHeightWithSpacing()*6))){
+        ImGui::TableSetupScrollFreeze(0,1);
+        ImGui::TableSetupColumn("Sel",ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*2.2f);
+        ImGui::TableSetupColumn("Program",ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*8);
+        ImGui::TableSetupColumn(counts?"Draws":"Binds",ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*5);
+        ImGui::TableSetupColumn("State",ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*7);
+        ImGui::TableSetupColumn("Fragment source",ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
+        for(const auto& program:programs){
+            const auto identity=program.value("identity",std::string{});
+            if(identity.empty())continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            const bool selectable = program.value("fragment_bytes", 0u) > 0;
+            bool selected=glesLiveSelection_.count(identity)!=0;
+            ImGui::BeginDisabled(!selectable);
+            if(ImGui::Checkbox(("##sel-"+identity).c_str(),&selected)){
+                if(selected)glesLiveSelection_.insert(identity);else glesLiveSelection_.erase(identity);
+            }
+            ImGui::EndDisabled();
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u",program.value("program",0u));
+            Tip(identity.c_str());
+            ImGui::TableSetColumnIndex(2);
+            if(counts)ImGui::Text("%llu",static_cast<unsigned long long>(program.value("draws",uint64_t{0})));
+            else ImGui::TextDisabled("n/a");
+            ImGui::TableSetColumnIndex(3);
+            const auto state=program.value("state",std::string{"original"});
+            if(state=="replaced")ImGui::TextColored(ImVec4(0.4f,0.9f,0.4f,1),"%s",program.value("view","view").c_str());
+            else if(state=="failed")ImGui::TextColored(ImVec4(1,0.4f,0.4f,1),"failed");
+            else ImGui::TextDisabled("%s",state.c_str());
+            ImGui::TableSetColumnIndex(4);
+            const auto preview=program.value("preview",Json());
+            if(preview.is_string()){
+                std::string line=preview.get<std::string>();
+                const auto newline=line.find('\n');
+                if(newline!=std::string::npos)line.resize(newline);
+                ImGui::TextUnformatted(line.c_str());
+                Tip(preview.get<std::string>().c_str());
+            }else ImGui::TextDisabled("%s",program.value("preview_reason","no preview").c_str());
+        }
+        ImGui::EndTable();
+    }
+    if(!counts)ImGui::TextDisabled("Draw counts are unavailable: the session's hook profile does not intercept draw calls.");
+    const auto counters=status.value("counters",Json::object());
+    if(!counters.empty()){
+        ImGui::Text("Programs seen %llu | replacement binds %llu | active replacements %llu | deleted %llu | uniform writes translated %llu | failures %llu",
+            static_cast<unsigned long long>(counters.value("programs_seen",uint64_t{0})),
+            static_cast<unsigned long long>(counters.value("binds_replacement",uint64_t{0})),
+            static_cast<unsigned long long>(counters.value("replacements_live",uint64_t{0})),
+            static_cast<unsigned long long>(counters.value("replacements_deleted",uint64_t{0})),
+            static_cast<unsigned long long>(counters.value("uniforms_translated",uint64_t{0})),
+            static_cast<unsigned long long>(counters.value("build_failures",uint64_t{0})));
+    }
+    for(const auto& failure:status.value("failures",Json::array()))
+        ImGui::TextColored(ImVec4(1,0.4f,0.4f,1),"%s: %s",failure.value("identity","program").c_str(),failure.value("message","").c_str());
+    if(!glesLiveMessage_.empty())ImGui::TextWrapped("%s",glesLiveMessage_.c_str());
+    if(!glesLiveImage_.empty())ImGui::TextDisabled("Screenshot: %s",glesLiveImage_.u8string().c_str());
+    ImGui::BeginDisabled(Busy()||(glesLiveMatch_.empty()&&glesLiveSelection_.empty()));
+    if(ImGui::Button("Apply view")){
+        std::vector<GlesLiveRule> rules;
+        const auto view=views[size_t(std::clamp(glesLiveView_,0,int(views.size())-1))];
+        if(!glesLiveMatch_.empty()){GlesLiveRule rule;rule.view=view;rule.match=glesLiveMatch_;rules.push_back(rule);}
+        for(const auto& identity:glesLiveSelection_){GlesLiveRule rule;rule.view=view;rule.identity=identity;rules.push_back(rule);}
+        GlesLiveAction("apply",rules);
+    }
+    ImGui::EndDisabled();
+    Tip("Applies the chosen view to the programs selected in the list and to every program whose fragment source contains the match text.");
 }
 void Workspace::DrawLiveCapture(){
     const auto state=LiveState();const bool active=Active(state);
@@ -252,6 +354,7 @@ void Workspace::DrawLiveCapture(){
     else{detail=captureError_;ImGui::TextDisabled("%s",!captureError_.empty()?"Needs setup":!hasTarget?(desktopGl?"Choose an executable":"Select an app and device"):captureSetupReady_?"Ready to launch":"Launch to begin");}
     Tip(detail.c_str());
     if(!captureError_.empty()&&!active){ImGui::SameLine();if(ImGui::SmallButton("Setup..."))captureRepairOpen_=true;}
+    DrawGlesLivePanel();
     const auto& captures=state&&!state->captures.empty()?state->captures:completedCaptures_;
     if(!captures.empty()){
         ImGui::Separator();

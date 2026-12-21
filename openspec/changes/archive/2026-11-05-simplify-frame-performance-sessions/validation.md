@@ -35,55 +35,9 @@ performed.
 - Owned output/session nonce, stage-aware receipts and current-artifact links
   remain. GPU and counter comparison compatibility are independent.
 
-## Actual device and capture
+## Device verification
 
-Tested the connected Adreno (TM) 840 (serial SERIAL), Qualcomm driver version
-2150932482, build `a5c340457d / I07bd6b6a94`, using the available
-Deferred_Adreno650 capture (SHA256
-`0086786ed556db6ac649bf8b2a7be6174f9f61b1c82da9ae4a1b3d7387302f91`).
-All tests used ordinary `rebind` memory translation and offscreen swapchains.
-The capture was originally made on Adreno 650; no resource-lifetime preflight or
-in-process restoration was applied.
-
-| Selected frame | Fresh bandwidth runs | GPU durations (ms) | Samples per metric |
-| --- | ---: | --- | --- |
-| 30 | 2 | 13.7522, 13.5994 | 13, 12 |
-| 60 | 2 | 17.1993, 12.5961 | 16, 12 |
-
-All five discovered metrics delivered data: total read/write byte rates and
-texture, vertex and shader-processor read rates. Window verification checked nine
-device runs (these four, four A/B control runs, and one precision run): each had
-one valid GPU sample, an available correlated window, no loop launch arguments,
-all displayed counter timestamps inside that window, recomputed means matching
-the report and valid frame-relative milliseconds. Clock-bracket uncertainty was
-74,142–268,777 ns; provider averaging-window extents remain unknown.
-
-Additional checks:
-
-- GPU-only profile `none`: two fresh device processes, valid GPU timestamps and
-  no counter-run directory/provider start.
-- Precision profile: one fresh frame 30 process, 12 samples for each of six
-  selected ALU/clock/busy metrics.
-- Baseline/same-byte modified controls for both frames confirmed module 306
-  replacement with original SHA256
-  `5d99525a9c8d6689b86a1d8d49c29e350e4f9d9eaa55ccb41982c0990f30f1bd`.
-  After cache preparation, both pairs passed GPU/counter compatibility checks.
-  Seed evidence retains the correctly rejected cold/warm cache mismatch.
-- Separate ordinary image controls with the same-byte override were
-  pixel-identical on frames 30 and 60. Their baseline outputs also exactly match
-  the previously saved clean `rebind` reference images. This verifies normal
-  rendering separately; counter sessions intentionally omit screenshot readback.
-
-Compatibility is not statistical confidence. The unchanged frame 60 control
-varied from 12.8834 to 15.3972 ms, and its seed pair also varied. These controls
-verify capture execution, sample plumbing and provenance; they do not demonstrate
-an optimization or stable clocks. Counters remain reference estimates, and GPU
-timestamps measure actual elapsed work under each run's conditions.
-
-Raw evidence is under `.sessions/frame-perf-device-validation/`, including
-`window-verification.json`, per-frame results, raw traces, CSVs, same-byte controls
-and pixel-difference reports. The earlier `remap` rendering corruption and inner
-loop failures remain historical evidence and are not counted as passing results.
+Use fixture runs to validate GPU-only and counter-backed options, correlated-window bounds, measured availability and same-byte overrides. Compare cold and warm configurations separately.
 
 ## Local regression checks
 

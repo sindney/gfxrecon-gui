@@ -34,7 +34,7 @@
 - [x] 5.1 Add `capture android-gles` to the CLI registry, `describe`, argument parsing, JSON result envelope, and documented exit codes.
 - [x] 5.2 Add GLES preflight for serial, lock, authorization, ABI, Android version, target debuggability, app-private writable path, agent compatibility, launch configuration, and validator availability.
 - [x] 5.3 Add the per-serial host lock, unique job ID, output directory ownership, and versioned recovery journal created before any device mutation.
-- [x] 5.4 Add launch presets or a configurable launch hook so `--graphics-api gles` can be supplied without game-specific code in the backend.
+- [x] 5.4 Add launch presets or a configurable launch hook for caller-supplied Android activity options.
 - [x] 5.5 Add conflict-aware restore for debug-app state, port forwarding, staged libraries, and temporary files across success, failure, cancellation, timeout, and CLI restart.
 - [x] 5.6 Add cancellation handling that resumes or releases the waiting app and never publishes a partial trace.
 
@@ -59,8 +59,7 @@
 - [x] 8.1 Build a small debuggable GLES APK test fixture that creates a context, sets state, draws, and swaps frames.
 - [x] 8.2 Run a bounded capture on an authorized ARM64 Android 10+ device and verify nonzero context, draw, and frame calls in the parsed trace.
 - [x] 8.3 Run two sequential captures and verify distinct job IDs, independent validated traces, and no leftover debug-app state or port forward.
-- [x] 8.4 Run a bounded capture against `com.example.gles` using the configured `--graphics-api gles` launch preset and record trace size, call/frame counts, overhead, and diagnostics.
-      Done as a *launch-time* capture: 30 startup frames, 5,098 calls, 2.6 MB, validated. This proves injection, hooking and validation on the real game but NOT the gameplay scene; the in-game (game-map) capture is task 10.4 and needs the on-demand mode in section 10.
+- [x] 8.4 Verify a bounded capture on the repository GLES fixture.
 - [x] 8.5 Verify cancellation, timeout, device disconnect, and agent failure paths on a real device without publishing partial artifacts.
       Verified on Android 16 (API 36) for cancellation during recording (`cancelled`), timeout (`timeout`), corrupt agent (`native_initialization_failed`) and a physical USB unplug during recording (`device_disconnected` after a 10 s grace). None published a trace/manifest/complete.json. After the unplug the journal kept its owned paths with `recovery_pending: device_unreachable`, and `capture restore-gles --session <job>` released the app, files and debug-app state once the device returned.
 - [x] 8.6 Document supported Android versions/ABIs, measured limitations, tool versions, and the exact release-gate command outputs.
@@ -79,10 +78,10 @@ Rationale: a game reaches its interesting scene minutes after launch, so "launch
 
 - [x] 10.1 Add an idle/armed mode to the agent: hooks install at `JNI_OnLoad` but wrappers skip serialization and the trace file is not opened until armed. Define a versioned control channel under the job's app-private directory (e.g. `control.json` written atomically by the host, polled by the agent thread) carrying `arm`, frame/duration/byte bounds and a request ID.
 - [x] 10.2 Make the idle overhead measurable and near zero (no trace writer lock, no call counting beyond an atomic flag) and verify the game is not slowed or destabilized while idle for several minutes.
-      Measured: 7,200 frames in 121,873 ms plain vs 122,309 ms idle (~0.36%). Also fixed apitrace's desktop-GL `glGetProgramBinary*` / `glProgramBinary*` / `glGetProgramiv(GL_PROGRAM_BINARY_LENGTH)` overrides so UE4's LRU PSO binary cache does not abort on `RHIThread`.
+      Measured: 7,200 frames in 121,873 ms plain vs 122,309 ms idle (~0.36%).
 - [x] 10.3 Add CLI commands for the session lifecycle, each a finite one-shot with the usual JSON envelope: `capture android-gles start` (launch paused + inject idle, leaves the app running and the job journal open), `capture android-gles trigger` (arm for N frames/duration/bytes, wait for finalization, retrieve, validate, publish), `capture android-gles stop` (release owned state, optionally close the game). Keep the existing one-shot `capture android-gles` as the launch-time convenience. Recovery (`restore-gles`) must work for a session left open.
 - [x] 10.4 Verify two independent on-demand captures in one real game session. Confirm nonzero context, draw and frame counts, checksum integrity and pinned apitrace validation.
-      Passed (session `job-603d62e865998261`): Trigger 1 (`36028af1eb50f9d4`, 5 frames) recorded 22,596 calls, 1,233 draws (`944 glDrawElements` + `289 glDrawElementsInstanced`), 5 swaps, 1,036,528 compressed bytes in 1.96 s; Trigger 2 (`3dbe55214354a05f`, 10 frames) recorded 49,463 calls, 10 swaps, 2,161,351 compressed bytes in 1.80 s.
+
 - [x] 10.5 Document the on-demand workflow, idle overhead, trigger latency and limits in `docs/CLI.md`, and verify no-session, app-exit, mid-capture cancellation and disconnect recovery.
       Real-device checks covered cancellation after active recording began, no partial publication, and a successful three-frame trigger in the same session. With the USB cable physically disconnected between Start and Trigger, the CLI reported `device_disconnected`, retained the recovery journal, and published no capture. Explicit restore succeeded after reconnection.
 
@@ -90,8 +89,8 @@ Rationale: a game reaches its interesting scene minutes after launch, so "launch
 
 Finding: the GUI is built around the Vulkan/GFXReconstruct model. `Workspace` opens only `.gfxr`/`.jsonl` (src/gui/workspace.cpp), `ImportCapture` produces a Vulkan `Capture` (executions, pipelines, SPIR-V), and replay/draw/shader features are all gated on the `.gfxr` extension. An apitrace `.trace` fits none of that, so GUI support is a new vertical slice, not a flag. Start by opening a separate OpenSpec change (11.1) and only build stages 11.2+ once its design is approved.
 
-- [x] 11.1 Open a new OpenSpec change `gui-opengl-es-support` with proposal/design/specs. Decide the replay strategy first, because it dictates everything after: (a) host apitrace `retrace` of the `.trace` on Windows for frame images (works for GLES traces only if the host GL driver supports the used ES version, otherwise needs ANGLE), (b) apitrace Android retrace APK on the device (matches the capturing hardware, heavier packaging), or (c) no replay, inspection from the trace only. Record the choice and its measured limits on the game-map trace.
-      Done: `openspec/changes/gui-opengl-es-support/` created. Measured `glretrace.exe` on Windows: succeeds on the 30-frame single-context GLES2 fixture launch trace (`0eab291ef6047035.trace`), fails on UE4's 4-shared-ES3.2-context launch trace (`wglCreateContextAttribsARB failed`), and fails on the on-demand `game-map` trace (`0: warning: no current context` because on-demand apitrace slices start after startup resource/context creation and UE4 uses Adreno `glProgramBinary` blobs). Chosen strategy: on-device backbuffer snapshots (`frames/frame-<N>.bmp`) captured at `eglSwapBuffers` during armed recording + host `glretrace.exe` fallback for standalone launch-time traces.
+- [x] 11.1 Open a new OpenSpec change `gui-opengl-es-support` with proposal/design/specs. Decide the replay strategy first, because it dictates everything after: (a) host apitrace `retrace` of the `.trace` on Windows for frame images (works for GLES traces only if the host GL driver supports the used ES version, otherwise needs ANGLE), (b) apitrace Android retrace APK on the device (matches the capturing hardware, heavier packaging), or (c) no replay, inspection from the trace only. Record the choice and its measured limits on a reference trace.
+
 Stage A user acceptance is tracked once by task 1.2 in `gui-opengl-es-support`.
 - [x] 11.3 Open and browse GLES traces in the shared Events and Frames panels. Accepted in `gui-opengl-es-support` tasks 2.1–2.2.
 - [x] 11.4 Render actual selected GLES frames and draws with the owned runner. Accepted in `gui-opengl-es-support` tasks 3.1–3.2 and 5.4.

@@ -2,7 +2,7 @@
 
 The user requires Android OpenGL ES capture and genuine device replay in both the CLI and GUI, using our own implementation without a RenderDoc runtime. Screenshots may be capture evidence, but must never stand in for replay of a selected frame or draw. Existing lightweight mid-session slices lack startup EGL/GL resources and remain browse-only (`missing_initial_state`).
 
-Our native Android EGL pbuffer runner combines the pinned apitrace reader/generated callbacks with our platform and procedure resolver. It has replayed the real game-map scene, including exact draws before and after UI. RenderDoc reference probes are historical, non-blocking experiments; they are not an implementation dependency. See HANDOVER.md for trace hashes, native call IDs, logs, images and current limitations.
+Our native Android EGL pbuffer runner combines the pinned apitrace reader/generated callbacks with our platform and procedure resolver. It supports selected calls and genuine frame replay for self-contained traces.
 
 ## Capture lifecycle
 
@@ -18,7 +18,7 @@ Full history is a correctness baseline, not compact initial-state serialization.
 
 Events expose requested frames relative to 1..N; warmup events in non-window indexes use frame 0 and produce no draw executions. Synthetic internal block indices and native apitrace `call_no` values remain distinct. Replay selectors always read the native call ID. GL program/draw-framebuffer binding tracking follows EGL contexts/threads; read-framebuffer binds do not alter draw grouping. Absent startup bindings and shader sources remain inspection limitations.
 
-Measured 1.3 GB game-map import: 52.1 seconds, 9,456 window calls, 476 draws, two relative frames. A new 912 MB GUI capture indexed 10,671 calls and 572 draws in two requested frames, retaining 6,422 startup frames for replay.
+Import indexes the replay window while preserving history in the trace.
 
 ## Genuine replay and bounded device storage
 
@@ -75,17 +75,9 @@ Provisional engineering targets on the reference device are prepared **uncached*
 
 ### Default GLSL retention and existing-capture recovery
 
-New captures default to advertising no optional program-binary extension and zero binary formats, consistently across extension-string/indexed/count queries. Real binary upload/download calls remain driver pass-through for compatibility with applications ignoring the advertised profile. This encourages UE to submit its own GLSL without modifying application caches or engine settings. CLI `--allow-program-binaries` and the GUI preference preserve a compatibility opt-out. The manifest records policy request/support/application; this is not proof that every shader has source. First-time source compilation can increase startup cost.
+New captures default to advertising no optional program-binary extension and zero binary formats, consistently across extension-string/indexed/count queries. Real binary upload/download calls remain driver pass-through for compatibility with applications ignoring the advertised profile. This encourages applications to submit their GLSL without modifying application caches or engine settings. CLI `--allow-program-binaries` and the GUI preference preserve a compatibility opt-out. The manifest records policy request/support/application; this is not proof that every shader has source. First-time source compilation can increase startup cost.
 
-Measured source-backed replay now justifies a separate program-binary preparation path (task8.8): the new UE startup trace's instrumented repeat spends28.25 s compiling and56.51 s linking,98.64% of85.92 s native execution. Retain original GLSL for UI/editing while preparing reusable binaries keyed by complete source/link inputs (including bindings, transform-feedback settings and separable status), binary format and device/driver compatibility. Invalid or incompatible binaries fall back to source. Preparation must be finite, atomic, cancellable and quota-bound. Start with correct sequential reuse, then evaluate bounded multi-process compilation against the local UE precaching implementation with actual time/memory measurements. This shader-heavy case is distinct from the older binary-backed game-map trace's history-dominated latency; complete state checkpoints remain required there.
-
-**Implemented:** [PROGRAM_CACHE.md](PROGRAM_CACHE.md) specifies the exact native source/link plan, fresh compiler worker processes, bounded persistent binaries, fallback/recovery and shared CLI/GUI first-open behavior. Eight workers are the measured default, with a persisted4/8 GUI choice. First open warms even when a frame image is already cached. The source-backed UE trace prepares1,812 programs in18.0seconds with8 processes (28.1seconds with4), or18.5seconds with a completely cold plan and binaries. Last-draw fresh replay improves81.5 ->5.4seconds total with matching RGB and every exported resource. Cancellation, an individually killed worker, corruption/driver rejection, exact source edit/reset and GUI source viewing/reopening are verified. The older binary-backed game-map trace remains output-identical without an additional preparation scan. These results complete8.8's supported program path; they do not close complete GPU-state checkpoints or percentile latency acceptance.
-
-Existing binary-only traces can reuse a previously collected and checksum-verified application cache. The runner exports a bounded binary inventory; one host scan matches exact binary format/length/SHA256 to serialized engine stage keys and genuine GLSL. All matches are materialized in the existing trace-hash-scoped source companion and transported by Save As. Ordinary replay may enrich from local cache, but may not stop/relaunch the application or collect protected files implicitly. Captured GLSL remains preferred; unmatched binaries remain explicitly opaque. The shared Vulkan/GLES UI consumes these backend sources without another editor implementation.
-
-The backend setup builds both capture agent and owned replay runner from pinned local apitrace sources. Release packaging verifies both binaries' capability sidecars and includes their licenses. Python is development/build tooling only; native capture/replay has no Python/PYD runtime or RenderDoc dependency.
-
-General buffer/mesh/shader-editing and subresource/diagnostic parity are now tracked as required implementation, rather than indefinitely deferred. Complete checkpoints, compact/repeated replayable captures, external-image/persistent-write coverage and broad driver compatibility remain unaccepted. Doctor/describe must follow actual per-operation capability and evidence. User verification is required before marking GUI acceptance tasks complete.
+Source-backed replay supports isolated program-binary preparation. Cache keys cover link inputs, trace identity and driver compatibility. The runner preserves source for inspection and falls back to original GLSL when a prepared binary cannot be used. [Program-cache implementation](PROGRAM_CACHE.md)
 
 ## 2026-12-03 resident boundary-state milestone
 

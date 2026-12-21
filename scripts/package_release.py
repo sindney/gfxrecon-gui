@@ -334,6 +334,25 @@ def verify_cli(package, settings_dir):
             raise ValueError(f"{CLI} doctor resolved '{key}' to {reported}, expected the bundled {path}")
         if entry.get("available") is not True:
             raise ValueError(f"{CLI} doctor reports bundled tool '{key}' unavailable: {entry}")
+    code, document = run_cli(package, ["doctor", "gles", "--operation", "live_shader_diagnostics",
+                                      "--settings-dir", str(settings_dir)], cwd, environment)
+    live = document.get("result", {}).get("live_shader_diagnostics", {})
+    if code or document.get("ok") is not True or live.get("protocol_version") != 1 or \
+            set(live.get("views", [])) != {"solid", "tint", "uv", "uv_density", "program_id"}:
+        raise ValueError(f"Bundled GLES agent does not provide the release live diagnostics views: {document}")
+    density = document.get("result", {}).get("live_triangle_density", {})
+    if density.get("supported") is not True or density.get("protocol_version") != 1:
+        raise ValueError(f"Bundled GLES agent does not support live triangle density: {document}")
+    code, document = run_cli(package, ["capture", "android-gles", "live-apply", "--view", "program_id",
+                                      "--identity", "12ffdf:17:0123456789abcdef", "--color-slot", "1",
+                                      "--session", str(settings_dir / "absent-session")], cwd, environment)
+    if code != 1 or document.get("error", {}).get("code") != "no_session":
+        raise ValueError(f"{CLI} did not validate a program_id rule before checking its session: {document}")
+    invalid_rules = settings_dir / "invalid-live-rules.json"
+    invalid_rules.write_text('{"schema":2,"rules":[]}', encoding="utf-8")
+    code, document = run_cli(package, ["capture", "android-gles", "live-apply", "--rules", str(invalid_rules)], cwd, environment)
+    if code != 2 or document.get("error", {}).get("code") != "usage" or "schema" not in document["error"].get("message", ""):
+        raise ValueError(f"{CLI} did not report the invalid rule file as a usage error: {document}")
     retrace = package / WGL_FILES[0]
     if retrace.is_file():
         result = subprocess.run([str(retrace), "--help"], cwd=cwd, env=environment, capture_output=True,

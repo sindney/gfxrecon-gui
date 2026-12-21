@@ -37,6 +37,8 @@ CliError GlesError(int exitCode, const std::string& code, const std::string& mes
         {"no_session", {kFailed, "no_session"}}, {"wrong_device", {kFailed, "wrong_device"}},
         {"app_not_running", {kFailed, "app_not_running"}}, {"agent_unresponsive", {kFailed, "agent_unresponsive"}},
         {"capture_busy", {kFailed, "capture_busy"}}, {"invalid_request", {kUsage, "invalid_request"}},
+        {"screenshot_failed", {kFailed, "screenshot_failed"}}, {"rule_ack_mismatch", {kFailed, "rule_ack_mismatch"}},
+        {"density_unavailable", {kFailed, "density_unavailable"}},
     };
     const auto found = codes.find(code);
     Json detail{{"diagnostics", diagnostics.u8string()}, {"reason", error.what()}};
@@ -62,7 +64,7 @@ Json DoctorGles(Context& context, const Args& args) {
     const auto operation = args.Get("operation");
     const bool stateOperation=operation=="pipeline_inspection"||operation=="shader_inspection"||operation=="shader_edit"||operation=="mesh_inspection"||operation=="texture_subresource_selection"||operation=="subdraw_selection"||operation=="draw_diagnostics"||operation=="checkpoint_audit"||operation=="application_shader_sources";
     const bool replayOperation = operation == "frame_replay" || operation == "draw_replay" || operation == "image_readback"||operation=="program_preparation"||operation=="resident_state_replay"||stateOperation;
-    if (!operation.empty() && !replayOperation && operation != "capture" && operation != "trace_validation" && operation != "offline_inspection" && operation != "gui_integration")
+    if (!operation.empty() && !replayOperation && operation != "capture" && operation != "trace_validation" && operation != "offline_inspection" && operation != "gui_integration" && operation != "live_shader_diagnostics" && operation != "live_triangle_density")
         throw GlesError(kMissingTool, "unsupported_capability", "Android GLES " + operation + " is unsupported",
             {{"operation", operation}, {"supported_operations", Json::array({"capture", "trace_validation", "offline_inspection"})}});
     const auto validator = InspectGlesValidator(context.tools, context.cancel);
@@ -108,7 +110,22 @@ Json DoctorGles(Context& context, const Args& args) {
         throw GlesError(kMissingTool,"missing_capability","Build the current owned GLES runner for source-backed draw diagnostics",{{"runner",runner}});
     if(operation=="checkpoint_audit"&&runner.value("checkpoint_audit_protocol",0)!=1)
         throw GlesError(kMissingTool,"missing_capability","Build the current owned GLES runner for a non-restorable boundary inventory",{{"runner",runner}});
+    const auto liveProtocol = GlesLiveAgentProtocol(agent);
+    Json live{{"supported", liveProtocol == kGlesLiveProtocol}, {"protocol_version", liveProtocol},
+        {"hook_profile", "full"}, {"views", liveProtocol == kGlesLiveProtocol ? agent.value("live_views", Json::array()) : Json::array()},
+        {"draw_counts_available", true},
+        {"draw_counts_with", "start --live-diagnostics (full coverage); --hook-profile live reports them as unavailable"},
+        {"launch_cost", "Source retention can increase launch time while the application compiles GLSL"}};
+    const int densityProtocol = agent.value("live_triangle_density_protocol", 0);
+    Json density{{"supported", liveProtocol == kGlesLiveProtocol && densityProtocol == 1}, {"protocol_version", densityProtocol},
+        {"requires", "Draw interception, a full program identity and OpenGL ES 3.1 or newer (3.2 for indexed draws)"}};
+    if (operation == "live_shader_diagnostics" && liveProtocol != kGlesLiveProtocol)
+        throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent does not implement live shader diagnostics",
+            {{"live_shader_diagnostics", live}, {"agent", agent}});
+    if (operation == "live_triangle_density" && !density.at("supported").get<bool>())
+        throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent does not implement live triangle density", {{"agent", agent}});
     return {{"backend", kGlesBackend}, {"api", kGlesApi}, {"capabilities", GlesCapabilities(validator, agent, captureReady)}, {"android_replay", runner},
+            {"live_shader_diagnostics", live}, {"live_triangle_density", density},
             {"agent", agent}, {"validator", {{"path", validator.path}, {"version", validator.version}, {"available", validator.available}}}};
 }
 struct GlesSetup {
@@ -177,6 +194,19 @@ Json StartGles(Context& context, const Args& args) {
     if (args.Has("frames") || args.Has("duration-ms") || args.Has("max-bytes"))
         throw Usage("Capture bounds belong to 'capture android-gles trigger'; 'start' only launches the game with an idle agent");
     auto setup = SetupGles(context, args);
+    setup.options.liveDiagnostics = args.Has("live-diagnostics");
+    // A live session launches with source retention, which compiles every program from GLSL.
+    // The shared capture timeout must not be mistaken for a hang while that happens.
+    if (setup.options.liveDiagnostics && !context.timeout.count()) setup.options.timeout = std::chrono::seconds(900);
+    if (args.Has("hook-profile")) {
+        const auto profile = args.Get("hook-profile");
+        if (profile != "full" && profile != "live") throw Usage("--hook-profile must be full or live");
+        setup.options.hookProfile = profile;
+    }
+    if (args.Has("draw-counts")) {
+        if (!args.Has("live-diagnostics")) throw Usage("--draw-counts requires --live-diagnostics");
+        setup.options.hookDraws = true;
+    }
     const auto diagnostics = setup.options.output / ("job-" + setup.options.jobId) / "diagnostics.log";
     GlesSessionResult session;
     try { session = StartAndroidGles(setup.device, setup.options); }
@@ -185,7 +215,11 @@ Json StartGles(Context& context, const Args& args) {
     return {{"backend", kGlesBackend}, {"api", kGlesApi}, {"state", "idle"}, {"job_id", session.jobId}, {"serial", session.serial},
         {"package", session.package}, {"pid", session.pid}, {"session", session.directory.u8string()},
         {"journal", session.journal.u8string()}, {"diagnostics", session.diagnostics.u8string()},
-        {"next", "capture android-gles trigger --session " + session.directory.u8string() + " --frames N"}};
+        {"hook_profile", session.hookProfile}, {"live_diagnostics", session.liveDiagnostics},
+        {"live_diagnostics_protocol", session.liveProtocol}, {"draw_counts_available", session.drawCounts},
+        {"next", session.liveDiagnostics ?
+            "capture android-gles live-list --session \"" + session.directory.u8string() + "\" --inventory-file" :
+            "capture android-gles trigger --session \"" + session.directory.u8string() + "\" --frames N"}};
 }
 // Opens the session's journal for trigger/stop; the device is the one the session was started on.
 struct OpenSession { std::filesystem::path journal; AdbConnection device; };
@@ -200,9 +234,12 @@ OpenSession OpenGlesSession(Context& context, const Args& args) {
     catch (const std::exception& error) { throw GlesError(kFailed, "invalid_json", std::string("Unreadable GLES journal: ") + error.what()); }
     if (journal.value("schema", 0) != kGlesJournalSchema || !journal.contains("package") || journal.value("serial", std::string{}).empty())
         throw GlesError(kFailed, "invalid_json", "Not a GLES session journal", {{"journal", path.u8string()}});
+    const auto serial = journal.at("serial").get<std::string>();
+    if (!context.serial.empty() && context.serial != serial)
+        throw GlesError(kFailed, "wrong_device", "GLES session belongs to " + serial, {{"serial", context.serial}, {"session_serial", serial}});
     const auto adb = ToolPath(context, "adb");
     if (adb.empty()) throw GlesError(kMissingTool, "missing_tool", "Configure ADB for Android GLES capture");
-    return {path, AdbConnection{adb, journal.at("serial").get<std::string>(), context.cancel}};
+    return {path, AdbConnection{adb, serial, context.cancel}};
 }
 Json TriggerGles(Context& context, const Args& args) {
     const auto open = OpenGlesSession(context, args);
@@ -243,17 +280,132 @@ Json StopGles(Context& context, const Args& args) {
     }
     catch (const std::exception& error) { MapGlesFailure(error, open.journal.parent_path() / "diagnostics.log", context.cancel && context.cancel->load()); }
 }
+// ---- Live shader diagnostics: list, apply, clear, status, screenshot on an open session ----
+// The rule-set file is validated on the host before anything contacts the device.
+std::vector<GlesLiveRule> ValidateGlesLiveRuleSet(const std::string& text) {
+    try { return ParseGlesLiveRules(text); }
+    catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        if (message.rfind("usage: ", 0) == 0) throw Usage(message.substr(7));
+        throw;
+    }
+}
+std::vector<GlesLiveRule> ReadGlesLiveRules(const std::string& path) {
+    const auto file = std::filesystem::absolute(std::filesystem::u8path(path));
+    std::error_code error;
+    const auto bytes = std::filesystem::file_size(file, error);
+    if (error || !std::filesystem::is_regular_file(file, error)) throw Usage("Rule-set file is unreadable: " + path);
+    if (bytes > kGlesLiveRuleFileBytes) throw Usage("Rule-set file exceeds the " + std::to_string(kGlesLiveRuleFileBytes) + " byte bound");
+    std::ifstream input(file, std::ios::binary);
+    if (!input) throw Usage("Rule-set file is unreadable: " + path);
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    return ValidateGlesLiveRuleSet(text);
+}
+Json LiveGles(Context& context, const Args& args, const std::string& action) {
+    const bool saveInventory = args.Has("inventory-file");
+    if (saveInventory && action != "list") throw Usage("--inventory-file is only supported by live-list");
+    if (args.Has("label") && action != "screenshot") throw Usage("--label is only supported by live-screenshot");
+    if (args.Has("tile-size") && action != "density") throw Usage("--tile-size is only supported by live-density");
+    for (const char* option : {"rules", "view", "match", "identity", "varying", "scale", "all", "color-slot"}) {
+        if (!args.Has(option)) continue;
+        if (action == "density" && std::string(option) == "identity") continue;
+        if (action != "apply") throw Usage(std::string("--") + option + " is only supported by live-apply");
+        if (std::string(option) != "rules" && std::string(option) != "view" && !args.Has("view"))
+            throw Usage(std::string("--") + option + " requires --view");
+    }
+    GlesLiveDiagnosticsOptions options;
+    options.requestId = args.Get("request-id");
+    options.label = args.Get("label");
+    if (context.timeout.count()) options.timeout = context.timeout;
+    if (action == "density") {
+        options.identity = args.Get("identity");
+        if (options.identity.empty()) throw Usage("live-density requires --identity CONTEXT:PROGRAM:DIGEST");
+        const auto tile = args.Number("tile-size", 16);
+        if (tile < 1 || tile > 256) throw Usage("--tile-size must be in [1, 256]");
+        options.tileSize = unsigned(tile);
+    }
+    // Every rule is read and validated here, before the session or the device is consulted: an
+    // unreadable file, an unknown view or shader source is a usage error (exit code 2).
+    for (const auto& file : args.All("rules")) {
+        auto parsed = ReadGlesLiveRules(file);
+        options.rules.insert(options.rules.end(), parsed.begin(), parsed.end());
+    }
+    if (action == "apply" && !args.Has("view") && !args.Has("rules"))
+        throw Usage("apply needs --rules FILE, or --view NAME with --match TEXT, --identity ID or --all");
+    if (args.Has("view")) {
+        GlesLiveRule rule;
+        rule.view = args.Get("view");
+        rule.match = args.Get("match");
+        rule.identity = args.Get("identity");
+        rule.varying = args.Get("varying");
+        if (args.Has("scale")) {
+            const auto scale = args.Get("scale");
+            size_t consumed = 0;
+            try { rule.scale = std::stod(scale, &consumed); }
+            catch (const std::exception&) { throw Usage("--scale must be a number"); }
+            if (consumed != scale.size()) throw Usage("--scale must be a number");
+            if (!(rule.scale > 0.0 && rule.scale <= 4096.0)) throw Usage("--scale must be in (0, 4096]");
+        }
+        if (rule.view == "triangle_density") throw Usage("Use live-density to sample projected triangle density");
+        if (rule.view == "screen_size") throw Usage("Live screen_size is unavailable; it requires measuring projected primitives");
+        if (!GlesLiveViewKnown(rule.view)) throw Usage("Unknown built-in view: " + rule.view);
+        if (args.Has("color-slot")) {
+            const auto slot = args.Number("color-slot", 0);
+            if (slot < 1 || slot > 3) throw Usage("--color-slot must be 1, 2, or 3");
+            rule.colorSlot = int(slot);
+        }
+        rule.all = args.Has("all");
+        if (!rule.all && rule.match.empty() && rule.identity.empty()) throw Usage("--view needs --match TEXT, --identity ID or --all");
+        options.rules.push_back(rule);
+    }
+    if (options.rules.size() > 16) throw Usage("A rule set is limited to 16 rules");
+    if (action == "apply") options.rules = ValidateGlesLiveRuleSet(GlesLiveRulesJson(options.rules).dump());
+    const auto open = OpenGlesSession(context, args);
+    options.session = open.journal;
+    options.progress = [&](const std::string& text) { context.Progress(text); };
+    GlesLiveDiagnosticsResult result;
+    try { result = GlesLiveDiagnostics(open.device, options, action); }
+    catch (const DeviceBusy& error) { throw GlesError(kFailed, "device_busy", error.what(), {{"serial", open.device.serial}}); }
+    catch (const std::exception& error) {
+        const std::string text = error.what();
+        if (text.rfind("usage:", 0) == 0) throw Usage(text.substr(6));
+        MapGlesFailure(error, open.journal.parent_path() / "diagnostics.log", context.cancel && context.cancel->load());
+    }
+    Json output{{"backend", kGlesBackend}, {"api", kGlesApi}, {"action", action}, {"request_id", result.requestId},
+        {"session", open.journal.parent_path().u8string()}};
+    if (action == "density") {
+        output["density"] = std::move(result.density);
+        return output;
+    }
+    if (!saveInventory) output["status"] = std::move(result.status);
+    else {
+        // Always write under the session in a request-specific file. Keep contract metadata on stdout.
+        const auto directory = open.journal.parent_path() / "live";
+        std::filesystem::create_directories(directory);
+        const auto path = directory / ("inventory-" + result.requestId + ".json");
+        if (std::filesystem::exists(path)) throw Usage("Inventory file already exists; use a fresh request ID");
+        AtomicJson(path, result.status);
+        output["inventory_file"] = path.u8string();
+        output["program_count"] = result.status.value("programs", Json::array()).size();
+        result.status.erase("programs");
+        output["status"] = std::move(result.status);
+    }
+    if (!result.screenshot.empty()) {
+        output["image"] = result.screenshot.u8string();
+        output["record"] = result.record.u8string();
+        output["note"] = "A screenshot of the device taken while the game was running; this is not a replayed frame.";
+    }
+    return output;
+}
 Json AndroidGlesCommand(Context& context, const Args& args) {
     const auto action = args.positional.empty() ? std::string{} : args.positional.front();
     if (action.empty()) return CaptureAndroidGles(context, args);
-    if(action=="sources"){
-        auto setup=SetupGles(context,args);if(!args.Has("program-cache"))throw Usage("--program-cache is required for source collection");
-        return CollectAndroidGlesProgramCache(setup.device,setup.options,args.Get("program-cache"),args.Get("shader-database"));
-    }
     if (action == "start") return StartGles(context, args);
     if (action == "trigger") return TriggerGles(context, args);
     if (action == "stop") return StopGles(context, args);
-    throw Usage("Unknown action '" + action + "'; expected start, trigger, stop or sources (omit for a launch-time capture)");
+    if (action == "live-list" || action == "live-apply" || action == "live-clear" || action == "live-status" || action == "live-screenshot" || action == "live-density")
+        return LiveGles(context, args, action.substr(5));
+    throw Usage("Unknown action '" + action + "'; expected start, trigger, stop or a live diagnostics action (run --help)");
 }
 // Restores owned state from a GLES job journal, e.g. after the CLI was killed or the device was unplugged.
 // Unlike capture, this is safe to expose while the capture capability is still gated: it only releases
@@ -450,13 +602,26 @@ void RegisterGlesCommands() {
         }});
     Register({"capture", "restore-gles", "Android: release state owned by an interrupted GLES capture job (debug-app, forward, staged files) from its device-journal.json", {},
         {{"session", "DIR", "GLES job directory or its device-journal.json", false, true}}, RestoreGles});
-    Register({"capture", "android-gles", "Android: apitrace/GLES capture with JDWP-only injection, bounded recording, validation and recovery. No action: finite launch-time capture. 'start': launch the game with the agent idle; 'trigger': record N frames on demand; 'stop': release the session", {"[ACTION]"},
+    Register({"capture", "android-gles", "Android: apitrace/GLES capture with JDWP-only injection, bounded recording, validation and recovery. No action: finite launch-time capture. 'start': launch the app with the agent idle; 'trigger': record N frames on demand; 'stop': release the session; 'live-list|live-apply|live-clear|live-status|live-screenshot|live-density': live diagnostics", {"[ACTION]"},
         {{"package", "PKG", "Debuggable ARM64 Android package (launch-time capture, start)"},
-         {"session", "DIR", "Session directory printed by 'start' (trigger, stop)"},
+         {"session", "DIR", "Session directory printed by 'start' (trigger, stop, live actions)"},
          {"full-history", "", "Experimental start-only complete-history baseline; higher overhead, one trigger per session"},
+         {"live-diagnostics", "", "start: enable live shader diagnostics (full hook coverage by default)"},
+         {"hook-profile", "NAME", "start: full or live (default: full; live registers only glGet*, glUseProgram, glUniform*)"},
+         {"draw-counts", "", "start: add the draw entry points to the live profile so per-program draw counts are available"},
+         {"rules", "FILE", "live-apply: rule-set file (gles-live-rules/1 JSON); repeatable"},
+         {"view", "NAME", "live-apply: built-in view: solid, tint, uv, uv_density, program_id"},
+         {"all", "", "live-apply: select every program bound while the rule is enabled"},
+         {"match", "TEXT", "live-apply: select programs whose fragment source contains this text"},
+         {"identity", "ID", "live-apply, live-density: select one program by full '<context>:<program>:<digest>' identity"},
+         {"tile-size", "PX", "live-density: tile edge in pixels (1 through 256, default 16)"},
+         {"varying", "NAME", "live-apply: fragment input carrying UVs (uv, uv_density)"},
+         {"scale", "N", "live-apply: UV tiling or UV density gain"},
+         {"color-slot", "N", "live-apply: program_id color slot (1-3); requires a full --identity"},
+         {"label", "NAME", "live-screenshot: label for the image and its record"},
+         {"request-id", "ID", "Live action: explicit request ID"},
+         {"inventory-file", "", "live-list: write the full inventory under the session and return a compact summary"},
          {"allow-program-binaries", "", "Compatibility opt-out of the default source-retention capability profile"},
-         {"program-cache", "PATH", "sources: read an application-owned GLSL ProgramBinaryCache through its early debugger context"},
-         {"shader-database", "PATH", "sources: also read the application-owned Saved/preloadshader.sqlite at the same early breakpoint"},
          {"history-max-bytes", "N", "Full-history total compressed byte cap (default 512 MiB)"},
          {"history-duration-ms", "MS", "Full-history total session time cap (default 180000)"},
          {"retain-device-files", "", "Diagnostic trigger: retain device trace/status for inspected explicit cleanup"},
@@ -465,18 +630,18 @@ void RegisterGlesCommands() {
          {"max-bytes", "N", "Optional trace byte bound"},
          {"flush-ms", "MS", "Agent flush interval (default 250)", false, false, "250"},
          {"activity", "COMPONENT", "Explicit activity component (default: resolve the package launcher)"},
-         {"launch-hook", "COMMAND", "Generic launch-hook words/preset, e.g. --graphics-api gles"},
+         {"launch-hook", "COMMAND", "Additional Android activity launch arguments"},
          {"args", "TEXT", "Launch arguments passed to the activity"},
          {"out", "DIR", "Output root; each job creates a unique job-<id> directory"}}, AndroidGlesCommand});
-    Register({"shader","gles-sources","Associate genuine application GLSL through an exact program-binary/cache match",{},
-        {{"capture","FILE","Original GLES trace",true},{"program-cache","FILE","Host copy of UE program cache",true},{"shader-database","FILE","Host copy of preloadshader.sqlite",true},{"binary-sha","SHA256","Exact captured driver program binary",true},{"binary-format","N","Captured GL binary format",true},{"binary-bytes","N","Captured binary byte length",true}},
-        [](Context& context,const Args& args)->Json{
-            const auto imported=OpenCapture(context,std::filesystem::u8path(args.Get("capture")));if(!imported.capture->IsGles())throw Usage("Source association requires a GLES capture");
-            const Json binary{{"sha256",args.Get("binary-sha")},{"format",std::stoull(args.Get("binary-format"),nullptr,0)},{"bytes",args.Number("binary-bytes",0)}};
-            const auto program=ResolveGlesApplicationSources(std::filesystem::u8path(args.Get("program-cache")),std::filesystem::u8path(args.Get("shader-database")),binary,context.cancel);AttachGlesProgramSources(*imported.capture,program,context.cancel);
-            return {{"source_companion",GlesProgramSourcesPath(imported.capture->source).u8string()},{"program",program}};
+    Register({"shader", "gles-sources", "Import a trace-bound GLES program source companion", {},
+        {{"capture", "FILE", "Original GLES trace", true}, {"source-pack", "FILE", "GLSL program source companion JSON", true}},
+        [](Context& context, const Args& args) -> Json {
+            const auto imported = OpenCapture(context, std::filesystem::u8path(args.Get("capture")));
+            if (!imported.capture->IsGles()) throw Usage("Source association requires a GLES capture");
+            const auto count = ImportGlesProgramSources(*imported.capture, std::filesystem::u8path(args.Get("source-pack")), context.cancel);
+            return {{"source_companion", GlesProgramSourcesPath(imported.capture->source).u8string()}, {"programs", count}};
         }});
     Register({"doctor", "gles", "Report bounded Android GLES backend capabilities, unsupported operations, agent identity and pinned validator", {},
-        {{"operation", "NAME", "Probe capture, browsing, replay, resident state or selected-call inspection"}}, DoctorGles});
+        {{"operation", "NAME", "Probe capture, browsing, replay, live_shader_diagnostics, live_triangle_density or selected-call inspection"}}, DoctorGles});
 }
 } // namespace gfx::cli

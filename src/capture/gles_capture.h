@@ -25,6 +25,13 @@ struct GlesCaptureOptions {
     bool fullHistory = false;
     bool retainShaderSources = true;
     uint64_t historyMaxBytes = 536870912, historyDurationMs = 180000;
+    // Live shader diagnostics session: the agent answers gles-live-diagnostics/1 requests on the job
+    // directory. Off for a plain capture session.
+    bool liveDiagnostics = false;
+    // Hook profile for the agent: "full" (default) or "live" (the entry points live diagnostics needs).
+    std::string hookProfile = "full";
+    // Adds the draw entry points to the "live" profile so per-program draw counts are available.
+    bool hookDraws = false;
     // Diagnostic overrides merged into the agent config (e.g. {"hooks":"none"}); empty for normal use.
     Json agentOptions = Json::object();
     std::filesystem::path agent, validator;
@@ -48,6 +55,12 @@ struct GlesCaptureResult {
 struct GlesSessionResult {
     std::filesystem::path directory, journal, diagnostics;
     std::string jobId, serial, package, pid;
+    // Live shader diagnostics: true when the session's agent implements the protocol and the
+    // session was started with live diagnostics enabled.
+    bool liveDiagnostics = false;
+    int liveProtocol = 0;
+    std::string hookProfile;
+    bool drawCounts = false;
 };
 struct GlesTriggerOptions {
     std::filesystem::path session;   // job directory or device-journal.json
@@ -64,6 +77,55 @@ struct GlesValidatorResult {
     uint64_t calls = 0, frames = 0;
     std::string output;
 };
+// ---- Live shader diagnostics ---------------------------------------------------------------------------
+// The host never sends shader text: a rule names a built-in view and selects programs by fragment
+// source text or by program identity. The agent's answer is the diagnostics status record.
+constexpr const char* kGlesLiveControlSchema = "gles-live-diagnostics/1";
+constexpr const char* kGlesLiveStatusSchema = "gles-live-diagnostics-status/1";
+constexpr int kGlesLiveProtocol = 1;
+constexpr uint64_t kGlesLiveRuleFileBytes = 256 * 1024;
+struct GlesLiveRule {
+    bool enabled = true;
+    std::string view = "solid";
+    std::string match;       // fragment source text; selects every program whose source contains it
+    bool all = false;        // selects every program bound while the rule is enabled
+    std::string identity;    // "<context>:<program>:<digest>" or "<program>:<digest>"
+    std::string varying;     // UV views: the fragment input carrying UVs (default: first UV-like input)
+    double scale = 0;        // view parameter; 0: the view's default
+    int colorSlot = 0;       // program_id only: a unique palette slot in [1, 3]
+};
+struct GlesLiveDiagnosticsOptions {
+    std::filesystem::path session;   // job directory or device-journal.json
+    std::string requestId;           // optional; generated when empty
+    std::vector<GlesLiveRule> rules; // apply only
+    std::string label;               // screenshot only
+    std::string identity;            // density only
+    unsigned tileSize = 16;
+    std::chrono::seconds timeout{30}, ackTimeout{15};
+    std::chrono::milliseconds deviceLossGrace{10000};
+    std::function<void(const std::string&)> progress;
+};
+struct GlesLiveDiagnosticsResult {
+    std::string requestId, action;
+    Json status;                      // the agent's diagnostics status record
+    std::filesystem::path screenshot; // screenshot only
+    std::filesystem::path record;     // screenshot only: the rule set, counters and time beside the image
+    Json density;                     // density only: summary and artifact paths
+};
+// Pure, device-free helpers used by the CLI, the GUI and the tests.
+std::vector<std::string> GlesLiveViews();
+bool GlesLiveViewKnown(const std::string& view);
+// Parses and validates a rule-set file: gles-live-rules/1 JSON ({"rules": [...]} or a bare array).
+// Throws "usage: ..." before anything contacts the device.
+std::vector<GlesLiveRule> ParseGlesLiveRules(const std::string& text);
+Json GlesLiveRulesJson(const std::vector<GlesLiveRule>& rules);
+Json GlesLiveRequestJson(const std::string& requestId, const std::string& action, const std::vector<GlesLiveRule>& rules);
+// The protocol version an agent manifest declares (0 when the agent has no live diagnostics).
+int GlesLiveAgentProtocol(const Json& capability);
+// One finite live diagnostics action on an open session: list, apply, clear, status, screenshot or density.
+// Each checks the session, the device, the application and the agent's protocol before writing anything.
+GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
+                                              const std::string& action);
 // Pure, device-free contract helpers used by CLI and tests.
 Json GlesAgentConfig(const GlesCaptureOptions& options, const std::string& remoteDirectory, const std::string& agentSha256);
 Json ValidateGlesComplete(const Json& complete, const std::string& sha256, uint64_t bytes, const Json& validatorInfo);
@@ -86,8 +148,4 @@ GlesCaptureResult TriggerAndroidGles(const AdbConnection& adb, const GlesTrigger
 // Force-stops the game and releases everything the session owns (debug-app, staged files, forwards).
 Json StopAndroidGles(const AdbConnection& adb, const std::filesystem::path& session,
                      const std::function<void(const std::string&)>& progress = {});
-// Copies an application-owned UE GLES program cache at the established early
-// debugger breakpoint, then restores the stopped app and owned debug state.
-// Source caches are read only; no permissions or engine settings are changed.
-Json CollectAndroidGlesProgramCache(const AdbConnection& adb,const GlesCaptureOptions& options,const std::string& source,const std::string& shaderDatabase={});
 } // namespace gfx

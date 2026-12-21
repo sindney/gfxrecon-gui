@@ -70,7 +70,7 @@ After the user approved implementation, one bounded ten-second Perfetto trace re
 
 Observed system-wide ranges were 0-726.48 million clocks/second, 0-100 percent shader activity, and 0-7.09 GB/s texture read bandwidth. These establish successful sampled collection only. They do not validate the instantaneous-frequency interpretation, normalized utilization semantics, or isolation from background GPU users.
 
-The independently launched sample replay did not complete: that sample was captured on Adreno 850 and the connected GPU is 840, with unsupported feature warnings. No samples are attributed to a successful replayed frame. The matching three-frame game capture is used separately for timestamp validation. The trace/helper and newly created PID file were cleaned from the phone, the producer unregistered, and no active tracing session remained. No production counter integration was added.
+The independently launched sample replay did not complete: that sample was captured on Adreno 850 and the connected GPU is 840, with unsupported feature warnings. No samples are attributed to a successful replayed frame. Independent fixtures are used for timestamp validation. The trace/helper and newly created PID file were cleaned from the phone, the producer unregistered, and no active tracing session remained. No production counter integration was added.
 
 Evidence retained outside Git: `.sessions/gpu-profiling-probe/counter-sampling-1793586845080702300/sampling-smoke-result.json`, `counter-smoke.perfetto-trace`, and `decoded-gpu-counter-samples.json` in the same directory.
 

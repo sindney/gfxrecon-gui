@@ -90,7 +90,7 @@ ImGuiTest* RegisterThemeRecording(ImGuiTestEngine* engine, const char* outputPat
         std::getenv("GFXRECON_GUI_DEMO_SERIAL")) {
         for (int index = 0; index < engine->TestsAll.Size; ++index) {
             auto* candidate = engine->TestsAll[index];
-            if (std::strcmp(candidate->Name, "game-map-demo") != 0) continue;
+            if (std::strcmp(candidate->Name, "capture-demo") != 0) continue;
             return candidate;
         }
     }

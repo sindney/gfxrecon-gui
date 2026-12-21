@@ -63,7 +63,7 @@ std::optional<std::string> OpenFileDialog(const char* filterName,
     nfdresult_t result = NFD_OpenDialogU8_With(&outPath, &args);
 
     // The modal dialog can swallow modifier key-up events, leaving e.g. Ctrl
-    // stuck in ImGui's key state (marp-gui / ue4_memreporter fix).
+    // stuck in ImGui's key state.
     ImGui::GetIO().ClearInputKeys();
 
     std::optional<std::string> selected;

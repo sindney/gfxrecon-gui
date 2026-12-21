@@ -80,11 +80,21 @@ def prepare_source(source: Path, work: Path, capture: bool = True):
     run([sys.executable, str(GENERATOR), "--source", str(staged), "--generated", str(generated)])
     shutil.copy2(generated / "gles_hook_table.cpp", staged / "wrappers" / "gles_hook_table.cpp")
     shutil.copy2(generated / "gles_android_dispatch.cpp", staged / "wrappers" / "gles_android_dispatch.cpp")
-    for name in ("gles_agent.cpp", "gles_agent.hpp", "gles_source_policy.hpp", "gles_hook_table.hpp", "sha256.c", "sha256.h"):
+    for name in ("gles_agent.cpp", "gles_agent.hpp", "gles_source_policy.hpp", "gles_hook_table.hpp", "gles_hook_profile.hpp",
+                 "gles_live_diagnostics.cpp", "gles_live_diagnostics.hpp", "gles_live_rules.hpp", "sha256.c", "sha256.h"):
         shutil.copy2(XHOOK.parent / "tools" / name, staged / "wrappers" / name)
     for name in XHOOK.glob("*"):
         if name.is_file():
             shutil.copy2(name, staged / "wrappers" / name.name)
+    # The pinned apitrace checkout lists the agent's sources in its own wrappers/CMakeLists.txt.
+    # The live diagnostics module is owned by this repository, so it is added to the staged copy
+    # here instead of changing the pinned submodule.
+    cmake = staged / "wrappers" / "CMakeLists.txt"
+    text = cmake.read_text(encoding="utf-8")
+    anchor = "            gles_agent.cpp\n"
+    if anchor not in text:
+        raise ValueError("Pinned apitrace wrappers/CMakeLists.txt no longer lists gles_agent.cpp")
+    cmake.write_text(text.replace(anchor, anchor + "            gles_live_diagnostics.cpp\n", 1), encoding="utf-8")
     return staged
 
 
@@ -127,6 +137,9 @@ def build(ndk: Path, source: Path, work: Path, output: Path, lz4_source: Path | 
         "validator": "apitrace info 14.0 (pinned)",
         "validator_binary_sha256": "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46",
         "protocol": "gles-agent-config/1", "operations": ["capture"],
+        "live_shader_diagnostics_protocol": 1, "live_triangle_density_protocol": 1,
+        "hook_profiles": ["full", "live", "none"],
+        "live_views": ["solid", "tint", "uv", "uv_density", "program_id"],
         "capability_enabled": True, "release_gate": "passed tasks 8.1-8.6 on arm64 Android 16",
         "static_cxx_runtime": True,
     }

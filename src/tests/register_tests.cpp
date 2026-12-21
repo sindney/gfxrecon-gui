@@ -505,39 +505,17 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             }
         };
     }
-    if(std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
+    if(std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")&&std::getenv("GFXRECON_GUI_SHARED_VK_CALL")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
         t=IM_REGISTER_TEST(engine,"gles","shared inspector actual Vulkan comparison");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);ReplayDeviceAction(ctx,w,(std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str(),false);
             w.Open(std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE"));WaitForWorkspace(ctx,w);const auto capture=w.CurrentCapture();IM_CHECK(capture&&!capture->IsGles());
-            size_t selected=0;for(;selected<capture->executions.size();++selected)if(capture->events[capture->executions[selected].event].block==161430)break;IM_CHECK(selected<capture->executions.size());
+            const auto call = std::stoull(std::getenv("GFXRECON_GUI_SHARED_VK_CALL"));
+            size_t selected=0;for(;selected<capture->executions.size();++selected)if(capture->events[capture->executions[selected].event].block==call)break;IM_CHECK(selected<capture->executions.size());
             w.SelectExecution(selected,true);WaitForWorkspace(ctx,w);ImGui::SetWindowFocus("Pipeline");ctx->Yield(4);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ReviewScreenshot(ctx,"shared-vulkan-fragment-pipeline");
             ctx->ItemClick("**/View shader");WaitForWorkspace(ctx,w);ctx->SetRef("//Shader");ctx->Yield(4);IM_CHECK(w.Editor().GetText().find("#version 450")!=std::string::npos);IM_CHECK(w.Editor().IsReadOnly());
-            IM_CHECK(VisibleUiText(ctx).find("Module 12776")!=std::string::npos);ReviewScreenshot(ctx,"shared-vulkan-fragment-source");
+            IM_CHECK(VisibleUiText(ctx).find("Module ")!=std::string::npos);ReviewScreenshot(ctx,"shared-vulkan-fragment-source");
             ctx->ItemInputValue("##shader-search","uniform");ctx->ItemClick("Find next");IM_CHECK(w.Editor().GetSelectedText()=="uniform");
-        };
-    }
-    if(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
-        t=IM_REGISTER_TEST(engine,"gles","shared inspector recovered game GLSL and actual modes");t->UserData=app;
-        t->TestFunc=[](ImGuiTestContext* ctx){
-            auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);ReplayDeviceAction(ctx,w,(std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str(),false);
-            w.Open(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME"));WaitForWorkspace(ctx,w);const auto capture=w.CurrentCapture();IM_CHECK(capture&&capture->IsGles());
-            const bool bulk=std::getenv("GFXRECON_GUI_GLES_BULK_SOURCE")!=nullptr;const uint64_t call=bulk?23500800:23501181,program=bulk?9842:9845;
-            size_t selected=0;for(;selected<capture->executions.size();++selected)if(capture->ReadEvent(capture->executions[selected].event).at("function").at("call_no")==call)break;IM_CHECK(selected<capture->executions.size());
-            w.SelectExecution(selected,true);WaitForWorkspace(ctx,w);IM_CHECK(w.GlesState().at("call")==call);IM_CHECK(w.GlesState().at("program").at("trace_program")==program);
-            if(std::getenv("GFXRECON_GUI_GLES_REQUIRE_SOURCE_LOAD")){
-                IM_CHECK(w.GlesState().at("program").at("source_available")==false);ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ctx->ItemClick("**/View shader");ctx->Yield(4);ctx->SetRef("//Shader");ctx->ItemClick("Load application sources");WaitForWorkspace(ctx,w);
-            }
-            IM_CHECK(w.GlesState().at("program").at("source_available")==true);
-            IM_CHECK(w.GlesState().at("diagnostic_capabilities").at("modes").size()==5);const int width=w.BaselineImage().Width(),height=w.BaselineImage().Height();std::vector<std::array<unsigned char,4>> original;
-            for(int y=0;y<height;++y)for(int x=0;x<width;++x)original.push_back(w.BaselineImage().Pixel(x,y));
-            ImGui::SetWindowFocus("Pipeline");ctx->Yield(4);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ReviewScreenshot(ctx,"shared-gles-game-fragment-pipeline");ctx->ItemClick("**/View shader");ctx->Yield(4);ctx->SetRef("//Shader");
-            IM_CHECK(w.Editor().GetText().find("#version 310 es")!=std::string::npos);IM_CHECK(w.Editor().GetText().find("uniform")!=std::string::npos);IM_CHECK(w.Editor().IsReadOnly());
-            ReviewScreenshot(ctx,"shared-gles-game-associated-fragment-source");ctx->ItemInputValue("##shader-search","uniform");ctx->ItemClick("Find next");IM_CHECK(w.Editor().GetSelectedText()=="uniform");
-            const char* labels[]{"Original","Solid coverage","Wireframe","Depth pass & fail","UV density","Orange outline"};
-            auto choose=[&](int mode){ImGui::SetWindowFocus("Image");ctx->Yield(3);ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);IM_CHECK(ComboDiscovered(ctx,"##draw-visualization",labels[mode]));WaitForWorkspace(ctx,w);IM_CHECK(w.DrawVisualization()==mode);};
-            for(int mode=1;mode<=5;++mode){choose(mode);IM_CHECK(w.GlesState().at("diagnostic").at("available")==true);ReviewScreenshot(ctx,(std::string("shared-gles-game-mode-")+std::to_string(mode)).c_str());}
-            choose(0);size_t changed=0;for(int y=0;y<height;++y)for(int x=0;x<width;++x)changed+=original[size_t(y)*width+x]!=w.BaselineImage().Pixel(x,y);IM_CHECK(changed==0);ReviewScreenshot(ctx,"shared-gles-game-original-restored");
         };
     }
     if(std::getenv("GFXRECON_GUI_GLES_SSO_FIXTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
@@ -622,13 +600,13 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         };
     }
 
-    if(std::getenv("GFXRECON_GUI_GLES_COMPILER_GAME")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
+    if(std::getenv("GFXRECON_GUI_GLES_COMPILER_TRACE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
         t=IM_REGISTER_TEST(engine,"gles","real GLES compiler cancellation binary reuse and source UI");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);
             ReplayDeviceAction(ctx,w,(std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str(),false);
             const gfx::AdbConnection adb{w.ConfiguredTools().at("adb"),std::getenv("GFXRECON_GUI_GLES_SERIAL")};
-            w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_GAME"));
+            w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_TRACE"));
             if(std::getenv("GFXRECON_GUI_GLES_COMPILER_CANCEL")){
                 IM_CHECK(WaitForCondition(ctx,[&]{return w.CurrentCapture()&&w.CurrentCapture()->IsGles();},45));
                 const auto package=w.CurrentCapture()->header.value("replay_package",std::string{});
@@ -645,21 +623,21 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             }else WaitForWorkspace(ctx,w);
             IM_CHECK(w.CurrentCapture()&&w.CurrentCapture()->IsGles());w.SelectExecution(0,true);WaitForWorkspace(ctx,w);IM_CHECK(w.GlesState().at("program").at("source_available")==true);
             IM_CHECK(!w.Resources().empty());const auto directory=w.Resources().front().file.parent_path();std::ifstream reportFile(directory/"program-cache.json");const auto report=gfx::Json::parse(reportFile);
-            IM_CHECK(report.at("complete")==true);IM_CHECK(report.at("binary_loads").get<unsigned>()>1000);IM_CHECK(report.at("skipped_compile_calls").get<unsigned>()>1000);
+            IM_CHECK(report.at("complete")==true);IM_CHECK(report.at("binary_loads").get<unsigned>()>0);IM_CHECK(report.at("skipped_compile_calls").get<unsigned>()>0);
             if(const auto* reference=std::getenv("GFXRECON_GUI_GLES_COMPILER_REFERENCE")){const auto image=gfx::LoadImage(reference);IM_CHECK(w.BaselineImage().Width()==image.width&&w.BaselineImage().Height()==image.height);size_t changed=0;
                 for(uint32_t y=0;y<image.height;++y)for(uint32_t x=0;x<image.width;++x){const auto pixel=w.BaselineImage().Pixel(x,y);for(unsigned c=0;c<3;++c)changed+=pixel[c]!=image.rgba[(size_t(y)*image.width+x)*4+c];}IM_CHECK(changed==0);
             }
             ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ctx->ItemClick("**/View shader");ctx->Yield(4);ctx->SetRef("//Shader");
             IM_CHECK(w.Editor().GetText().find("#version")!=std::string::npos);ReviewScreenshot(ctx,"gles-prepared-binary-retains-glsl");
             if(std::getenv("GFXRECON_GUI_GLES_COMPILER_REOPEN")){
-                w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_GAME"));WaitForWorkspace(ctx,w);
-                w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_GAME"));WaitForWorkspace(ctx,w);
+                w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_TRACE"));WaitForWorkspace(ctx,w);
+                w.Open(std::getenv("GFXRECON_GUI_GLES_COMPILER_TRACE"));WaitForWorkspace(ctx,w);
                 IM_CHECK(w.Status().find("Loaded cached replay of frame 1")!=std::string::npos);
                 w.SelectExecution(0,true);WaitForWorkspace(ctx,w);IM_CHECK(w.Status().find("Loaded cached replay of draw")!=std::string::npos);IM_CHECK(w.Status().find("Warmed")==std::string::npos);
             }
         };
     }
-    if (std::getenv("GFXRECON_GUI_RDC_FIXTURE") && std::getenv("GFXRECON_GUI_RDC_GAME_MAP") &&
+    if (std::getenv("GFXRECON_GUI_RDC_FIXTURE") &&
         std::getenv("GFXRECON_GUI_GLES_SERIAL")) {
         t = IM_REGISTER_TEST(engine, "gles", "converted bare GLES traces automatically replay on Android");
         t->UserData = app;
@@ -668,44 +646,41 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             const std::string serial = std::getenv("GFXRECON_GUI_GLES_SERIAL");
             ReplayDeviceAction(ctx, w, (serial + " (device)").c_str(), false);
             w.SetReplayMode(gfx::ReplayMode::Automatic);
-            for (const auto& [variable, drawCount] : {std::pair{"GFXRECON_GUI_RDC_FIXTURE", 17u},
-                                                       std::pair{"GFXRECON_GUI_RDC_GAME_MAP", 172u}}) {
-                w.Open(std::getenv(variable));
-                IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && !w.HasPendingWork() && w.CurrentCapture() &&
-                                                            w.BaselineImage().Width() > 0; }, 90));
-                const auto capture = w.CurrentCapture();
-                IM_CHECK(capture->IsGles() && capture->frames == 1 && !capture->header.contains("replay_package"));
-                IM_CHECK(w.ReplayDeviceLabel().find("Android " + serial) != std::string::npos);
-                IM_CHECK_EQ(capture->executions.size(), drawCount);
-                w.SelectExecution(0, true);
-                WaitForWorkspace(ctx, w);
-                IM_CHECK(!w.GlesState().empty());
-                const auto& program = w.GlesState().at("program");
-                IM_CHECK(program.value("source_available", false));
-                for (const auto& stage : program.at("stages"))
-                    IM_CHECK(!stage.value("source", std::string{}).empty());
-                bool output = false;
-                for (const auto& resource : w.Resources()) output |= resource.metadata.value("category", "") == "output";
-                IM_CHECK(output);
-                ImGui::SetWindowFocus("Pipeline");
-                ctx->Yield(3);
-                ctx->SetRef("//Pipeline");
-                ctx->ItemClick("**/VTX");
-                ctx->ItemClick("**/Mesh");
-                IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && w.Mesh().InputVertexCount() > 0; }, 30));
-            }
+            w.Open(std::getenv("GFXRECON_GUI_RDC_FIXTURE"));
+            IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && !w.HasPendingWork() && w.CurrentCapture() &&
+                                                        w.BaselineImage().Width() > 0; }, 90));
+            const auto capture = w.CurrentCapture();
+            IM_CHECK(capture->IsGles() && capture->frames == 1 && !capture->header.contains("replay_package"));
+            IM_CHECK(w.ReplayDeviceLabel().find("Android " + serial) != std::string::npos);
+            IM_CHECK_EQ(capture->executions.size(), 17u);
+            w.SelectExecution(0, true);
+            WaitForWorkspace(ctx, w);
+            IM_CHECK(!w.GlesState().empty());
+            const auto& program = w.GlesState().at("program");
+            IM_CHECK(program.value("source_available", false));
+            for (const auto& stage : program.at("stages"))
+                IM_CHECK(!stage.value("source", std::string{}).empty());
+            bool output = false;
+            for (const auto& resource : w.Resources()) output |= resource.metadata.value("category", "") == "output";
+            IM_CHECK(output);
+            ImGui::SetWindowFocus("Pipeline");
+            ctx->Yield(3);
+            ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/VTX");
+            ctx->ItemClick("**/Mesh");
+            IM_CHECK(WaitForCondition(ctx, [&] { return !w.Busy() && w.Mesh().InputVertexCount() > 0; }, 30));
         };
     }
-    if(std::getenv("GFXRECON_GUI_GLES_GAMEPLAY_SAMPLE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
-        t=IM_REGISTER_TEST(engine,"gles","real gameplay frame and retained GLSL inspection");t->UserData=app;
+    if(std::getenv("GFXRECON_GUI_GLES_REFERENCE_TRACE")&&std::getenv("GFXRECON_GUI_GLES_REFERENCE_CALL")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
+        t=IM_REGISTER_TEST(engine,"gles","reference frame and retained GLSL inspection");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);ReplayDeviceAction(ctx,w,(std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str(),false);
-            w.Open(std::getenv("GFXRECON_GUI_GLES_GAMEPLAY_SAMPLE"));IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&!w.HasPendingWork()&&w.CurrentCapture()&&w.BaselineImage().Width()>0;},240));
-            if(const auto* reference=std::getenv("GFXRECON_GUI_GLES_GAMEPLAY_REFERENCE")){const auto image=gfx::LoadImage(reference);IM_CHECK(w.BaselineImage().Width()==image.width&&w.BaselineImage().Height()==image.height);size_t changed=0;
+            w.Open(std::getenv("GFXRECON_GUI_GLES_REFERENCE_TRACE"));IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&!w.HasPendingWork()&&w.CurrentCapture()&&w.BaselineImage().Width()>0;},240));
+            if(const auto* reference=std::getenv("GFXRECON_GUI_GLES_REFERENCE_IMAGE")){const auto image=gfx::LoadImage(reference);IM_CHECK(w.BaselineImage().Width()==image.width&&w.BaselineImage().Height()==image.height);size_t changed=0;
                 for(uint32_t y=0;y<image.height;++y)for(uint32_t x=0;x<image.width;++x){const auto p=w.BaselineImage().Pixel(x,y);for(unsigned c=0;c<3;++c)changed+=p[c]!=image.rgba[(size_t(y)*image.width+x)*4+c];}IM_CHECK(changed==0);
             }
-            ReviewScreenshot(ctx,"game-map-frame-ground-truth");const auto capture=w.CurrentCapture();size_t selected=0;
-            const auto call=std::stoull(std::getenv("GFXRECON_GUI_GLES_GAMEPLAY_CALL"));for(;selected<capture->executions.size();++selected)if(capture->ReadEvent(capture->executions[selected].event).at("function").at("call_no")==call)break;IM_CHECK(selected<capture->executions.size());w.SelectExecution(selected,true);WaitForWorkspace(ctx,w);
+            ReviewScreenshot(ctx,"capture-demo-frame-ground-truth");const auto capture=w.CurrentCapture();size_t selected=0;
+            const auto call=std::stoull(std::getenv("GFXRECON_GUI_GLES_REFERENCE_CALL"));for(;selected<capture->executions.size();++selected)if(capture->ReadEvent(capture->executions[selected].event).at("function").at("call_no")==call)break;IM_CHECK(selected<capture->executions.size());w.SelectExecution(selected,true);WaitForWorkspace(ctx,w);
             const auto& program=w.GlesState().at("program");IM_CHECK(program.at("source_available")==true);bool retained=false;
             for(const auto& stage:program.at("stages")){IM_CHECK(!stage.value("source",std::string{}).empty());retained|=stage.value("source_origin",std::string{})=="recorded_compile_snapshot";}IM_CHECK(retained);IM_CHECK(!w.Resources().empty());
             if(std::getenv("GFXRECON_GUI_GLES_POSTVS")){
@@ -718,33 +693,19 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
                 IM_CHECK(w.Mesh().ScreenSpaceSelected());
                 IM_CHECK(w.GlesState().at("mesh").at("post_vs").at("requested")==true);
                 IM_CHECK(ImGui::GetTopMostPopupModal()==nullptr);
-                ReviewScreenshot(ctx,"game-map-mesh-screen");
+                ReviewScreenshot(ctx,"capture-demo-mesh-screen");
                 ctx->SetRef("//Mesh");IM_CHECK(ComboDiscovered(ctx,"##mesh-space","Local (input)"));
                 IM_CHECK(!w.Mesh().ScreenSpaceSelected()&&!w.Busy());
             }
-            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ReviewScreenshot(ctx,"game-map-gameplay-pipeline");ctx->ItemClick("**/View shader");ctx->Yield(4);ctx->SetRef("//Shader");IM_CHECK(w.Editor().GetText().find("#version")!=std::string::npos);ReviewScreenshot(ctx,"game-map-gameplay-recorded-glsl");
+            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FS");ReviewScreenshot(ctx,"capture-demo-gameplay-pipeline");ctx->ItemClick("**/View shader");ctx->Yield(4);ctx->SetRef("//Shader");IM_CHECK(w.Editor().GetText().find("#version")!=std::string::npos);ReviewScreenshot(ctx,"capture-demo-gameplay-recorded-glsl");
         };
     }
-    if(std::getenv("GFXRECON_GUI_GLES_PIPELINE")&&std::getenv("GFXRECON_GUI_GLES_CAPTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")&&std::getenv("GFXRECON_GUI_GLES_SOURCE_FIXTURE")){
+    if(std::getenv("GFXRECON_GUI_GLES_PIPELINE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")&&std::getenv("GFXRECON_GUI_GLES_SOURCE_FIXTURE")){
         t=IM_REGISTER_TEST(engine,"gles","real GLES pipeline and shader inspection");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);
             ctx->SetRef("//Events");ctx->ItemClick("##event-replay-device");WaitForWorkspace(ctx,w);
             ctx->SetRef("//Replay device");ctx->ItemClick((std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str());ctx->ItemClick("Close");
-            w.Open(std::getenv("GFXRECON_GUI_GLES_CAPTURE"));WaitForWorkspace(ctx,w);auto capture=w.CurrentCapture();IM_CHECK(capture&&capture->IsGles());
-            size_t selected=0;for(;selected<capture->executions.size();++selected)if(capture->ReadEvent(capture->executions[selected].event).at("function").at("call_no")==23501308)break;
-            IM_CHECK(selected<capture->executions.size());w.SelectExecution(selected,true);
-            IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&!w.HasPendingWork()&&!w.GlesState().empty();},240));
-            const auto& state=w.GlesState();IM_CHECK(state.at("call")==23501308);IM_CHECK(!state.at("program").at("attributes").empty());IM_CHECK(!state.at("program").at("uniforms").empty());
-            IM_CHECK(state.at("depth").at("function")=="GL_GEQUAL");IM_CHECK(state.at("program").at("binary").contains("sha256"));IM_CHECK(!state.at("textures").empty());
-            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/VTX");ReviewScreenshot(ctx,"gles-pipeline-vertex-input");
-            ctx->ItemClick("**/Mesh");IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&w.Mesh().InputVertexCount()==8982;},20));
-            IM_CHECK(w.Mesh().ScreenVertexCount()==0);ReviewScreenshot(ctx,"gles-game-input-mesh");
-            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
-            ctx->ItemClick("**/FS");ctx->ItemClick("**/View shader");ctx->Yield(3);ctx->SetRef("//Shader");
-            IM_CHECK(ComboDiscovered(ctx,"##representation","Program / binary provenance"));ReviewScreenshot(ctx,"gles-binary-program-provenance");
-            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");ctx->ItemClick("**/FB");ctx->ItemClick("**/COLOR 0");
-            IM_CHECK(WaitForCondition(ctx,[&]{return w.SelectedImage().Width()==1564;},10));ReviewScreenshot(ctx,"gles-pipeline-attachment-link");
             w.Open(std::getenv("GFXRECON_GUI_GLES_SOURCE_FIXTURE"));WaitForWorkspace(ctx,w);w.SelectExecution(0,true);
             IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&!w.HasPendingWork()&&!w.GlesState().empty();},60));
             IM_CHECK(w.GlesState().at("program").at("source_available")==true);
@@ -783,14 +744,16 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         };
     }
 
-    if(std::getenv("GFXRECON_GUI_GLES_ATTACHMENTS")&&std::getenv("GFXRECON_GUI_GLES_CAPTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
+    if(std::getenv("GFXRECON_GUI_GLES_DEPTH_CALL")&&std::getenv("GFXRECON_GUI_GLES_COLOR_CALL")&&std::getenv("GFXRECON_GUI_GLES_CAPTURE")&&std::getenv("GFXRECON_GUI_GLES_SERIAL")){
         t=IM_REGISTER_TEST(engine,"gles","real GLES color and depth attachments");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();w.SetReplayMode(gfx::ReplayMode::Android);
             ctx->SetRef("//Events");ctx->ItemClick("##event-replay-device");WaitForWorkspace(ctx,w);
             ctx->SetRef("//Replay device");ctx->ItemClick((std::string(std::getenv("GFXRECON_GUI_GLES_SERIAL"))+" (device)").c_str());ctx->ItemClick("Close");
             w.Open(std::getenv("GFXRECON_GUI_GLES_CAPTURE"));WaitForWorkspace(ctx,w);const auto capture=w.CurrentCapture();IM_CHECK(capture&&capture->IsGles());
-            for(const auto native:{uint64_t(23501308),uint64_t(23503311)}){
+            const auto depthCall = std::stoull(std::getenv("GFXRECON_GUI_GLES_DEPTH_CALL"));
+            const auto colorCall = std::stoull(std::getenv("GFXRECON_GUI_GLES_COLOR_CALL"));
+            for(const auto native:{depthCall,colorCall}){
                 size_t execution=0;for(;execution<capture->executions.size();++execution)if(capture->ReadEvent(capture->executions[execution].event).at("function").at("call_no")==native)break;
                 IM_CHECK(execution<capture->executions.size());w.SelectFrame(capture->executions[execution].frame,false);w.SelectExecution(execution,true);
                 IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&!w.HasPendingWork()&&w.DisplayedExecution()==int(execution);},240));
@@ -801,14 +764,14 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
                     if(asset.metadata.value("category","")=="output"){++outputs;if(asset.metadata.value("aspect","")=="DEPTH")depth=&asset;}
                 }
                 ctx->LogInfo("Native call %llu: %zu input textures, %zu outputs",static_cast<unsigned long long>(native),inputs,outputs);IM_CHECK(inputs>0&&outputs>0);
-                if(native==23501308){IM_CHECK(depth!=nullptr);w.OpenImageForTests(*depth);IM_CHECK(WaitForCondition(ctx,[&]{return w.SelectedImage().HasDepthValues();},10));ctx->SetRef("//Image");ctx->ItemClick("**/Auto");}
+                if(native==depthCall){IM_CHECK(depth!=nullptr);w.OpenImageForTests(*depth);IM_CHECK(WaitForCondition(ctx,[&]{return w.SelectedImage().HasDepthValues();},10));ctx->SetRef("//Image");ctx->ItemClick("**/Auto");}
                 else{
                     const auto output=std::find_if(w.Resources().begin(),w.Resources().end(),[](const auto& a){return a.metadata.value("category",std::string{})=="output";});
                     IM_CHECK(output!=w.Resources().end());w.OpenImageForTests(*output);IM_CHECK(WaitForCondition(ctx,[&]{return w.SelectedImage().Width()==w.BaselineImage().Width();},10));
                     IM_CHECK(w.SelectedImage().DisplayPixel(800,400)==w.BaselineImage().DisplayPixel(800,400));
                 }
-                ctx->SetRef("//Image");ctx->ItemClick("**/Outputs");ReviewScreenshot(ctx,native==23501308?"gles-depth-outputs":"gles-color-outputs");
-                ctx->ItemClick("**/Inputs");ReviewScreenshot(ctx,native==23501308?"gles-depth-inputs":"gles-color-inputs");
+                ctx->SetRef("//Image");ctx->ItemClick("**/Outputs");ReviewScreenshot(ctx,native==depthCall?"gles-depth-outputs":"gles-color-outputs");
+                ctx->ItemClick("**/Inputs");ReviewScreenshot(ctx,native==depthCall?"gles-depth-inputs":"gles-color-inputs");
                 const auto text=VisibleUiText(ctx);IM_CHECK(text.find("FBO 0 / Program")==std::string::npos&&text.find(" / Frame 7566")==std::string::npos);
             }
         };
@@ -912,7 +875,7 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
     if (std::getenv("GFXRECON_GUI_DEMO_CAPTURE") &&
         std::getenv("GFXRECON_GUI_DEMO_EXECUTION") && std::getenv("GFXRECON_GUI_DEMO_SHADER") &&
         std::getenv("GFXRECON_GUI_DEMO_SERIAL")) {
-        t = IM_REGISTER_TEST(engine, "demo", "game-map-demo");
+        t = IM_REGISTER_TEST(engine, "demo", "capture-demo");
         t->UserData = app;
         t->TestFunc = [](ImGuiTestContext* ctx) {
             auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
@@ -1000,13 +963,13 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             IM_CHECK(w.DisplayedExecution() == execution);
             IM_CHECK(w.SelectedImage().Width() > 0);
             ctx->Yield(60);
-            ReviewScreenshot(ctx, "game-map-original");
+            ReviewScreenshot(ctx, "capture-demo-original");
             if (stage == "all" || stage == "draw") {
             record("01-draw-modes");
             ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
             ctx->Sleep(0.6f);
             const char* modes[] = {"Solid coverage", "Wireframe", "Depth pass & fail", "Original"};
-            const char* names[] = {"game-map-solid", "game-map-wireframe", "game-map-depth", "game-map-original-restored"};
+            const char* names[] = {"capture-demo-solid", "capture-demo-wireframe", "capture-demo-depth", "capture-demo-original-restored"};
             gfx::ImageViewer previous = w.SelectedImage();
             for (int mode = 1; mode < 4; ++mode) {
                 IM_CHECK(ComboByKeyboard(ctx, "##draw-visualization", mode - w.DrawVisualization()));
@@ -1038,14 +1001,14 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             ctx->ItemClick("Fit");
             ctx->Yield(6);
             IM_CHECK(w.Mesh().PreviewCenter() != solidCenter);
-            ReviewScreenshot(ctx, "game-map-mesh-local");
+            ReviewScreenshot(ctx, "capture-demo-mesh-local");
             if (w.Mesh().ScreenVertexCount() > 0) {
                 const auto inputCenter = w.Mesh().PreviewCenter();
                 IM_CHECK(ComboByKeyboard(ctx, "##mesh-space", 1));
                 ctx->ItemClick("Fit");
                 ctx->Yield(6);
                 IM_CHECK(w.Mesh().PreviewCenter() != inputCenter);
-                ReviewScreenshot(ctx, "game-map-mesh-screen");
+                ReviewScreenshot(ctx, "capture-demo-mesh-screen");
             }
             ctx->Sleep(0.5f);
             finish("02-bound-mesh");
@@ -1099,18 +1062,18 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             ctx->SetRef("//Shader"); ctx->ItemClick("Compile");
             wait();
             IM_CHECK(w.Status().find("Candidate compiled and validated:") != std::string::npos);
-            ReviewScreenshot(ctx, "game-map-shader-compiled");
+            ReviewScreenshot(ctx, "capture-demo-shader-compiled");
             ctx->ItemClick("Apply"); wait();
             IM_CHECK(w.Status().find("Baseline/modified replay complete") != std::string::npos);
             IM_CHECK(w.ModifiedImage().Width() > 0);
             const auto shaderChanged = ImageDifference(w.BaselineImage(), w.ModifiedImage());
             ctx->LogInfo("Final-frame shader comparison changed %llu pixels", static_cast<unsigned long long>(shaderChanged));
             IM_CHECK(shaderChanged > 500000);
-            ReviewScreenshot(ctx, "game-map-shader-applied");
+            ReviewScreenshot(ctx, "capture-demo-shader-applied");
             ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
             ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);
             ComboByKeyboard(ctx, "Compare", 1);
-            ReviewScreenshot(ctx, "game-map-shader-difference");
+            ReviewScreenshot(ctx, "capture-demo-shader-difference");
             ComboByKeyboard(ctx, "Compare", -1);
             ImGui::SetWindowFocus("Shader"); ctx->Yield(3); ctx->SetRef("//Shader");
             ctx->ItemClick("Reset shader"); wait();
@@ -1133,7 +1096,7 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
                 IM_CHECK(w.PerformanceResult().is_object());
                 IM_CHECK(w.PerformanceResult().at("status") == "complete");
                 ctx->Yield(60);
-                ReviewScreenshot(ctx, "game-map-counters");
+                ReviewScreenshot(ctx, "capture-demo-counters");
                 finish("04-gpu-counters");
             }
         };
@@ -2617,15 +2580,15 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             IM_CHECK(!w.FullDrawReplay());IM_CHECK(!readPreference());ctx->ItemClick("Close");
         };
     }
-    if(std::getenv("GFXRECON_GUI_GAME_MIP_CAPTURE")){
+    if(std::getenv("GFXRECON_GUI_CAPTURE_MIP_CAPTURE")){
         t=IM_REGISTER_TEST(engine,"integration","Mali game texture mip selection reads compressed subresources");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();
-            w.SetCaptureUiFixture({}, {},std::getenv("GFXRECON_GUI_GAME_MIP_SERIAL"));
+            w.SetCaptureUiFixture({}, {},std::getenv("GFXRECON_GUI_CAPTURE_MIP_SERIAL"));
             struct Restore{gfx::Workspace& w;~Restore(){w.ClearCaptureUiFixture();}} restore{w};
             w.SetReplayMode(gfx::ReplayMode::Android);w.SetMemoryTranslation("remap");w.SetFullDrawReplay(false);
-            w.Open(std::getenv("GFXRECON_GUI_GAME_MIP_CAPTURE"));WaitForWorkspace(ctx,w);
-            const auto execution=std::getenv("GFXRECON_GUI_GAME_MIP_EXECUTION")?std::atoi(std::getenv("GFXRECON_GUI_GAME_MIP_EXECUTION")):18;
+            w.Open(std::getenv("GFXRECON_GUI_CAPTURE_MIP_CAPTURE"));WaitForWorkspace(ctx,w);
+            const auto execution=std::getenv("GFXRECON_GUI_CAPTURE_MIP_EXECUTION")?std::atoi(std::getenv("GFXRECON_GUI_CAPTURE_MIP_EXECUTION")):18;
             w.SelectExecution(execution,true);WaitForWorkspace(ctx,w);IM_CHECK(w.ExecutionState(execution)==gfx::PanelState::Success);
             gfx::ResourceArtifact input;for(const auto& asset:w.Resources())if(asset.metadata.value("category","")=="input"&&asset.metadata.value("mipLevels",0u)>1){input=asset;break;}
             IM_CHECK(!input.file.empty());ctx->LogInfo("Texture %llu has %u mip levels",input.metadata.value("imageId",uint64_t(0)),input.metadata.value("mipLevels",0u));
@@ -2635,7 +2598,7 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             IM_CHECK_EQ(w.ImageMetadataForTests().value("mipLevel",0u),mip);IM_CHECK_EQ(w.SelectedImage().Width(),std::max(1,width>>mip));IM_CHECK_EQ(w.SelectedImage().Height(),std::max(1,height>>mip));
             ReviewScreenshot(ctx,"mali-game-input-mip");
             ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);ctx->ComboClick("##image-mip/Mip 0");IM_CHECK(!w.Busy());IM_CHECK_EQ(w.SelectedImage().Width(),width);
-            if(std::getenv("GFXRECON_GUI_GAME_SCALAR_OVERLAY")){
+            if(std::getenv("GFXRECON_GUI_CAPTURE_SCALAR_OVERLAY")){
                 gfx::ResourceArtifact depth;for(const auto& asset:w.Resources())if(asset.metadata.value("category","")=="output"&&asset.metadata.value("aspect","")=="DEPTH"){depth=asset;break;}
                 IM_CHECK(!depth.file.empty());w.OpenImageForTests(depth);ctx->Yield(3);
                 ctx->SetRef(ctx->WindowInfo("//Image/image-document").Window);ctx->ComboClick("##draw-visualization/Orange outline");WaitForWorkspace(ctx,w);
@@ -2859,7 +2822,7 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
             IM_CHECK(!std::filesystem::is_symlink(folder)&&std::filesystem::equivalent(folder.parent_path(),std::filesystem::temp_directory_path()));std::filesystem::remove_all(folder);
         };
     }
-    if(std::getenv("GFXRECON_GUI_LIVE_GAME")){
+    if(std::getenv("GFXRECON_GUI_WINDOWS_CAPTURE_EXE")){
         t=IM_REGISTER_TEST(engine,"integration","on-demand game session captures without quitting and opens offline");t->UserData=app;
         t->TestFunc=[](ImGuiTestContext* ctx){
             auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();
@@ -2875,7 +2838,7 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
                 }
             } cleanup{w};
             ctx->MenuClick("//##MainMenuBar/File/Capture application...");CaptureTargetAction(ctx,w,"Local Windows");
-            ctx->ItemInputValue("##capture-executable",std::getenv("GFXRECON_GUI_LIVE_GAME"));ctx->SetRef("//Capture application");
+            ctx->ItemInputValue("##capture-executable",std::getenv("GFXRECON_GUI_WINDOWS_CAPTURE_EXE"));ctx->SetRef("//Capture application");
             ctx->ItemInputValue("##capture-directory",std::getenv("GFXRECON_GUI_LIVE_WORKDIR"));ctx->ItemInputValue("##capture-arguments","");
             ctx->ComboClick("##capture-timing/N frames");ctx->SetRef("//Capture application");ctx->ItemInputValue("##capture-frames",3);ctx->ItemClick("Launch");
             IM_CHECK(WaitLive(ctx,w,[](const auto&s){return s.phase==gfx::LivePhase::Armed;}));

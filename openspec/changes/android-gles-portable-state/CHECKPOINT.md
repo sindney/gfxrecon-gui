@@ -35,7 +35,7 @@ death, and does not satisfy the compact-capture or fresh-process serialization
 tasks merely because warm navigation is fast. A session restart still prepares
 once from history. Newly captured portable initial-state serialization remains
 required work. The resident path now has exact resource equality and
-backward/forward/repeated-selection evidence on the covered game-map window;
+backward/forward/repeated-selection evidence on a covered reference window;
 that evidence does not establish portable serialized-state coverage.
 
 This is the preparation/restoration contract for [portable state](tasks.md). The native

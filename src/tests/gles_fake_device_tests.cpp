@@ -173,7 +173,7 @@ struct Fixture {
         options.output = directory / "captures";
         options.package = kPackage;
         options.activity = kActivity;
-        options.launchHook = "--graphics-api gles";
+        options.launchHook = "--es mode fixture";
         options.serial = kSerial;
         options.jobId = jobId;
         options.frames = 1;
@@ -463,7 +463,7 @@ struct FakePhone {
                 RequireJournalBeforeMutation();
                 Require(words.size() >= 4 && words[2] == "-n" && words[3] == kActivity,
                     "Unexpected launch command: " + Join(words));
-                Require(Has(words, "--graphics-api") && Has(words, "gles"), "Launch hook was lost");
+                Require(Has(words, "--es") && Has(words, "mode") && Has(words, "fixture"), "Launch hook was lost");
                 Require(appPaused, "App was launched without wait-for-debugger");
                 ++launches;
                 appRunning = true;

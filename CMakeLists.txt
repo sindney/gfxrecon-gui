@@ -227,6 +227,7 @@ set(CORE_SOURCES
     src/capture/capture.cpp
     src/capture/live_capture.cpp
     src/capture/gles_capture.cpp
+    src/capture/gles_triangle_density.cpp
     src/capture/save_capture.cpp
     src/shaders/interface.cpp
     src/shaders/gles_source_cache.cpp
@@ -457,7 +458,7 @@ if(MSVC)
 endif()
 add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_tests.cpp src/tests/cache_tests.cpp src/tests/pipeline_cache_tests.cpp src/tests/optimizer_tests.cpp src/tests/device_tests.cpp src/tests/mesh_tests.cpp src/tests/live_capture_tests.cpp src/tests/replay_performance_tests.cpp src/tests/dump_feasibility.cpp
     src/tests/capture_save_tests.cpp src/shaders/syntax.cpp
-    src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/gles_cli_tests.cpp src/tests/gles_fake_device_tests.cpp src/tests/replay_cli_tests.cpp
+    src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/gles_cli_tests.cpp src/tests/gles_fake_device_tests.cpp src/tests/gles_live_diagnostics_tests.cpp src/tests/replay_cli_tests.cpp
     src/tests/gpu_measurement_tests.cpp src/tests/measurement_telemetry_tests.cpp
     src/tests/perf_session_tests.cpp src/tests/gpu_counter_tests.cpp src/tests/performance_series_tests.cpp
     src/tests/image_display_tests.cpp src/tests/image_display_outline_tests.cpp

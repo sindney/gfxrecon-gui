@@ -4,7 +4,7 @@ The CLI and GUI now capture, browse and genuinely replay Android GLES traces, in
 
 ## What Changes
 
-The original screenshot-preview plan below is superseded by genuine replay. Our owned Android EGL pbuffer runner now produces exact frame/draw outputs for full-history game-map captures through both CLI and GUI. GUI capture exposes the replayable startup-history baseline with explicit byte/time limits and one trigger per launch; ordinary repeated idle slices remain browse-only. Import indexes only the requested window, while replay retains the complete compressed startup payload. Save As preserves checksum-scoped sidecars. See design.md and HANDOVER.md for current behavior and evidence. Compact snapshots and repeated replayable triggers remain follow-up work.
+The original screenshot-preview plan below is superseded by genuine replay. Our owned Android EGL pbuffer runner now produces exact frame/draw outputs for full-history captures through both CLI and GUI. GUI capture exposes the replayable startup-history baseline with explicit byte/time limits and one trigger per launch; ordinary repeated idle slices remain browse-only. Import indexes only the requested window, while replay retains the complete compressed startup payload. Save As preserves checksum-scoped sidecars. See design.md and HANDOVER.md for current behavior. Compact snapshots and repeated replayable triggers remain follow-up work.
 
 ## Required inspection and latency follow-up
 

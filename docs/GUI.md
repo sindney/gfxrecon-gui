@@ -63,7 +63,7 @@ vertex/fragment programs support **Compile**, **Apply**, and **Reset shader**
 through the replay device's compiler. Edits affect the selected native draw;
 earlier draws retain captured shaders. Compile validates a candidate without
 changing the displayed output, Apply replays it, and Reset restores the original.
-Edits and compiled candidates survive switching stages/draws. If a program was loaded with `glProgramBinary`, the trace may have no GLSL even though the app keeps it in a shader library. **Load application sources** in Shader can associate the exact captured binary with supported application cache data. The app must be stopped for cold collection; validated host cache data is reused. Associated GLSL and raw application source remain distinct from source actually recorded in the trace. Source-free binary,
+Edits and compiled candidates survive switching stages/draws. If a trace lacks GLSL for a program, **Import shader sources** can add a trace-bound source companion. Associated GLSL stays distinguishable from source recorded in the trace. Source-free binary,
 separable-stage and storage-block replacement paths have explicit limits.
 
 **Mesh** decodes pre-draw GPU buffer copies, including indices, normalized/half
@@ -389,14 +389,36 @@ resize it by dragging its edges. Long content scrolls while the tabs and Close
 button stay visible. The chosen dialog size and position are saved. Saved preferences apply to future replays. Right-click a frame for replay
 actions. Unlock secure locks on the phone, then choose **Retry replay**.
 
-Application-source association currently recognizes the UE Android program-cache v4 and shader-code SQLite format. It follows exact driver binary SHA-256, serialized stage hashes and the engine's shader-database key derivation. Runtime preprocessing uses definitions actually recorded in the same capture/share group; unknown or ambiguous profiles retain source inspection with an explicit instrumentation limit. Saved `.trace.sources/<trace-sha>/program-sources.json` companions contain materialized GLSL and provenance, and Save As preserves them. Original capture bytes stay unchanged.
+Portable shader source companions bind GLSL to exact driver binary identities and the capture digest. The replay runner uses recorded device definitions from the same share group where available. Save As preserves the source companion.
+### Live shader diagnostics panel
+
+Enable **Live shader diagnostics** in **Advanced capture options** and launch an OpenGL ES session.
+While the session is ready and its agent implements the protocol, **Live shader diagnostics** appears in
+the capture dialog. The panel is not offered for an agent without the protocol, and launch, capture and
+end-session behaviour are unchanged.
+
+- **Refresh programs** lists the programs the game has bound, most used first, with a source preview.
+  Draw counts are shown when the session intercepts draw calls and shown as unavailable otherwise.
+- Choose a **View** (`solid`, `tint`, `uv`, `uv_density`), tick
+  programs in the list or type **Match text**, then **Apply view**. The panel shows how many programs
+  are replaced, how many uniform writes were translated, and any program that failed to compile with
+  its identity and the driver's message.
+- **Clear view** deletes every replacement program and shows the number deleted.
+- **Save screenshot** writes the image and a record of the rule set and counters under the session's
+  `live` directory and shows where they were written. The panel states that the image is a device
+  screenshot of the running game, not a replayed frame.
+- The last view and match text are saved in preferences.
+
+The session keeps the capture path's full hook coverage, so draw counts are shown. An optional checkbox
+switches to the narrow hook profile, which leaves draw counts unavailable.
+
 ### GLES shader source persistence
 
 **Retain GLSL shader sources** in **Advanced capture options** is enabled by default in Android GLES capture and saved in preferences. This asks the application to compile from source by advertising binary caching as unavailable. It may increase the first compilation time. Disable it for compatibility with applications requiring their binary-cache capability view.
 
 Replayable on-demand captures currently still require the full startup-history option, which includes startup shader calls. A window-only slice can omit earlier shader creation and still lacks replay initial state; complete compact snapshots remain unfinished.
 
-For an existing binary-only trace, **Load application sources** resolves all observed exact binary matches from supported genuine application shader caches. The resulting sources are stored beside the trace under its content digest, survive reopening and are included in Save As. Later replay can reuse the verified local cache automatically without stopping or relaunching the game. The shared Shader editor distinguishes captured GLSL from associated application sources. Programs with no unambiguous matching source remain explicitly unavailable.
+For an existing binary-only trace, **Import shader sources** accepts a trace-bound GLSL companion. The inspector stores sources beside the trace under its content digest and includes them in Save As. The Shader editor distinguishes captured GLSL from associated sources. Programs without a matching source remain unavailable.
 
 ### GLES first-open program warm-up
 
@@ -404,9 +426,7 @@ Opening a source-backed trace with Android replay selected automatically warms a
 
 The existing **Replay device** dialog exposes **Prepare and reuse program binaries** (enabled by default) and **Compiler processes**, with persisted4/8 choices. Eight is the default and measured faster on the reference phone; four uses less worker memory. Cancellation stops the coordinator and its workers; retry reuses completed valid entries. A damaged or incompatible binary falls back to source and is repaired. Historical binary-backed traces already supply executable binaries and avoid an unnecessary startup plan scan.
 
-Four workers prepared 1,812 programs in 28.1 seconds. Eight workers took 18.0 seconds, or 18.5 seconds with cold planning. A subsequent fresh draw replay took 5.4 seconds with the final-image cache bypassed. [Program-cache implementation](../openspec/changes/archive/2026-12-03-gui-opengl-es-support/PROGRAM_CACHE.md).
-
-For actual game-map gameplay, open `captures/game-map.trace` and retain its adjacent assets folder. The new source-backed1.89GB sample is visually confirmed through launch automation, and its prepared frame matches a source-only GPU reference exactly. It has a much larger working set than the startup benchmark (11,036 programs,235.9MB GLSL); its first program preparation took167s and fresh full-frame replay about76s. ABI2 loads source files on demand in workers and restores captured GLSL to the inspector beyond the resident source budget. The large startup-resource replay cost remains separate from shader compilation.
+Compiler ABI 2 reads source files on demand in workers and retains GLSL for later inspection. Startup resource reconstruction is a separate cost. [Program-cache implementation](../openspec/changes/archive/2026-12-03-gui-opengl-es-support/PROGRAM_CACHE.md)
 
 
 Eligible indexed, source-backed GLES captures prepare device state during the

@@ -62,6 +62,7 @@ std::optional<int> RunRdcTestWorker(int argc, char** argv);
 void RunRdcConversionTests(const std::filesystem::path& root);
 #endif
 void RunGlesFakeDeviceTests(const std::filesystem::path& root);
+void RunGlesLiveDiagnosticsTests(const std::filesystem::path& root);
 void RunReplayCliTests(const std::filesystem::path& root);
 void GpuMeasurementTests(const std::filesystem::path& root);
 void MeasurementTelemetryTests();
@@ -725,6 +726,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--gles-tests") {
             gfx::tests::RunGlesTests(dir);
             gfx::tests::RunGlesFakeDeviceTests(dir);
+            gfx::tests::RunGlesLiveDiagnosticsTests(dir);
             std::filesystem::remove_all(dir); std::cout << "GLES finite-capture checks passed\n"; return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--replay-cli-tests") {
@@ -800,6 +802,7 @@ int main(int argc, char** argv) {
         gfx::tests::RunCliTests(dir);
         gfx::tests::RunGlesTests(dir);
         gfx::tests::RunGlesFakeDeviceTests(dir);
+        gfx::tests::RunGlesLiveDiagnosticsTests(dir);
         gfx::tests::GpuMeasurementTests(dir);
         gfx::tests::MeasurementTelemetryTests();
         gfx::tests::PerfSessionTests(dir);

@@ -38,5 +38,5 @@ APK matches the bundled APK byte for byte. Release/session data, local tool
 configuration and authored edits remain outside Git.
 
 Final evidence: `build/unlock-package.log`, `build/packaged-workflow.log`,
-`build/unlock-restore.log`, `.sessions/unlock-overlay-review/game-acceptance/`
+`build/unlock-restore.log`, the local overlay acceptance logs
 and `.sessions/dist-migration/1793255138104155900/plan.json`.

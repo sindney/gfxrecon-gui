@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
     ImGuiTestEngine_GetIO(engine).ConfigLogToTTY = true;
     ImGuiTestEngine_GetIO(engine).ConfigVerboseLevel = ImGuiTestVerboseLevel_Info;
     ImGuiTestEngine_GetIO(engine).ConfigRunSpeed = ImGuiTestRunSpeed_Fast;
-    if(std::getenv("GFXRECON_GUI_GLES_SOURCE_GAME")||std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")||
+    if(std::getenv("GFXRECON_GUI_SHARED_VK_CAPTURE")||
        std::getenv("GFXRECON_GUI_RDC_FIXTURE")){
         ImGuiTestEngine_GetIO(engine).ConfigWatchdogWarning=180.0f;
         ImGuiTestEngine_GetIO(engine).ConfigWatchdogKillTest=600.0f;
@@ -250,9 +250,9 @@ int main(int argc, char** argv) {
             ImGuiTestEngine_QueueTest(engine, recordingTest, ImGuiTestRunFlags_RunFromCommandLine);
         else if (std::getenv("GFXRECON_GUI_TEST_FILTER")) {
             const std::string filter = std::getenv("GFXRECON_GUI_TEST_FILTER");
-            if (filter == "game-map-demo") {
+            if (filter == "capture-demo") {
                 for (int index = 0; index < engine->TestsAll.Size; ++index)
-                    if (std::strcmp(engine->TestsAll[index]->Name, "game-map-demo") == 0)
+                    if (std::strcmp(engine->TestsAll[index]->Name, "capture-demo") == 0)
                         ImGuiTestEngine_QueueTest(engine, engine->TestsAll[index], ImGuiTestRunFlags_RunFromCommandLine);
             } else
                 ImGuiTestEngine_QueueTests(engine, ImGuiTestGroup_Tests, filter.c_str(), ImGuiTestRunFlags_RunFromCommandLine);

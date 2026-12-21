@@ -13,6 +13,8 @@ constexpr const char* kConfigSchema = "gles-agent-config/1";
 constexpr const char* kStatusSchema = "gles-agent-status/1";
 // On-demand mode: host writes <job dir>/control.json, agent answers with <job dir>/status-<request_id>.json.
 constexpr const char* kControlSchema = "gles-agent-control/1";
+// Live shader diagnostics: host writes <job dir>/diag-control.json, agent answers with <job dir>/diag-status.json.
+constexpr const char* kDiagnosticsProtocol = "gles-live-diagnostics/1";
 constexpr const char* kBackend = "apitrace";
 constexpr const char* kApi = "gles";
 constexpr const char* kAgentVersion = "1";
@@ -39,6 +41,14 @@ struct Config {
     std::string hooks = "all", refresh = "on";
     // Diagnostics: only register tracer symbols whose name starts with one of these comma-separated prefixes.
     std::string symbolPrefixes;
+    // Hook profile: "full" (default) registers every generated entry point. "live" registers the entry
+    // points live shader diagnostics needs (glGet*, glUseProgram, glUniform*) and, with `draws`, the
+    // draw entry points. "none" installs only the loader entry points. `symbolPrefixes` still
+    // overrides the selection when it is not empty (bring-up diagnostics).
+    std::string hookProfile = "full";
+    bool hookDraws = false;
+    // Live shader diagnostics: this agent answers gles-live-diagnostics/1 requests on the job directory.
+    bool liveDiagnostics = false;
 };
 
 // Parses a package-neutral JSON configuration (or GLES_AGENT_CONFIG key=value
@@ -46,6 +56,16 @@ struct Config {
 Config ParseConfig(const std::string& text);
 Config ReadEnvironmentConfig();
 bool ValidConfig(const Config& config, std::string& error);
+// True when the profile selects `symbol` (the loader entry points are always intercepted).
+bool HookProfileSelects(const Config& config, const char* symbol);
+// The entry points a session mode needs, in the order they are reported when one is missing.
+std::vector<std::string> HookProfileRequirements(const Config& config, bool recording);
+// Returns the first required entry point the profile omits, or an empty string.
+std::string HookProfileMissing(const Config& config, bool recording);
+// The configuration the running agent was initialized with.
+const Config& CurrentConfig();
+// The profile name the running agent reports ("prefixes" when a diagnostic prefix list overrides it).
+std::string HookProfileName();
 
 // Called from JNI_OnLoad before any hooks are installed. Returns JNI_VERSION_1_6
 // on success; diagnostic failures leave an incomplete status record and JNI_ERR.

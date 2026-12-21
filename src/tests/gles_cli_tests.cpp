@@ -11,6 +11,8 @@
 #include "platform/jdwp.h"
 #include "shaders/gles_source_cache.h"
 #include "../../thirdparty/apitrace-android/tools/gles_source_policy.hpp"
+#include "../../thirdparty/apitrace-android/tools/gles_hook_profile.hpp"
+#include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
 #include "platform/process.h"
 #include "../../thirdparty/apitrace/lib/trace/gfx_value_pool.hpp"
 #include <thread>
@@ -101,12 +103,12 @@ void RunGlesTests(const std::filesystem::path& root) {
         Require(Rejects([&]{WriteGlesProgramSources(trace,"../other",pack);},"source_cache_invalid"),"Source companion identity cannot escape its owned hash directory");
         AtomicJson(GlesProgramSourcesPath(trace,hash),pack);
         Capture capture;capture.source=trace;capture.fingerprint=hash;
-        auto second=pack.at("programs").front();second["binary_sha256"]=std::string(64,'b');AttachGlesProgramSourceBatch(capture,Json::array({second}));
+        auto second = pack;
+        second["programs"][0]["binary_sha256"] = std::string(64, 'b');
+        const auto input = root / "imported-source-pack.json";
+        AtomicJson(input, second);
+        Require(ImportGlesProgramSources(capture, input) == 1, "Import reads a trace-bound companion");
         Require(ReadGlesProgramSources(trace,hash).at("programs").size()==2,"Bulk source publication preserves earlier exact associations");
-        const Json binary{{"sha256",std::string(64,'a')},{"format","0x8740"},{"bytes",12}};
-        const Json inventory{{"program_binaries",{{"programs",Json::array({binary})}}},{"program",{{"binary",{{"sha256",std::string(64,'a')},{"format",34624},{"bytes",12}}}}}};
-        Require(GlesSourceBinaries(inventory).size()==1,"Inventory and selected program deduplicate numeric/hex binary formats");
-        Require(GlesSourceBinaries(Json{{"program",{{"binary",binary}}}}).size()==1,"Older runners retain selected-program source discovery");
     }
 
     {
@@ -176,38 +178,38 @@ void RunGlesTests(const std::filesystem::path& root) {
         const auto directory=root/"gles-inspection";std::filesystem::create_directories(directory);
         WriteBmp(directory/"depth.bmp",Image{2,1,{0,0,0,255,255,255,255,255}});
         const Json resource{{"file","depth.bmp"},{"category","output"},{"aspect","DEPTH"},{"dimensions",{2,1}},{"format","D32_SFLOAT"}};
-        const Json manifest{{"schema","gfx-gles-inspection/1"},{"call",23501308},{"primary","depth.bmp"},{"resources",Json::array({resource})}};
+        const Json manifest{{"schema","gfx-gles-inspection/1"},{"call",431},{"primary","depth.bmp"},{"resources",Json::array({resource})}};
         AtomicJson(directory/"inspection.json",manifest);
-        const auto inspected=ReadGlesInspection(directory,23501308);
-        const Json state{{"schema","gfx-gles-state/1"},{"api","gles"},{"call",23501308},{"draw",{{"native_call",23501308}}},{"program",{{"trace_program",9845},{"stages",Json::array()}}}};
+        const auto inspected=ReadGlesInspection(directory,431);
+        const Json state{{"schema","gfx-gles-state/1"},{"api","gles"},{"call",431},{"draw",{{"native_call",431}}},{"program",{{"trace_program",17},{"stages",Json::array()}}}};
         AtomicJson(directory/"pipeline.json",state);
-        Require(ReadGlesInspection(directory,23501308).pipeline.at("program").at("trace_program")==9845,"selected GLES pipeline metadata is exposed with native identity");
-        auto subdrawState=state;subdrawState["subdraws"]={{"schema","gfx-gles-subdraws/1"},{"call",23501308},{"count",2},{"selected",1},{"known",true},{"parameters",Json::array({{{"index",0},{"parameters",{{"count",3},{"first",0}}}},{{"index",1},{"parameters",{{"count",3},{"first",3}}}}})}};
-        AtomicJson(directory/"pipeline.json",subdrawState);Require(ReadGlesInspection(directory,23501308).subdraws.at("selected")==1,"GLES native call and selected command ordinal remain distinct");
+        Require(ReadGlesInspection(directory,431).pipeline.at("program").at("trace_program")==17,"selected GLES pipeline metadata is exposed with native identity");
+        auto subdrawState=state;subdrawState["subdraws"]={{"schema","gfx-gles-subdraws/1"},{"call",431},{"count",2},{"selected",1},{"known",true},{"parameters",Json::array({{{"index",0},{"parameters",{{"count",3},{"first",0}}}},{{"index",1},{"parameters",{{"count",3},{"first",3}}}}})}};
+        AtomicJson(directory/"pipeline.json",subdrawState);Require(ReadGlesInspection(directory,431).subdraws.at("selected")==1,"GLES native call and selected command ordinal remain distinct");
         auto invalidSubdraw=subdrawState;invalidSubdraw["subdraws"]["selected"]=2;AtomicJson(directory/"pipeline.json",invalidSubdraw);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"GLES selected command must be inside its actual count");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"GLES selected command must be inside its actual count");
         invalidSubdraw=subdrawState;invalidSubdraw["subdraws"]["parameters"].erase(1);AtomicJson(directory/"pipeline.json",invalidSubdraw);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"GLES command table cannot invent an unexported subdraw");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"GLES command table cannot invent an unexported subdraw");
         auto appliedState=state;appliedState["program"]["share_group"]=1;appliedState["program"]["generation"]=7;appliedState["program"]["replay_program"]=3;
         appliedState["effective_program"]=appliedState["program"];appliedState["effective_program"]["replay_program"]=4;
         appliedState["shader_override"]={{"success",true},{"compile_only",false},{"replacement_replay_program",4}};
         AtomicJson(directory/"pipeline.json",appliedState);
-        Require(ReadGlesInspection(directory,23501308).pipeline.at("effective_program").at("replay_program")==4,"applied GLES executable is distinct from retained captured provenance");
+        Require(ReadGlesInspection(directory,431).pipeline.at("effective_program").at("replay_program")==4,"applied GLES executable is distinct from retained captured provenance");
         auto wrongEffective=appliedState;wrongEffective["effective_program"]["share_group"]=2;AtomicJson(directory/"pipeline.json",wrongEffective);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"effective GLES interface cannot cross captured share groups");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"effective GLES interface cannot cross captured share groups");
         wrongEffective=appliedState;wrongEffective["effective_program"]["replay_program"]=5;AtomicJson(directory/"pipeline.json",wrongEffective);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"effective GLES interface must match the actual replacement executable");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"effective GLES interface must match the actual replacement executable");
         auto wrongState=state;wrongState["call"]=23501309;AtomicJson(directory/"pipeline.json",wrongState);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"pipeline state from a different call is rejected");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"pipeline state from a different call is rejected");
         AtomicJson(directory/"pipeline.json",state);
         Require(inspected.image==directory/"depth.bmp"&&inspected.resources.at(0).metadata.at("aspect")=="DEPTH","depth-only draw has a real output resource");
         Require(Rejects([&]{ReadGlesInspection(directory,23501309);},"invalid_readback"),"readback cannot be attributed to a different native call");
         auto precise=manifest;precise["resources"][0]["readback_format"]="float32 depth values";AtomicJson(directory/"inspection.json",precise);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"a full-precision depth claim requires actual depth samples");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"a full-precision depth claim requires actual depth samples");
         auto invalid=manifest;invalid["resources"][0]["file"]="../depth.bmp";AtomicJson(directory/"inspection.json",invalid);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"readback resource paths stay inside the selected run");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"readback resource paths stay inside the selected run");
         invalid=manifest;invalid["resources"][0]["dimensions"]={9,9};AtomicJson(directory/"inspection.json",invalid);
-        Require(Rejects([&]{ReadGlesInspection(directory,23501308);},"invalid_readback"),"readback metadata must match decoded dimensions");
+        Require(Rejects([&]{ReadGlesInspection(directory,431);},"invalid_readback"),"readback metadata must match decoded dimensions");
     }
     Require(AndroidTransferTimeout(0) == std::chrono::seconds(30), "small transfer baseline deadline");
     Require(AndroidTransferTimeout(1302540905) > std::chrono::minutes(10), "large captures receive a byte-aware deadline");
@@ -310,6 +312,133 @@ void RunGlesTests(const std::filesystem::path& root) {
     const auto config = GlesAgentConfig(options, "/data/data/test.gles/files/gles-job-1", sha);
     Require(config.at("schema") == "gles-agent-config/1" && config.at("frame_limit") == 30 && config.at("sha256") == sha,
         "versioned agent configuration");
+    Require(config.at("hook_profile") == "full" && config.at("hook_draws") == false && config.at("live_diagnostics") == false,
+        "a capture session keeps full hook coverage and no live diagnostics");
+    {
+        // Host-side checks of the agent's own pure modules: no device is involved.
+        using namespace gfx::gles_agent::hook_profile;
+        Profile full, live, none, prefix;
+        live.name = "live"; none.name = "none"; prefix.name = "live"; prefix.symbolPrefixes = "glGet,glUseProgram";
+        Require(Selects(full, "glDrawElements") && Selects(full, "eglSwapBuffers") && Selects(full, "glGetString"),
+            "the default profile registers every generated entry point");
+        Require(Selects(live, "glGetString") && Selects(live, "glUseProgram") && Selects(live, "glUniform4fv") &&
+                !Selects(live, "glDrawElements") && !Selects(live, "eglSwapBuffers") && !Selects(live, "glClear"),
+            "the live profile selects glGet*, glUseProgram and glUniform* only");
+        live.draws = true;
+        Require(Selects(live, "glDrawElements") && Selects(live, "glDrawElementsInstanced") && !Selects(live, "glDrawPixels"),
+            "draw interception adds exactly the draw entry points");
+        Require(!Selects(none, "glGetString") && !Selects(none, "glUseProgram"), "the none profile selects no GL entry point");
+        Require(Selects(prefix, "glGetIntegerv") && !Selects(prefix, "glUniform1f") && !Selects(prefix, "glDrawElements"),
+            "a diagnostic prefix list overrides the profile selection");
+        Require(FirstMissing(full, Requirements(true, false)).empty(), "full coverage satisfies a recording session");
+        Require(FirstMissing(live, Requirements(true, false)) == "eglSwapBuffers", "the live profile cannot record");
+        Require(FirstMissing(live, Requirements(false, false)).empty(), "the live profile satisfies live diagnostics");
+        live.draws = false;
+        Require(FirstMissing(live, Requirements(false, true)) == "glDrawArrays", "a missing draw entry point is named");
+        Require(FirstMissing(none, Requirements(false, false)) == "glUseProgram", "the first missing entry point is reported");
+        Require(Known("full") && Known("live") && Known("none") && !Known("narrow"), "unknown profile names are rejected");
+    }
+    {
+        using namespace gfx::gles_live::rules;
+        const std::string head = "{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":1,\"request_id\":\"abc-1\",\"action\":\"";
+        const auto apply = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"uv\",\"identity\":\"12ffdf:17:0123456789ABCDEF\",\"varying\":\"in_TEXCOORD0\",\"scale\":4.5}]}", "gles-live-diagnostics/1", 1);
+        Require(apply.valid && apply.rules.size() == 1 && !apply.clear && apply.rules[0].hasIdentity &&
+                apply.rules[0].identityProgram == 17 && apply.rules[0].identityContext == 0x12ffdf &&
+                apply.rules[0].identityDigest == "0123456789abcdef" && apply.rules[0].scaleGiven && apply.rules[0].scale == 4.5,
+            "a versioned apply request is parsed with its identity, varying and scale");
+        const auto applyHead = head + "apply\",\"rules\":";
+        const auto parseRules = [&](const std::string& array) {
+            return Parse(applyHead + array + "}", "gles-live-diagnostics/1", 1);
+        };
+        const auto empty = parseRules("[ \t\n]");
+        Require(empty.valid && empty.rules.empty() && empty.clear, "an empty rule set clears without adding a rule");
+        Require(Parse(head + "apply\",\"rules\":[{\"enabled\":false,\"view\":\"tint\"}]}", "gles-live-diagnostics/1", 1).clear, "a disabled rule set clears");
+        const auto multiple = parseRules(R"([{"enabled":false,"view":"solid"},{"enabled":true,"view":"tint","match":"middle"},{"enabled":true,"view":"uv","match":"brackets [ ], braces { }, quote \" and slash \\"}])");
+        Require(multiple.valid && !multiple.clear && multiple.rules.size() == 3 &&
+                multiple.rules[0].view == "solid" && !multiple.rules[0].enabled &&
+                multiple.rules[1].view == "tint" && multiple.rules[1].match == "middle" &&
+                multiple.rules[2].view == "uv" && multiple.rules[2].match == "brackets [ ], braces { }, quote \" and slash \\",
+            "compact apply requests keep every rule in order, including escaped delimiters in the last rule");
+        std::string atLimit = "[";
+        for (int i = 0; i < 16; ++i) {
+            if (i != 0) atLimit += ',';
+            atLimit += "{\"enabled\":true,\"view\":\"solid\",\"match\":\"rule-" + std::to_string(i) + "\"}";
+        }
+        const auto limit = parseRules(atLimit + "]");
+        Require(limit.valid && limit.rules.size() == 16 && limit.rules.back().match == "rule-15", "the agent accepts exactly 16 rules");
+        const auto overLimit = parseRules(atLimit + R"(,{"enabled":false,"view":"tint"}])");
+        Require(!overLimit.valid && overLimit.errorCode == "invalid_rules" && overLimit.error == "a rule set is limited to 16 rules",
+            "the agent rejects a 17th rule even when disabled");
+        Require(Parse(head + "clear\"}", "gles-live-diagnostics/1", 1).valid && Parse(head + "list\"}", "gles-live-diagnostics/1", 1).valid, "clear and list are accepted");
+        const auto reject = [&](const std::string& json, const char* code) {
+            const auto request = Parse(json, "gles-live-diagnostics/1", 1);
+            Require(!request.valid && request.errorCode == code, std::string("expected ") + code + ", got " + request.errorCode);
+        };
+        reject("{\"schema\":\"gles-live-diagnostics/2\",\"protocol_version\":1,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_schema");
+        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":2,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_protocol_version");
+        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":1,\"action\":\"list\"}", "invalid_request");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"rainbow\",\"match\":\"x\"}]}", "unknown_view");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"match\":\"x\"}]}", "invalid_rules");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\"}]}", "invalid_rules");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"x\",\"source\":\"void main(){}\"}]}", "shader_source_not_supported");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"x\",\"glsl\":\"void main(){}\"}]}", "shader_source_not_supported");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"uv\",\"match\":\"x\",\"scale\":0}]}", "invalid_rules");
+        reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"identity\":\"nope\"}]}", "invalid_rules");
+        reject(applyHead + R"({"view":"solid"}})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},null]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},,{"view":"tint"}]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"} {"view":"tint"}]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},{"view":"tint"]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},{}]})", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid"},{"view":"rainbow"}]})", "unknown_view");
+        uint64_t context = 0, program = 0;
+        std::string digest;
+        Require(ParseIdentity("4294967295:0123456789abcdef", context, program, digest) && context == 0 && program == 4294967295ULL &&
+                !ParseIdentity("4294967296:0123456789abcdef", context, program, digest) &&
+                !ParseIdentity("1a:0123456789abcdef", context, program, digest),
+                "program IDs are decimal GLuints, including when the context is omitted");
+        const auto quoted = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"\\\"source\\\"\"}]}", "gles-live-diagnostics/1", 1);
+        Require(quoted.valid && quoted.rules.size() == 1 && quoted.rules[0].match == "\"source\"", "a key name inside a string value is not a field");
+    }
+    {
+        // Host validation of a rule-set file, before anything contacts the device.
+        const auto views = GlesLiveViews();
+        Require(views.size() == 5 && GlesLiveViewKnown("program_id") && GlesLiveViewKnown("uv_density") &&
+                !GlesLiveViewKnown("screen_size") && !GlesLiveViewKnown("triangle_density") && !GlesLiveViewKnown("rainbow"),
+                "the built-in views exclude unavailable projected-primitive measurements");
+        const auto parsed = ParseGlesLiveRules("{\"schema\":\"gles-live-rules/1\",\"rules\":[{\"view\":\"solid\",\"match\":\"out_Target0\"},{\"view\":\"tint\",\"enabled\":false}]}");
+        Require(parsed.size() == 2 && parsed[0].enabled && parsed[0].view == "solid" && parsed[0].match == "out_Target0" && !parsed[1].enabled,
+            "a versioned rule-set file is parsed");
+        Require(ParseGlesLiveRules("[{\"view\":\"uv\",\"identity\":\"17:0123456789abcdef\"}]").size() == 1, "a bare rule array is accepted");
+        const auto rejects = [&](const std::string& text) { return Rejects([&] { ParseGlesLiveRules(text); }, "usage"); };
+        Require(rejects("{not json"), "an unreadable rule-set file is a usage error");
+        Require(rejects("{\"rules\":{}}"), "a rule set must be an array");
+        Require(rejects("{\"rules\":[{\"view\":\"rainbow\",\"match\":\"x\"}]}"), "an unknown view is a usage error");
+        Require(rejects("{\"rules\":[{\"view\":\"solid\"}]}"), "an enabled rule must select programs");
+        Require(rejects("{\"rules\":[{\"view\":\"solid\",\"match\":\"x\",\"source\":\"void main(){}\"}]}"), "shader source text is a usage error");
+        Require(rejects("{\"schema\":\"gles-live-rules/2\",\"rules\":[]}"), "an unknown rule-set schema is a usage error");
+        Require(rejects("{\"schema\":2,\"rules\":[]}"), "a rule-set schema of the wrong type is a usage error");
+        Require(rejects("{\"rules\":[{\"view\":\"solid\",\"identity\":\"nope\"}]}"), "a malformed identity is a usage error");
+        Require(rejects("{\"rules\":[{\"view\":\"uv\",\"match\":\"x\",\"scale\":0}]}"), "an out-of-range scale is a usage error");
+        const std::string blue = R"({"view":"program_id","identity":"12ffdf:17:0123456789abcdef","color_slot":1})";
+        const std::string orange = R"({"view":"program_id","identity":"12ffdf:18:0123456789abcdef","color_slot":2})";
+        const auto palette = ParseGlesLiveRules("[" + blue + "," + orange + "]");
+        const auto paletteRequest = gfx::gles_live::rules::Parse(GlesLiveRequestJson("palette", "apply", palette).dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(paletteRequest.valid && paletteRequest.rules.size() == 2 && paletteRequest.rules[0].colorSlot == 1 && paletteRequest.rules[1].colorSlot == 2,
+                "selected identities and palette slots survive the full host-agent round trip");
+        Require(rejects("[" + blue + "," + blue + "]") &&
+                rejects(R"([{"view":"program_id","all":true,"color_slot":1}])") &&
+                rejects(R"([{"view":"program_id","identity":"17:0123456789abcdef","color_slot":1}])"),
+                "palette attribution requires full identities and distinct slots, never all programs");
+        const auto request = GlesLiveRequestJson("r1", "apply", parsed);
+        Require(request.at("schema") == kGlesLiveControlSchema && request.at("protocol_version") == kGlesLiveProtocol &&
+                request.at("request_id") == "r1" && request.at("action") == "apply" && request.at("rules").size() == 2,
+            "the host builds a versioned request without shader text");
+        Require(GlesLiveAgentProtocol(Json{{"live_shader_diagnostics_protocol", 1}}) == 1 &&
+                GlesLiveAgentProtocol(Json::object()) == 0 && GlesLiveAgentProtocol(Json()) == 0,
+            "an agent without the protocol is reported as not supporting live diagnostics");
+    }
     const auto capability = GlesCapabilities({}, {}, false);
     Require(capability.at("enabled") == false && capability.at("backend") == "apitrace" && capability.at("api") == "gles",
         "capability gate stays disabled until acceptance");

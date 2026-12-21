@@ -24,6 +24,13 @@ for the compiled library is API 24 (`aarch64-linux-android24`).
 6. Log startup, EGL/GL errors, and periodic `frame/draw/swap` counters under
    logcat tag `GlesFixture`.
 
+The optional launch modes `--args density` and `--args density-indexed`
+draw the same two triangles in a 64 × 64 viewport, using `glDrawArrays`
+and `glDrawElements` respectively. The tiny triangle overlaps two 16-pixel
+tiles and its projected Y values fall between pixel-center rows. The live
+acceptance script compares the device's captured positions with the
+exact saved-draw reference and checks that the fixture image is restored.
+
 ## Files
 
 | Path | Purpose |

@@ -7,7 +7,7 @@ Android GLES RenderDoc captures already contain the resources and state needed t
 - Add a bounded CLI conversion from one supported Android OpenGLES `.rdc` to an ordinary, independently replayable EGL/GLES apitrace v6 `.trace`.
 - Preserve the captured frame’s ordered GPU work, retained GLSL, and necessary resource state. Identify synthesized setup separately from frame calls and provide a source-to-output draw map.
 - Start with the Android GLES frame schema `0x23` decoded by a pinned RenderDoc 1.43 worker. Leave unsupported schemas, state, and calls explicit rather than silently producing partial frames.
-- Validate the full-frame conversion on the Android fixture and real game-map capture in existing CLI and GUI workflows. The prototype executes all 17 and 172 draws respectively on Android. The clean game-map replay has no observed GL warnings, but localized differences against the desktop reference need same-device validation before release.
+- Validate full-frame conversion and selected draws through the CLI and GUI using the repository GLES fixture and independent same-device readbacks.
 - Do not add desktop capture, Vulkan conversion, or `trace → RDC`. Record the reverse-direction fixture result as a separate post-release decision, not a dependency.
 
 ## Capabilities

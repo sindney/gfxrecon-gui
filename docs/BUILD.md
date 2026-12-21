@@ -446,8 +446,16 @@ python scripts/build_gles_agent.py --ndk-root /path/to/ndk/26.3.11579264
 ```
 
 The script verifies the fork commit and nested dependency pins, stages a build
-copy, generates the EGL/GLES hook and dispatch bindings, and emits a
-SHA-256-bound `.capabilities.json`. It uses NDK r26, `arm64-v8a`,
+copy, generates the EGL/GLES hook and dispatch bindings, adds the agent sources
+owned by this repository (`gles_agent`, `gles_hook_profile`,
+`gles_live_diagnostics`, `gles_live_rules`) to the staged copy, and emits a
+SHA-256-bound `.capabilities.json`. The manifest declares
+`live_shader_diagnostics_protocol` and `live_triangle_density_protocol` (both currently 1), the hook profiles the agent
+accepts (`full`, `live`, `none`) and the built-in live views. A host that does
+not see the protocol refuses the live actions, and an older agent ignores the
+diagnostics files and keeps working for capture. The Windows package smoke test
+runs `doctor gles --operation live_shader_diagnostics` against the bundled agent.
+The build uses NDK r26, `arm64-v8a`,
 `android-26`, and `c++_static`; only public Android `liblog/libdl/libz/libm/libc`
 are linked. GUI, CLI, X11, Waffle, tests and retrace features are disabled for
 this target. Python is a build-time generator only; the distributed runtime has
@@ -511,4 +519,4 @@ Configure `artifact_transport` in `local-tools.json` to include it in a release;
 the GUI and CLI resolve the bundled copy automatically. Devices do not need a new
 replay APK. A missing, unsupported or unavailable helper uses raw transfers.
 
-The shared inspector uses the existing Vulkan Pipeline/Shader rendering code for GLES too; `gles_inspection.cpp` prepares data and source/edit services. Application GLSL recovery is native C++ and reuses the existing SQLite, LZ4 and bounded zlib decoder. Runners advertise `program_sources_protocol:1`. UE Android program-cache v4/shader-database inputs are matched by exact driver binary identity; associated runtime GLSL uses only device definitions recorded in that capture/share group. Source companions are hash-scoped next to the trace and are transported by Save As. Native early-JDWP source collection supports the same stopped-app/recovery journal lifecycle without changing cache permissions or engine configuration.
+The shared inspector uses the same Pipeline and Shader rendering code for OpenGL ES. Runners with `program_sources_protocol: 1` accept trace-bound source companions, using exact driver binary identities and device definitions from the capture. Save As preserves the companion.

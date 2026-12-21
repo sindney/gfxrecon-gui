@@ -73,6 +73,24 @@ const char* kFragmentShaderSource =
     "  gl_FragColor = vec4(u_color * (0.55 + 0.45 * v_height), 1.0);\n"
     "}\n";
 
+constexpr GLfloat ClipX(float x) { return x / 32.0f - 1.0f; }
+constexpr GLfloat ClipY(float y) { return 1.0f - y / 32.0f; }
+const GLfloat kDensityVertices[] = {
+    ClipX(8), ClipY(8), 0, ClipX(44), ClipY(8), 0, ClipX(8), ClipY(44), 0,
+    ClipX(47.75f), ClipY(48.125f), 0, ClipX(48.25f), ClipY(48.125f), 0, ClipX(48), ClipY(48.375f), 0,
+};
+const char* kDensityVertexSource = R"(#version 300 es
+in vec4 a_position;
+out vec2 v_uv;
+void main() { gl_Position = a_position; v_uv = a_position.xy * 0.5 + 0.5; }
+)";
+const char* kDensityFragmentSource = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+out vec4 color;
+void main() { color = vec4(v_uv, 0.2, 1.0); }
+)";
+
 struct Fixture {
     android_app* app = nullptr;
     bool window_ready = false;
@@ -98,6 +116,8 @@ struct Fixture {
 
     GLuint program = 0;
     GLuint vertex_buffer = 0;
+    GLuint density_indices = 0;
+    bool density = false, density_indexed = false;
     GLint position_attribute = -1;
     GLint phase_uniform = -1;
     GLint color_uniform = -1;
@@ -172,8 +192,8 @@ GLuint compile_shader(GLenum type, const char* source) {
 #include "inspection.hpp"
 
 bool create_program(Fixture* fixture) {
-    GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, kVertexShaderSource);
-    GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, kFragmentShaderSource);
+    GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, fixture->density ? kDensityVertexSource : kVertexShaderSource);
+    GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fixture->density ? kDensityFragmentSource : kFragmentShaderSource);
     if (vertex_shader == 0 || fragment_shader == 0) {
         if (vertex_shader != 0) glDeleteShader(vertex_shader);
         if (fragment_shader != 0) glDeleteShader(fragment_shader);
@@ -205,8 +225,7 @@ bool create_program(Fixture* fixture) {
     LOGI("GL program=%u a_position=%d u_phase=%d u_color=%d",
          fixture->program, fixture->position_attribute,
          fixture->phase_uniform, fixture->color_uniform);
-    return fixture->position_attribute >= 0 && fixture->phase_uniform >= 0 &&
-           fixture->color_uniform >= 0;
+    return fixture->position_attribute >= 0 && (fixture->density || (fixture->phase_uniform >= 0 && fixture->color_uniform >= 0));
 }
 
 bool initialize_egl(Fixture* fixture) {
@@ -225,7 +244,7 @@ bool initialize_egl(Fixture* fixture) {
 
     const EGLint config_attributes[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, fixture->inspection ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES2_BIT,
+        EGL_RENDERABLE_TYPE, (fixture->inspection || fixture->density) ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES2_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
@@ -242,7 +261,7 @@ bool initialize_egl(Fixture* fixture) {
     }
 
     const EGLint context_attributes[] = {
-        EGL_CONTEXT_CLIENT_VERSION, fixture->inspection ? 3 : 2,
+        EGL_CONTEXT_CLIENT_VERSION, (fixture->inspection || fixture->density) ? 3 : 2,
         EGL_NONE,
     };
     fixture->context = eglCreateContext(fixture->display, fixture->config,
@@ -307,6 +326,7 @@ void destroy_gl(Fixture* fixture) {
         eglGetCurrentContext() == EGL_NO_CONTEXT) {
         fixture->program = 0;
         fixture->vertex_buffer = 0;
+        fixture->density_indices = 0;
         return;
     }
     if (fixture->program != 0) {
@@ -317,6 +337,10 @@ void destroy_gl(Fixture* fixture) {
     if (fixture->vertex_buffer != 0) {
         glDeleteBuffers(1, &fixture->vertex_buffer);
         fixture->vertex_buffer = 0;
+    }
+    if (fixture->density_indices) {
+        glDeleteBuffers(1, &fixture->density_indices);
+        fixture->density_indices = 0;
     }
 }
 
@@ -343,8 +367,14 @@ bool initialize_gl(Fixture* fixture) {
 
     glGenBuffers(1, &fixture->vertex_buffer);
     glBindBuffer(GL_ARRAY_BUFFER, fixture->vertex_buffer);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(kTriangleVertices),
-                 kTriangleVertices, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, fixture->density ? sizeof(kDensityVertices) : sizeof(kTriangleVertices),
+                 fixture->density ? kDensityVertices : kTriangleVertices, GL_STATIC_DRAW);
+    if (fixture->density_indexed) {
+        const GLushort indices[] = {0, 2, 1, 3, 5, 4};
+        glGenBuffers(1, &fixture->density_indices);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, fixture->density_indices);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
+    }
 
     // Deliberately explicit, easily recognizable state for capture inspection.
     glUseProgram(fixture->program);
@@ -387,7 +417,7 @@ bool ensure_initialized(Fixture* fixture) {
     fixture->initialized = true;
     clock_gettime(CLOCK_MONOTONIC, &fixture->start_time);
     LOGI("Fixture ready: package=com.gfxrecon.glesfixture, drawing %d calls/frame",
-         fixture->inspection?1:kDrawCallsPerFrame);
+         fixture->inspection || fixture->density ? 1 : kDrawCallsPerFrame);
     return true;
 }
 
@@ -399,8 +429,8 @@ void render_frame(Fixture* fixture) {
     if(fixture->inspection){render_inspection(fixture);return;}
 
     const float phase = static_cast<float>(fixture->frame_count) * 0.035f;
-    glViewport(0, 0, fixture->width, fixture->height);
-    glClearColor(0.04f + 0.025f * std::sin(phase * 0.5f), 0.06f, 0.11f, 1.0f);
+    glViewport(0, 0, fixture->density ? 64 : fixture->width, fixture->density ? 64 : fixture->height);
+    glClearColor(fixture->density ? 0.04f : 0.04f + 0.025f * std::sin(phase * 0.5f), 0.06f, 0.11f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glUseProgram(fixture->program);
@@ -408,20 +438,21 @@ void render_frame(Fixture* fixture) {
     glEnableVertexAttribArray(static_cast<GLuint>(fixture->position_attribute));
     glVertexAttribPointer(static_cast<GLuint>(fixture->position_attribute), 3,
                           GL_FLOAT, GL_FALSE, 3 * sizeof(GLfloat), nullptr);
-    glUniform1f(fixture->phase_uniform, phase);
-
-    // Three distinct, visible draw calls per frame make traces easy to validate.
-    const GLfloat colors[kDrawCallsPerFrame][3] = {
-        {0.95f, 0.28f, 0.22f},
-        {0.20f, 0.85f, 0.38f},
-        {0.28f, 0.50f, 0.98f},
-    };
-    for (int i = 0; i < kDrawCallsPerFrame; ++i) {
-        glUniform3f(fixture->color_uniform, colors[i][0], colors[i][1],
-                    colors[i][2]);
-        glUniform1f(fixture->phase_uniform, phase + i * 0.65f);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (fixture->density) {
+        if (fixture->density_indexed) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
+        else glDrawArrays(GL_TRIANGLES, 0, 6);
         ++fixture->draw_count;
+    } else {
+        // Three visible draw calls per frame with separate uniform values.
+        const GLfloat colors[kDrawCallsPerFrame][3] = {
+            {0.95f, 0.28f, 0.22f}, {0.20f, 0.85f, 0.38f}, {0.28f, 0.50f, 0.98f},
+        };
+        for (int i = 0; i < kDrawCallsPerFrame; ++i) {
+            glUniform3f(fixture->color_uniform, colors[i][0], colors[i][1], colors[i][2]);
+            glUniform1f(fixture->phase_uniform, phase + i * 0.65f);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            ++fixture->draw_count;
+        }
     }
 
     if (eglSwapBuffers(fixture->display, fixture->surface) != EGL_TRUE) {

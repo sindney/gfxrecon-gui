@@ -46,7 +46,7 @@ The repository currently contains OpenSpec and agent skill configuration, with n
 | Newer shader paths | Inspected replay also has shader-object and inline pipeline shader replacement paths with different identity details | Enable each path only after its extraction, mapping, and replay behavior passes a fixture |
 | Remote protocol | Experimental length-prefixed settings/output channel; documents hello/settings/ready, file transfer, done | Optional transport for job configuration and artifacts; it is not an arbitrary-event or shader-step debugger API |
 | Validation target | Authorized Android device or local Vulkan device | Selected at runtime |
-| Existing software | BoatAttack reports `DEBUGGABLE`; no `com.lunarg` package found; older replay APKs are available under `G:\SDK` | Prefer upstream triangle test app for a known workload; do not assume installed apps use Vulkan or old APKs are compatible |
+| Existing software | Use a debuggable public fixture | Verify the selected application and graphics API before capture |
 | Android build tools | PATH Java is JDK 11; installed SDK includes platform 34 and NDK 25.1; inspected upstream requests NDK 26.3 and newer Gradle/AGP | Audit and provision a compatible build toolchain locally without changing global Java configuration |
 
 Preflight was read-only on the phone. No APK was installed, capture settings changed, or replay executed during proposal preparation.
@@ -184,7 +184,7 @@ Deliver a report with tested revision/device, method, evidence, limits, and a go
 
 ## Risks / Trade-offs
 
-- [Android 17 installation/driver/storage compatibility and older local APKs] → Build or obtain a tested ABI-compatible bundle early, verify actual on-device capture/replay, and ask for user help on device blockers.
+- [Android 17 installation/driver/storage compatibility ] → Build or obtain a tested ABI-compatible bundle early, verify actual on-device capture/replay, and ask for user help on device blockers.
 - [New upstream build dependencies differ from installed JDK/NDK] → Pin a working toolchain in local configuration, record it, and keep compiler/SDK setup outside global settings.
 - [JSONL expansion and long initial indexing/replay] → Stream conversion, persist a compact offset index, bound queues/caches, show cancellation/progress, and measure before adopting an upstream binary helper.
 - [Capture commands differ from submitted execution order] → Model recording generations and submission occurrences; test resubmission/secondary command buffers and never approximate ambiguous dump selections.

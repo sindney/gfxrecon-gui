@@ -3,9 +3,9 @@
 ### Requirement: Default source retention and portable associations
 New CLI and GUI captures SHALL request a source-retaining capability profile by default, with an explicit compatibility opt-out. The profile SHALL encourage source submission without destroying application caches or fabricating GLSL. Actual recorded source availability SHALL remain distinct from the requested policy.
 
-#### Scenario: Existing binary-only game trace
-- **WHEN** a previously collected, checksum-verified application source cache contains exact matches for observed driver binaries
-- **THEN** the backend resolves matches in one bounded scan, persists genuine sources under the capture digest, reuses them on later selections/reopen, and preserves them through Save As
+#### Scenario: Existing binary-only trace
+- **WHEN** the user supplies a verified trace-bound source companion for observed driver binaries
+- **THEN** the backend stores the verified companion under the capture digest, reuses matching sources on later selections, and preserves them through Save As
 - **AND** ordinary replay does not relaunch the source application, and unmatched binaries retain a precise missing-source explanation
 
 ### Requirement: Inspect actual selected-call GLES pipeline state
@@ -87,8 +87,8 @@ Completion SHALL require positive real fixture/game behavior for applicable cont
 ### Requirement: Share the established inspector UI across APIs
 Pipeline and Shader SHALL reuse the established Vulkan visualization and common UI rendering code for GLES. Backend-specific data preparation SHALL preserve actual API semantics. Separate independently styled GLES inspectors do not satisfy parity.
 
-#### Scenario: Compare the real Vulkan and GLES game captures
-- **WHEN** the user switches between the supplied Vulkan capture and the GLES game trace
+#### Scenario: Compare Vulkan and GLES captures
+- **WHEN** the user switches between a Vulkan capture and a GLES trace
 - **THEN** both use the same stage-flow control, resource/buffer table layout and Shader editor toolbar, search and references, with accurate API-specific identities and source availability
 
 #### Scenario: The game loaded a cached binary program

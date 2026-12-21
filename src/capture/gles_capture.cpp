@@ -1,9 +1,12 @@
 #include "capture/gles_capture.h"
+#include "capture/gles_triangle_density.h"
 #include "core/artifacts.h"
 #include "core/log.h"
 #include "platform/device_lock.h"
 #include "capture/live_capture.h"
 #include "platform/jdwp.h"
+#include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
+#include "../../thirdparty/apitrace-android/tools/gles_live_diagnostics.hpp"
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -82,17 +85,14 @@ std::vector<std::string> SplitLaunch(const std::string& text) {
     }
     if (!word.empty()) result.push_back(word); return result;
 }
-Json DefaultInjector(const std::string& host, uint16_t port, const Json& request,
-    const std::function<void(JdwpClient&,uint64_t)>& beforeLoad={},bool earlyOnly=false,const std::atomic_bool* cancellation=nullptr) {
+Json DefaultInjector(const std::string& host, uint16_t port, const Json& request) {
     std::atomic_bool localCancel{false};
-    JdwpClient client(MakeTcpJdwpChannel(), cancellation?cancellation:&localCancel, std::chrono::seconds(20));
+    JdwpClient client(MakeTcpJdwpChannel(), &localCancel, std::chrono::seconds(20));
     try { client.Connect(host, port); }
     catch (const JdwpError& error) { throw std::runtime_error(error.code + ": " + error.what()); }
     JdwpInjectOptions options;
     options.libraryPath = request.at("library_path").get<std::string>();
-    options.breakpoints = DefaultGlesBreakpoints(!earlyOnly);
-    bool actionPerformed=false;
-    if(beforeLoad)options.beforeLoad=[&](JdwpClient& client,uint64_t thread){beforeLoad(client,thread);actionPerformed=true;};
+    options.breakpoints = DefaultGlesBreakpoints(true);
     options.breakpointTimeout = std::chrono::milliseconds(request.value("breakpoint_timeout_ms", 15000));
     if (request.value("progress", false)) options.progress = [](const std::string& text) { LOGI("gles") << text; };
     const auto result = [&] {
@@ -103,7 +103,7 @@ Json DefaultInjector(const std::string& host, uint16_t port, const Json& request
             throw std::runtime_error(error.code + ": " + error.what()+"\n"+client.Diagnostics());
         }
     }();
-    return {{"loaded", result.loaded}, {"action_performed",actionPerformed},{"resumed", result.resumed}, {"breakpoint", result.breakpoint},
+    return {{"loaded", result.loaded}, {"resumed", result.resumed}, {"breakpoint", result.breakpoint},
             {"thread", result.thread}, {"diagnostics", result.diagnostics}};
 }
 } // namespace
@@ -114,7 +114,8 @@ Json GlesAgentConfig(const GlesCaptureOptions& o, const std::string& remote, con
         {"diagnostic_path", remote + "/agent.log"}, {"library_path", remote + "/libgles-agent.so"},
         {"sha256", agentSha256}, {"frame_limit", o.frames}, {"call_limit", 0}, {"byte_limit", o.byteLimit},
         {"duration_ms", o.durationMs}, {"flush_ms", o.flushMs}, {"mode", o.mode},
-        {"full_history", o.fullHistory}, {"retain_shader_sources",o.retainShaderSources},{"history_max_bytes", o.historyMaxBytes}, {"history_duration_ms", o.historyDurationMs}};
+        {"full_history", o.fullHistory}, {"retain_shader_sources",o.retainShaderSources},{"history_max_bytes", o.historyMaxBytes}, {"history_duration_ms", o.historyDurationMs},
+        {"hook_profile", o.hookProfile}, {"hook_draws", o.hookDraws}, {"live_diagnostics", o.liveDiagnostics}};
     if (o.agentOptions.is_object()) for (auto it = o.agentOptions.begin(); it != o.agentOptions.end(); ++it) config[it.key()] = it.value();
     return config;
 }
@@ -279,7 +280,7 @@ Prepared Prepare(const AdbConnection& adb, const GlesCaptureOptions& o, Json& jo
 }
 // Stage the agent and its config, launch the app waiting for a debugger, inject over JDWP and release the forward.
 // On return the app is running with the agent loaded (recording at once for "oneshot", idle for "idle").
-void LaunchAndInject(const AdbConnection& adb, const GlesCaptureOptions& o, Prepared& p, Json& journal, LaunchState& st,bool withAgent=true) {
+void LaunchAndInject(const AdbConnection& adb, const GlesCaptureOptions& o, Prepared& p, Json& journal, LaunchState& st) {
     // Agent staging uses AdbConnection::Put's checksum/ack publication. All
     // state is under one unique app-private job directory.
     adb.Shell({"run-as", o.package, "mkdir", "-p", RemoteJobDirectory(o)});
@@ -325,11 +326,11 @@ void LaunchAndInject(const AdbConnection& adb, const GlesCaptureOptions& o, Prep
     Require(st.port != 0, "jdwp_unavailable", "No free bounded JDWP port was available");
     journal["cleanup_state"] = "forwarded"; AtomicJson(p.journalPath, journal);
     // JDWP is only the loader; the agent records without a host connection.
-    const auto injection = o.injector ? o.injector("127.0.0.1", st.port, {{"library_path", withAgent?p.remoteAgent:std::string{}},
+    const auto injection = o.injector ? o.injector("127.0.0.1", st.port, {{"library_path", p.remoteAgent},
         {"breakpoint_timeout_ms", 15000}, {"progress", true}}) : DefaultInjector("127.0.0.1", st.port, {{"library_path", p.remoteAgent}});
     std::ofstream(p.diagnostics, std::ios::app) << "JDWP " << injection.dump(2) << "\n";
-    Require(injection.value(withAgent?"loaded":"action_performed", false) && injection.value("resumed", false), "native_initialization_failed",
-        withAgent?"Runtime.load() did not complete native initialization":"Application source collection did not finish", injection);
+    Require(injection.value("loaded", false) && injection.value("resumed", false), "native_initialization_failed",
+        "Runtime.load() did not complete native initialization", injection);
     st.paused = false;
     adb.Run({"forward", "--remove", "tcp:" + std::to_string(st.port)}, {}, {}, true);
     st.port = 0;
@@ -484,9 +485,358 @@ void SendControl(const AdbConnection& adb, const std::string& package, const std
         " && mv " + QuoteAndroidArgument(target + ".tmp") + " " + QuoteAndroidArgument(target);
     adb.Shell({"run-as", package, "sh", "-c", script}, cleanup);
 }
+void SendDiagnostics(const AdbConnection& adb, const std::string& package, const std::string& remoteDir, const Json& request) {
+    const auto target = remoteDir + "/diag-control.json";
+    const auto script = "printf '%s' " + QuoteAndroidArgument(request.dump()) + " > " + QuoteAndroidArgument(target + ".tmp") +
+        " && mv " + QuoteAndroidArgument(target + ".tmp") + " " + QuoteAndroidArgument(target);
+    adb.Shell({"run-as", package, "sh", "-c", script});
+}
 std::string RandomId(const std::string& seed) {
     return Sha256Text(seed + std::to_string(Clock::now().time_since_epoch().count())).substr(0, 16);
 }
+
+} // namespace
+// ---- Live shader diagnostics ---------------------------------------------------------------------------
+std::vector<std::string> GlesLiveViews() { return {gles_live::rules::kViews, gles_live::rules::kViews + gles_live::rules::ViewCount()}; }
+bool GlesLiveViewKnown(const std::string& view) {
+    const auto views = GlesLiveViews();
+    return std::find(views.begin(), views.end(), view) != views.end();
+}
+namespace {
+// Keys that would carry shader text. This version supports built-in views only.
+bool CarriesShaderSource(const Json& value) {
+    for (const char* key : {"source", "glsl", "shader", "shader_source", "fragment_source", "vertex_source", "fragment", "vertex", "code", "text"})
+        if (value.contains(key) && !value[key].is_null() && !(value[key].is_boolean() && !value[key].get<bool>()) &&
+            !(value[key].is_string() && value[key].get<std::string>().empty()))
+            return true;
+    return false;
+}
+bool IdentityShaped(const std::string& value) {
+    uint64_t context = 0, program = 0;
+    std::string digest;
+    return gles_live::rules::ParseIdentity(value, context, program, digest);
+}
+} // namespace
+std::vector<GlesLiveRule> ParseGlesLiveRules(const std::string& text) {
+    Json document;
+    try { document = Json::parse(text); }
+    catch (const std::exception& error) { throw std::runtime_error(std::string("usage: rule-set file is not valid JSON: ") + error.what()); }
+    Json array;
+    if (document.is_array()) array = document;
+    else if (document.is_object() && document.contains("rules") && document["rules"].is_array()) array = document["rules"];
+    else throw std::runtime_error("usage: rule-set file must be a JSON array of rules or an object with a \"rules\" array");
+    if (document.is_object()) {
+        if (document.contains("schema") && document["schema"] != "gles-live-rules/1")
+            throw std::runtime_error("usage: unsupported rule-set schema; expected gles-live-rules/1");
+        if (CarriesShaderSource(document))
+            throw std::runtime_error("usage: this version supports built-in views only; shader source text is not accepted");
+    }
+    if (array.size() > 16) throw std::runtime_error("usage: a rule set is limited to 16 rules");
+    std::vector<GlesLiveRule> rules;
+    unsigned usedSlots = 0;
+    for (const auto& item : array) {
+        if (!item.is_object()) throw std::runtime_error("usage: every rule must be a JSON object");
+        if (CarriesShaderSource(item))
+            throw std::runtime_error("usage: this version supports built-in views only; shader source text is not accepted");
+        GlesLiveRule rule;
+        if (!item.contains("view") || !item["view"].is_string() || item["view"].get<std::string>().empty())
+            throw std::runtime_error("usage: every rule needs a \"view\"");
+        rule.view = item["view"].get<std::string>();
+        if (!GlesLiveViewKnown(rule.view)) {
+            if (rule.view == "triangle_density") throw std::runtime_error("usage: Use live-density to sample projected triangle density");
+            if (rule.view == "screen_size") throw std::runtime_error("usage: live screen_size is unavailable; it requires measuring projected primitives");
+            throw std::runtime_error("usage: unknown built-in view \"" + rule.view + "\"");
+        }
+        if (item.contains("enabled")) {
+            if (!item["enabled"].is_boolean()) throw std::runtime_error("usage: rule \"enabled\" must be true or false");
+            rule.enabled = item["enabled"].get<bool>();
+        }
+        const auto text = [&](const char* key, std::string& out, size_t limit) {
+            if (!item.contains(key) || item[key].is_null()) return;
+            if (!item[key].is_string()) throw std::runtime_error(std::string("usage: rule \"") + key + "\" must be a string");
+            out = item[key].get<std::string>();
+            if (out.size() > limit) throw std::runtime_error(std::string("usage: rule \"") + key + "\" is too long");
+            if (!gles_live::rules::SafeText(out, limit)) throw std::runtime_error(std::string("usage: rule \"") + key + "\" has unsupported control characters");
+            if (out.find_first_of("\r\n") != std::string::npos && key != std::string("match"))
+                throw std::runtime_error(std::string("usage: rule \"") + key + "\" must be a single line");
+        };
+        if (item.contains("all") && !item["all"].is_null()) {
+            if (!item["all"].is_boolean()) throw std::runtime_error("usage: rule \"all\" must be true or false");
+            rule.all = item["all"].get<bool>();
+        }
+        text("match", rule.match, 256);
+        text("identity", rule.identity, 96);
+        text("varying", rule.varying, 64);
+        if (rule.enabled && !rule.all && rule.match.empty() && rule.identity.empty())
+            throw std::runtime_error("usage: an enabled rule must select programs by \"match\" text, by \"identity\", or with \"all\": true");
+        if (!rule.identity.empty() && !IdentityShaped(rule.identity))
+            throw std::runtime_error("usage: rule identity must be \"<context>:<program>:<digest>\" or \"<program>:<digest>\" with a decimal program name and hexadecimal context/digest");
+        if (!rule.varying.empty())
+            for (unsigned char c : rule.varying)
+                if (!std::isalnum(c) && c != '_') throw std::runtime_error("usage: rule \"varying\" must be a GLSL identifier");
+        if (item.contains("scale") && !item["scale"].is_null()) {
+            if (!item["scale"].is_number()) throw std::runtime_error("usage: rule \"scale\" must be a number");
+            rule.scale = item["scale"].get<double>();
+            if (!(rule.scale > 0.0 && rule.scale <= 4096.0)) throw std::runtime_error("usage: rule \"scale\" must be in (0, 4096]");
+        }
+        if (rule.view == "program_id") {
+            uint64_t context = 0, program = 0;
+            std::string digest;
+            if (!gles_live::rules::ParseIdentity(rule.identity, context, program, digest) || !context ||
+                rule.all || !rule.match.empty() || !rule.varying.empty() || rule.scale != 0 ||
+                !item.contains("color_slot") || !item["color_slot"].is_number_integer() ||
+                item["color_slot"] < 1 || item["color_slot"] > gles_live::rules::kProgramIdColors)
+                throw std::runtime_error("usage: program_id requires one full context:program:digest identity and color_slot 1, 2, or 3");
+            rule.colorSlot = item["color_slot"].get<int>();
+            const unsigned bit = 1u << rule.colorSlot;
+            if (rule.enabled && (usedSlots & bit)) throw std::runtime_error("usage: each enabled program_id rule needs a unique color_slot");
+            if (rule.enabled) usedSlots |= bit;
+        } else if (item.contains("color_slot")) {
+            throw std::runtime_error("usage: color_slot is only used by program_id");
+        }
+        rules.push_back(rule);
+    }
+    return rules;
+}
+Json GlesLiveRulesJson(const std::vector<GlesLiveRule>& rules) {
+    Json array = Json::array();
+    for (const auto& rule : rules) {
+        Json item{{"enabled", rule.enabled}, {"view", rule.view}};
+        if (rule.all) item["all"] = true;
+        if (!rule.match.empty()) item["match"] = rule.match;
+        if (!rule.identity.empty()) item["identity"] = rule.identity;
+        if (!rule.varying.empty()) item["varying"] = rule.varying;
+        if (rule.scale > 0) item["scale"] = rule.scale;
+        if (rule.colorSlot) item["color_slot"] = rule.colorSlot;
+        array.push_back(item);
+    }
+    return array;
+}
+Json GlesLiveRequestJson(const std::string& requestId, const std::string& action, const std::vector<GlesLiveRule>& rules) {
+    return {{"schema", kGlesLiveControlSchema}, {"protocol_version", kGlesLiveProtocol}, {"request_id", requestId},
+            {"action", action}, {"rules", GlesLiveRulesJson(rules)}};
+}
+int GlesLiveAgentProtocol(const Json& capability) {
+    if (!capability.is_object()) return 0;
+    return capability.value("live_shader_diagnostics_protocol", 0);
+}
+GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
+                                              const std::string& action) {
+    Require(action == "list" || action == "apply" || action == "clear" || action == "status" || action == "screenshot" || action == "density",
+            "usage", "Unknown live diagnostics action '" + action + "'");
+    const auto journalPath = ResolveJournal(options.session);
+    Require(std::filesystem::is_regular_file(journalPath), "no_session", "No GLES session journal at " + U8(journalPath));
+    const auto journal = LoadJson(journalPath);
+    Require(journal.value("schema", 0) == kGlesJournalSchema, "invalid_json", "Unsupported GLES recovery journal schema");
+    Require(journal.value("serial", "") == adb.serial, "wrong_device", "GLES session belongs to another device");
+    Require(journal.value("mode", "") == "session" && !journal.value("restored", false) &&
+            journal.value("cleanup_state", "") == "session_ready",
+            "no_session", "No open on-demand GLES session in " + U8(journalPath) + "; run capture android-gles start first");
+    const auto package = journal.at("package").get<std::string>();
+    const auto jobId = journal.at("job_id").get<std::string>();
+    const auto expectedPid = journal.value("pid", std::string{});
+    const auto remoteDir = "files/gles-" + jobId;
+    const auto job = journalPath.parent_path();
+    const auto diagnostics = job / "diagnostics.log";
+    // Every check that can fail without touching the device happens before the request is written.
+    Require(journal.value("live_diagnostics", false) && GlesLiveAgentProtocol(journal.value("agent_identity", Json::object())) == kGlesLiveProtocol,
+            "missing_capability", "The session's agent does not implement live shader diagnostics protocol " +
+            std::to_string(kGlesLiveProtocol) + "; start a session with an agent that does");
+    if (action == "density") {
+        uint64_t context = 0, program = 0;
+        std::string digest;
+        Require(gles_live::rules::ParseIdentity(options.identity, context, program, digest) && context && digest != "0000000000000000",
+                "usage", "live-density requires a full identity with a resolved fragment digest");
+        Require(options.tileSize >= 1 && options.tileSize <= 256, "usage", "--tile-size must be in [1, 256]");
+        Require(journal.at("agent_identity").value("live_triangle_density_protocol", 0) == gles_live::kDensityProtocolVersion,
+                "missing_capability", "The session's agent does not support live triangle density");
+    }
+    for (const auto& rule : options.rules)
+        Require(GlesLiveViewKnown(rule.view), "usage", "Unknown view \"" + rule.view + "\"");
+    const auto id = options.requestId.empty() ? RandomId(jobId + action) : options.requestId;
+    Require(id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }),
+            "usage", "A request ID may only contain letters, digits, '-' and '_'");
+    const auto label = options.label.empty() ? "shot" : options.label;
+    if (action == "screenshot")
+        Require(label.size() <= 64 && std::all_of(label.begin(), label.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }),
+                "usage", "A screenshot label may only contain letters, digits, '-' and '_'");
+
+    DeviceLock lock(adb.serial, adb.cancel); // per command: other tools may use the device between actions
+    const auto alive = adb.TryShell({"pidof", "-s", package});
+    if (!alive.Success()) {
+        Cancelled(adb);
+        const auto connected = adb.TryShell({"true"});
+        Cancelled(adb);
+        if (!connected.Success())
+            throw std::runtime_error("device_disconnected: The GLES session device is unreachable. Reconnect before retrying.");
+    }
+    const auto running = alive.Success() ? Trim(alive.output) : std::string{};
+    Require(!running.empty() && running == expectedPid, "app_not_running",
+            package + " is not running with the session's agent (expected pid " + expectedPid + "); run capture android-gles stop, then start again");
+
+    std::ofstream(diagnostics, std::ios::app) << "live " << action << " " << id << "\n";
+    // The answer to a request, read from the agent's status file until it names this request.
+    const auto await = [&](const std::string& requestId, const Json& request) {
+        SendDiagnostics(adb, package, remoteDir, request);
+        const auto begin = Clock::now();
+        const auto deadline = begin + options.timeout;
+        Json status;
+        while (Clock::now() < deadline) {
+            Cancelled(adb);
+            const auto read = adb.TryShell({"run-as", package, "sh", "-c", "cat " + QuoteAndroidArgument("/data/data/" + package + "/" + remoteDir + "/diag-status.json") + " 2>/dev/null"});
+            if (read.cancelled) break;
+            if (read.Success() && !read.output.empty()) {
+                try {
+                    const auto candidate = Json::parse(read.output);
+                    if (candidate.value("request_id", "") == requestId) { status = candidate; break; }
+                } catch (...) {}
+            }
+            if (Clock::now() - begin > options.ackTimeout) {
+                const auto now = Trim(adb.TryShell({"pidof", "-s", package}).output);
+                if (now != expectedPid) throw std::runtime_error("app_not_running: " + package + " exited or was restarted; the GLES session is no longer valid");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        Cancelled(adb); // a cancelled wait must never be reported as an agent refusal
+        if (status.empty())
+            throw std::runtime_error("agent_unresponsive: The GLES agent did not answer the live diagnostics request within " +
+                                     std::to_string(options.timeout.count()) + " s; the game may have been restarted without the agent");
+        if (!status.value("ok", false)) {
+            const auto code = status.value("error_code", std::string{"agent_rejected"});
+            const auto message = status.value("error", std::string{"The agent rejected the live diagnostics request"});
+            if (code == "unsupported_schema" || code == "unsupported_protocol_version")
+                throw std::runtime_error("missing_capability: " + message);
+            if (code == "density_unavailable") throw std::runtime_error(code + ": " + message);
+            throw std::runtime_error("invalid_request: " + message);
+        }
+        Require(status.value("schema", "") == kGlesLiveStatusSchema && status.value("protocol_version", 0) == kGlesLiveProtocol,
+                "missing_capability", "The session's agent returned an unsupported live diagnostics status version");
+        Require(status.value("action", "") == request.value("action", ""), "invalid_request",
+                "The agent answered a different action for this request ID; use a fresh request ID");
+        if (request.value("action", "") == "apply") {
+            const auto& sent = request.at("rules");
+            const auto accepted = status.value("rules", Json::array());
+            Require(accepted.is_array() && accepted.size() == sent.size(), "rule_ack_mismatch",
+                    "The agent acknowledged a different number of rules than requested; run live-clear before retrying with a newer agent");
+            for (size_t i = 0; i < sent.size(); ++i) {
+                for (auto it = sent[i].begin(); it != sent[i].end(); ++it)
+                    Require(accepted[i].contains(it.key()) && accepted[i][it.key()] == it.value(),
+                            "rule_ack_mismatch", "The agent acknowledged different rule parameters; run live-clear before retrying");
+            }
+        }
+        return status;
+    };
+
+    if (action == "density") {
+        const auto directory = job / "live";
+        const auto stem = directory / ("density-" + id);
+        const auto positions = std::filesystem::u8path(stem.u8string() + "-positions.bin");
+        const auto record = std::filesystem::u8path(stem.u8string() + ".json");
+        const auto image = std::filesystem::u8path(stem.u8string() + ".png");
+        const auto stagedImage = std::filesystem::u8path(image.u8string() + ".partial");
+        Require(!std::filesystem::exists(record) && !std::filesystem::exists(image) && !std::filesystem::exists(positions),
+                "usage", "Density output already exists; use a fresh request ID");
+        auto request = GlesLiveRequestJson(id, action, {});
+        request["identity"] = options.identity;
+        const auto status = await(id, request);
+        const auto& sample = status.at("density_sample");
+        const auto function = sample.value("function", "");
+        Require(sample.value("schema", "") == "gles-live-density-sample/1" && sample.value("identity", "") == options.identity &&
+                (function == "glDrawArrays" || function == "glDrawElements"), "density_unavailable", "Invalid live density sample metadata");
+        const auto vertices = sample.at("vertices").get<size_t>();
+        Require(vertices >= 3 && vertices % 3 == 0 && vertices <= gles_live::kMaxDensityVertices && sample.at("viewport").size() == 4,
+                "density_unavailable", "Invalid live density sample size");
+        const auto viewport = sample.at("viewport").get<std::array<int, 4>>();
+        const auto remote = remoteDir + "/diag-density.bin";
+        std::filesystem::create_directories(directory);
+        Json receipt;
+        try {
+            adb.Get(package, remote, positions, vertices * 4 * sizeof(float));
+            adb.TryShell({"run-as", package, "rm", "-f", remote});
+            auto measured = MeasureGlesTriangleDensity(positions, vertices, viewport, options.tileSize, adb.cancel);
+            measured.summary["identity"] = options.identity;
+            measured.summary["function"] = function;
+            measured.summary["sample"] = {{"format", "float32x4-le"}, {"vertices", vertices}, {"file", positions.filename().u8string()}};
+            WritePng(stagedImage, measured.heatmap);
+            Cancelled(adb);
+            AtomicRename(stagedImage, image);
+            auto report = measured.summary;
+            report["tile_counts"] = std::move(measured.tiles);
+            AtomicJson(record, report);
+            receipt = std::move(measured.summary);
+            receipt["positions"] = U8(positions);
+            receipt["image"] = U8(image);
+            receipt["record"] = U8(record);
+        } catch (...) {
+            std::error_code ignored;
+            for (const auto& path : {positions, stagedImage, image, record}) std::filesystem::remove(path, ignored);
+            throw;
+        }
+        GlesLiveDiagnosticsResult result;
+        result.requestId = id; result.action = action; result.density = std::move(receipt);
+        return result;
+    }
+
+    if (action == "screenshot") {
+        // The result is the device screen, taken with the existing ADB path, with the rule set in
+        // effect and the counters at that moment recorded beside it.
+        const auto directory = job / "live";
+        const auto stem = directory / (label + "-" + id);
+        const auto image = std::filesystem::path(stem.u8string() + ".png");
+        const auto recordPath = std::filesystem::path(stem.u8string() + ".json");
+        Require(!std::filesystem::exists(image) && !std::filesystem::exists(recordPath), "usage",
+                "Screenshot already exists; use a fresh request ID");
+        const auto status = await(id, GlesLiveRequestJson(id, "status", {}));
+        std::filesystem::create_directories(directory);
+        // The capture goes to a private staging file; only a valid image is published under its name.
+        const auto pending = std::filesystem::path(stem.u8string() + ".png.partial");
+        std::error_code ignored;
+        std::filesystem::remove(pending, ignored);
+        bool captured = false;
+        try {
+            // A real ADB connection always runs screencap; a test transport answers it or not.
+            const auto cap = adb.Run({"exec-out", "screencap", "-p"}, {}, pending, true);
+            if (cap.Success() && std::filesystem::is_regular_file(pending) && std::filesystem::file_size(pending) > 64) {
+                std::ifstream png(pending, std::ios::binary);
+                char signature[8] = {};
+                char end[12] = {};
+                png.read(signature, sizeof signature);
+                png.seekg(-std::streamoff(sizeof end), std::ios::end);
+                png.read(end, sizeof end);
+                captured = bool(png) && std::string(signature, sizeof signature) == "\x89PNG\r\n\x1a\n" &&
+                    std::string(end, sizeof end) == std::string("\0\0\0\0IEND\xae\x42\x60\x82", sizeof end);
+            }
+        } catch (...) { captured = false; }
+        if (!captured || (adb.cancel && adb.cancel->load())) {
+            // A failed or cancelled screenshot is reported for that screenshot only; the session keeps
+            // running and no image is published.
+            std::filesystem::remove(pending, ignored);
+            Cancelled(adb);
+            throw std::runtime_error("screenshot_failed: The device screen could not be captured; the session is still running");
+        }
+        AtomicRename(pending, image);
+        Json record{{"schema", "gles-live-screenshot/1"}, {"request_id", id}, {"label", label},
+            {"image", U8(image)}, {"captured_utc", std::chrono::system_clock::now().time_since_epoch().count()},
+            {"note", "A screenshot of the device taken while the game was running; this is not a replayed frame."},
+            {"rule_set", status.value("rules", Json::array())}, {"generation", status.value("generation", 0)},
+            {"counters", status.value("counters", Json::object())}};
+        try { AtomicJson(recordPath, record); }
+        catch (...) {
+            std::filesystem::remove(image, ignored);
+            throw;
+        }
+        GlesLiveDiagnosticsResult result;
+        result.requestId = id; result.action = action; result.status = status; result.screenshot = image; result.record = recordPath;
+        return result;
+    }
+
+    GlesLiveDiagnosticsResult result;
+    result.requestId = id; result.action = action;
+    result.status = await(id, GlesLiveRequestJson(id, action, action == "apply" ? options.rules : std::vector<GlesLiveRule>{}));
+    return result;
+}
+
+namespace {
 GlesCaptureOptions Normalize(const AdbConnection& adb, GlesCaptureOptions o) {
     Require(o.enabled, "missing_capability", "Android GLES capture is disabled pending real-device acceptance");
     if (o.serial.empty()) o.serial = adb.serial;
@@ -494,6 +844,8 @@ GlesCaptureOptions Normalize(const AdbConnection& adb, GlesCaptureOptions o) {
     Require(std::filesystem::is_regular_file(o.agent) && std::filesystem::is_regular_file(o.validator), "missing_capability", "A compatible GLES agent and pinned apitrace validator are required");
     return o;
 }
+
+
 } // namespace
 
 GlesCaptureResult CaptureAndroidGles(const AdbConnection& adb, const GlesCaptureOptions& input) {
@@ -538,6 +890,14 @@ GlesCaptureResult CaptureAndroidGles(const AdbConnection& adb, const GlesCapture
 GlesSessionResult StartAndroidGles(const AdbConnection& adb, const GlesCaptureOptions& input) {
     auto o = Normalize(adb, input);
     o.mode = "idle"; // hooks only; nothing is serialized until a trigger arms a bounded recording
+    const auto liveProtocol = GlesLiveAgentProtocol(ReadGlesAgentCapability(o.agent, adb.cancel));
+    if (o.liveDiagnostics) {
+        // A host never drives an agent that does not implement the protocol.
+        Require(liveProtocol == kGlesLiveProtocol, "missing_capability",
+                "The configured GLES agent does not implement live shader diagnostics protocol " + std::to_string(kGlesLiveProtocol));
+        // A live session keeps the capture path's full hook coverage, so per-program draw counts are
+        // available. The narrower "live" profile is opt-in (--hook-profile live).
+    }
     DeviceLock lock(adb.serial); // held for this command only; the session itself is owned by the journal
     Json journal;
     auto p = Prepare(adb, o, journal);
@@ -550,11 +910,19 @@ GlesSessionResult StartAndroidGles(const AdbConnection& adb, const GlesCaptureOp
         if (previous == "null" || previous.empty()) ClearDebugApp(adb); else SetDebugApp(adb, previous, false);
         journal["debug_app_restored"] = true;
         journal["pid"] = st.pid; journal["captures"] = Json::array(); journal["cleanup_state"] = "session_ready";
+        journal["hook_profile"] = o.hookProfile; journal["hook_draws"] = o.hookDraws;
+        journal["live_diagnostics"] = o.liveDiagnostics && liveProtocol == kGlesLiveProtocol;
         AtomicJson(p.journalPath, journal);
-        std::ofstream(p.diagnostics, std::ios::app) << "session ready pid " << st.pid << "\n";
+        std::ofstream(p.diagnostics, std::ios::app) << "session ready pid " << st.pid << " hook_profile " << o.hookProfile
+            << " live_diagnostics " << (journal["live_diagnostics"].get<bool>() ? "true" : "false") << "\n";
         GlesSessionResult result;
         result.jobId = o.jobId; result.directory = p.job; result.journal = p.journalPath; result.diagnostics = p.diagnostics;
         result.pid = st.pid; result.serial = o.serial; result.package = o.package;
+        result.liveDiagnostics = journal["live_diagnostics"].get<bool>();
+        result.liveProtocol = liveProtocol;
+        result.hookProfile = o.hookProfile;
+        result.drawCounts = o.hookProfile == "full" || o.hookDraws;
+        result.hookProfile = journal.value("hook_profile", o.hookProfile);
         return result;
     } catch (...) {
         std::string cleanupWarning;
@@ -653,66 +1021,6 @@ GlesCaptureResult TriggerAndroidGles(const AdbConnection& adb, const GlesTrigger
         std::error_code ignored; std::filesystem::remove_all(p.staging, ignored);
         throw;
     }
-}
-
-Json CollectAndroidGlesProgramCache(const AdbConnection& adb,const GlesCaptureOptions& input,const std::string& source,const std::string& shaderDatabase){
-    auto options=Normalize(adb,input);options.fullHistory=false;options.mode="idle";
-    const auto prefix="/sdcard/Android/data/"+options.package+"/files/ProgramBinaryCache/";
-    Require(source.rfind(prefix,0)==0&&source.find("..") == std::string::npos&&source.find_first_of("\r\n\\")==std::string::npos,"usage","Expected an owned application ProgramBinaryCache file");
-    const auto basename=source.substr(prefix.size());Require(basename.rfind("GLSL_",0)==0&&basename.find('/')==std::string::npos,"usage","Expected a GLSL program cache basename");
-    const auto running=adb.TryShell({"pidof",options.package});if(!running.Success()&&!Trim(running.output).empty())throw std::runtime_error("device_disconnected: "+running.output);
-    Require(Trim(running.output).empty(),"app_running","Stop the game before collecting its protected shader cache");
-    Json receipt=Json::object();
-    const auto external=prefix.substr(0,prefix.size()-std::string("ProgramBinaryCache/").size());
-    if(!shaderDatabase.empty())Require(shaderDatabase.rfind(external+"UE4Game/",0)==0&&shaderDatabase.find("..")==std::string::npos&&shaderDatabase.size()>std::string("/Saved/preloadshader.sqlite").size()&&shaderDatabase.substr(shaderDatabase.size()-std::string("/Saved/preloadshader.sqlite").size())=="/Saved/preloadshader.sqlite","usage","Expected an application-owned shader code database");
-    options.injector=[&](const std::string& host,uint16_t port,const Json& request){
-        return DefaultInjector(host,port,request,[&](JdwpClient& client,uint64_t thread){
-            client.SetSingleThreadedInvocations(false);
-            struct RestoreInvokeMode{JdwpClient& client;~RestoreInvokeMode(){client.SetSingleThreadedInvocations(true);}} restoreMode{client};
-            auto note=[&](const std::string& message){client.AppendDiagnostic(message);std::ofstream(JobDirectory(options)/"diagnostics.log",std::ios::app)<<message<<"\n";};
-            note("Source cache: resolving Java file classes at Application.onCreate");
-            auto findClass=[&](const std::string& signature){
-                auto classes=client.ClassesBySignature(signature);
-                if(classes.empty()){
-                    const auto type=client.ClassesBySignature("Ljava/lang/Class;").at(0);const auto methods=client.Methods(type.refType);
-                    const auto method=std::find_if(methods.begin(),methods.end(),[](const auto& m){return m.name=="forName"&&m.signature=="(Ljava/lang/String;)Ljava/lang/Class;";});
-                    Require(method!=methods.end(),"jdwp_unavailable","Class.forName is unavailable");auto name=signature.substr(1,signature.size()-2);std::replace(name.begin(),name.end(),'/','.');
-                    client.InvokeStatic(type.refType,thread,method->id,{{'L',client.CreateString(name),0}});classes=client.ClassesBySignature(signature);
-                }
-                Require(!classes.empty(),"jdwp_unavailable","Java file class unavailable: "+signature);return classes.front();
-            };
-            auto method=[&](uint64_t type,const char* name,const char* signature){const auto methods=client.Methods(type);for(const auto& m:methods)if(m.name==name&&m.signature==signature)return m.id;throw JdwpError("jdwp_unavailable",std::string("Java file method unavailable: ")+name);};
-            const auto inType=findClass("Ljava/io/FileInputStream;"),outType=findClass("Ljava/io/FileOutputStream;"),channelType=findClass("Ljava/nio/channels/FileChannel;");
-            uint64_t in=0,out=0;
-            auto close=[&]{if(out){try{client.Invoke(out,thread,outType.refType,method(outType.refType,"close","()V"),{});}catch(...){}out=0;}if(in){try{client.Invoke(in,thread,inType.refType,method(inType.refType,"close","()V"),{});}catch(...){}in=0;}};
-            auto copy=[&](const std::string& from,const char* name){
-                const auto destination=RemoteAbsolute(options)+"/source-"+name;const auto host=JobDirectory(options)/name;
-                try{
-                    note("Source cache: opening "+from);in=client.NewInstance(inType.refType,thread,method(inType.refType,"<init>","(Ljava/lang/String;)V"),{{'L',client.CreateString(from),0}});
-                    const auto bytes=client.Invoke(in,thread,inType.refType,method(inType.refType,"available","()I"),{}).result.integer;
-                    Require(bytes>0&&bytes<=256ll*1024*1024,"source_cache_limit","Shader cache exceeds the 256 MiB collection bound");
-                    out=client.NewInstance(outType.refType,thread,method(outType.refType,"<init>","(Ljava/lang/String;)V"),{{'L',client.CreateString(destination),0}});
-                    note("Source cache: transferring "+std::to_string(bytes)+" bytes inside the app context");
-                    const auto inputChannel=client.Invoke(in,thread,inType.refType,method(inType.refType,"getChannel","()Ljava/nio/channels/FileChannel;"),{}).result.object;
-                    const auto outputChannel=client.Invoke(out,thread,outType.refType,method(outType.refType,"getChannel","()Ljava/nio/channels/FileChannel;"),{}).result.object;
-                    const auto transfer=method(channelType.refType,"transferTo","(JJLjava/nio/channels/WritableByteChannel;)J");int64_t copied=0;unsigned rounds=0;
-                    while(copied<bytes){Cancelled(adb);Require(++rounds<=1024,"source_cache_limit","Application file copy exceeded its bounded transfer count");
-                        const auto count=client.Invoke(inputChannel,thread,channelType.refType,transfer,{{'J',0,copied},{'J',0,bytes-copied},{'L',outputChannel,0}}).result.integer;
-                        Require(count>0&&count<=bytes-copied,"source_cache_changed","Application shader cache changed or stopped transferring");copied+=count;
-                    }close();
-                    if(options.progress)options.progress("Retrieving genuine application shader source data");
-                    auto partial=host;partial+=".partial";adb.Get(options.package,destination,partial,uint64_t(bytes));
-                    Require(std::filesystem::file_size(partial)==uint64_t(bytes),"source_cache_changed","Copied shader cache size does not match its debugger receipt");
-                    AtomicRename(partial,host);return Json{{"source_path",from},{"path",host.u8string()},{"bytes",bytes},{"sha256",Sha256File(host)}};
-                }catch(...){close();throw;}
-            };
-            receipt=copy(source,"program-cache.bin");receipt["schema"]="gfx-gles-source-cache/1";receipt["package"]=options.package;receipt["serial"]=adb.serial;receipt["read_at"]="Application.onCreate before native engine initialization";
-            if(!shaderDatabase.empty())receipt["shader_database"]=copy(shaderDatabase,"preloadshader.sqlite");
-        },true,adb.cancel);
-    };
-    DeviceLock lock(adb.serial,adb.cancel);Json journal;auto prepared=Prepare(adb,options,journal);LaunchState launch;
-    try{LaunchAndInject(adb,options,prepared,journal,launch,false);RestoreGlesJournal(adb,prepared.journalPath,options.progress);receipt["restored"]=true;AtomicJson(JobDirectory(options)/"source-cache.json",receipt);return receipt;}
-    catch(...){if(std::filesystem::is_regular_file(prepared.journalPath))try{RestoreGlesJournal(adb,prepared.journalPath,options.progress);}catch(...){}throw;}
 }
 
 Json StopAndroidGles(const AdbConnection& adb, const std::filesystem::path& session,

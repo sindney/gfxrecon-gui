@@ -101,6 +101,10 @@ struct WorkspaceResult {
     std::vector<std::filesystem::path> completedCaptures;
     std::optional<GlesSessionResult> glesSession;
     bool glesSessionEnded = false;
+    // Live shader diagnostics panel state.
+    Json glesLiveStatus;
+    std::string glesLiveMessage;
+    std::filesystem::path glesLiveImage, glesLiveRecord;
 };
 class Workspace {
 public:
@@ -266,6 +270,8 @@ private:
     void LoadGlesApplicationSources();
     void TriggerGlesCaptureGui();
     void EndGlesCaptureGui(bool closeGame = true);
+    void GlesLiveAction(const std::string& action, const std::vector<GlesLiveRule>& rules = {}, const std::string& label = {});
+    void DrawGlesLivePanel();
     void DrawImages();
     void DrawReplayUnlock();
     void ResetImageDocuments();
@@ -437,6 +443,15 @@ private:
     int glesHistoryMiB_ = kDefaultGlesHistoryMiB;
     int glesHistorySeconds_ = kDefaultGlesHistorySeconds;
     bool glesHistoryConsumed_ = false;
+    // Live shader diagnostics panel: the last view and match text are remembered across sessions.
+    bool glesLiveEnabled_ = false;
+    bool glesLiveDraws_ = false;
+    int glesLiveView_ = 0;
+    std::string glesLiveMatch_;
+    std::set<std::string> glesLiveSelection_;
+    Json glesLiveStatus_;
+    std::string glesLiveMessage_;
+    std::filesystem::path glesLiveImage_, glesLiveRecord_;
     int captureStyle_ = 0;
     int captureLength_ = 3;
     std::string liveCaptureDetail_;

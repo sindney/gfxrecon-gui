@@ -4,8 +4,7 @@ The project currently captures Android Vulkan workloads through GFXReconstruct a
 
 A device probe on an unrooted Xiaomi running Android 16 established that:
 
-- `com.example.gles` is debuggable and launches with `--graphics-api gles`.
-- It uses OpenGL ES 3.2 on Adreno 840.
+- The repository fixture is a debuggable OpenGL ES application.
 - `am set-debug-app -w`, `adb forward ... jdwp:<pid>`, and a JDWP `Runtime.load()` successfully inject an ARM64 shared object.
 - A small xhook-based agent intercepted real `eglSwapBuffers` and `glDrawElements` calls over thousands of frames without crashing the app.
 - Current apitrace 14.0 EGL tracer sources build for Android ARM64 with NDK r26 and static libc++; only `libdl`, `libz`, `libm`, and `libc` are required.
@@ -86,7 +85,7 @@ The on-device agent SHALL combine:
 
 The agent SHALL patch both `.rel.plt`/`.rela.plt` jump slots and `.rel.dyn`/`.rela.dyn` GLOB_DAT/ABS relocations for all relevant loaded caller modules, with RELRO-safe `mprotect`. It SHALL additionally intercept dynamic symbol lookup so function pointers acquired after the initial patch still resolve to tracer wrappers.
 
-**Rationale:** Device probes showed direct `glDrawElements` calls can be PLT-hooked, while Unreal also resolves many GL and EGL extension entry points dynamically. PLT-only coverage would silently produce incomplete traces.
+**Rationale:** Device probes showed direct `glDrawElements` calls can be PLT-hooked, and applications can resolve GL and EGL entry points dynamically. PLT-only coverage would silently produce incomplete traces.
 
 **Alternatives considered:** Full function-entry assembly interception/trampolines, as used by RenderDoc's optional interceptor-lib. More invasive and not required for the first milestone.
 
@@ -116,10 +115,10 @@ Every job SHALL hold the per-serial host lock, journal prior debug-app state and
 
 ## Risks / Trade-offs
 
-- [Partial GLES call coverage from dynamic lookup or vendor libraries] → Treat full generated symbol registration and `dlsym`/`eglGetProcAddress` coverage as mandatory; validate call/frame counts on small GLES APKs and the target game before release.
+- [Partial GLES call coverage from dynamic lookup or vendor libraries] → Treat full generated symbol registration and `dlsym`/`eglGetProcAddress` coverage as mandatory; validate call/frame counts on small GLES APKs and other debuggable apps before release.
 - [apitrace's upstream Android support is removed and its generated wrappers assume `LD_PRELOAD`] → Pin the source version, maintain a documented Android build patch, and vendored generated sources; isolate the bridge behind a small capability-tested module.
 - [Large traces and game performance overhead] → Bound frames/bytes/time, support periodic flush and early stop, and publish measured overhead; do not enable full-game recording as the default.
-- [Early injection before `libUE4.so` is loaded] → Register hooks against module-name patterns, refresh on `dlopen`, and verify context-creation calls are present in the output.
+- [Late-loaded application libraries] → Refresh hooks on `dlopen` and verify the trace contains the context-creation calls.
 - [JDWP port conflict or another debugger attached] → Allocate a bounded port range, validate handshake errors, and fail with a stable `jdwp_unavailable` code without leaving the app paused.
 - [App exits or restarts before finalization] → Treat missing `complete.json` as failure; retain private staging and logs for diagnosis; never publish partial traces.
 - [Device-specific linker namespaces or non-debuggable targets] → Preflight checks for debuggability, ABI, and `run-as` access; fail with human-actionable errors and no APK modification.
@@ -132,7 +131,7 @@ Every job SHALL hold the per-serial host lock, journal prior debug-app state and
 1. Land the CLI command and schemas in a disabled or capability-gated state.
 2. Add the Android agent build behind an explicit CMake option and pin the apitrace-derived generator version.
 3. Validate the agent against a small debuggable GLES APK on ARM64 Android 10+ devices.
-4. Validate against `com.example.gles` launched with the existing `--graphics-api gles` command line, using bounded capture only.
+4. Validate with the repository GLES fixture, using bounded capture only.
 5. Enable the command in distribution packages with bundled ARM64 agent binaries and checksums.
 6. Keep Vulkan/GFXReconstruct capture unchanged; no data migration is required.
 7. Roll back by disabling the capability flag and removing the new command from the CLI registry; existing captures and settings remain valid.

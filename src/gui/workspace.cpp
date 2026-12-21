@@ -92,6 +92,8 @@ void Workspace::Init(const std::filesystem::path& dir) {
             glesFullHistory_ = saved.value("gles_full_history", true);
             glesRetainShaderSources_ = saved.value("gles_retain_shader_sources",true);
             glesProgramCache_=saved.value("gles_program_cache",true);glesCompilerWorkers_=saved.value("gles_compiler_workers",8)==4?4:8;
+            glesLiveView_ = std::clamp(saved.value("gles_live_view", 0), 0, 5);
+            glesLiveMatch_ = saved.value("gles_live_match", std::string{});
             const auto legacyHistoryMiB = saved.value("gles_history_mib", kDefaultGlesHistoryMiB);
             const auto legacyHistorySeconds = saved.value("gles_history_seconds", kDefaultGlesHistorySeconds);
             // Earlier profiles could retain old default values in the custom fields.
@@ -139,6 +141,7 @@ void Workspace::SaveConfiguration() const {
         {"gles_full_history", glesFullHistory_}, {"gles_retain_shader_sources",glesRetainShaderSources_},
         {"gles_history_disk_mib", glesHistoryMiB_}, {"gles_history_time_seconds", glesHistorySeconds_},
         {"gles_program_cache",glesProgramCache_},{"gles_compiler_workers",glesCompilerWorkers_},
+        {"gles_live_view", glesLiveView_}, {"gles_live_match", glesLiveMatch_},
         {"capture_frames", captureFrames_}, {"capture_style", captureStyle_}, {"capture_length", captureLength_}, {"capture_executable", captureExecutable_},
         {"capture_working_directory", captureWorkingDirectory_}, {"windows_arguments", windowsArguments_}}.dump(2));
 }
@@ -439,8 +442,14 @@ void Workspace::Poll() {
             captureError_.clear();
         }
         if (result.liveSession) { liveCapture_ = std::move(result.liveSession); }
-        if (result.glesSession) { glesSession_ = std::move(result.glesSession); glesHistoryConsumed_ = false; }
-        if (result.glesSessionEnded) { glesSession_.reset(); }
+        if (result.glesSession) { glesSession_ = std::move(result.glesSession); glesHistoryConsumed_ = false; glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveImage_.clear(); glesLiveRecord_.clear(); glesLiveSelection_.clear(); }
+        if (result.glesSessionEnded) { glesSession_.reset(); glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveSelection_.clear(); }
+        if (!result.glesLiveStatus.is_null()) {
+            glesLiveStatus_ = std::move(result.glesLiveStatus);
+            glesLiveImage_ = std::move(result.glesLiveImage);
+            glesLiveRecord_ = std::move(result.glesLiveRecord);
+            if (!result.glesLiveMessage.empty()) glesLiveMessage_ = std::move(result.glesLiveMessage);
+        }
         if (!result.replayImage.empty() && !result.meshPreview && (!result.drawPreview || (capture_ && capture_->IsGlTrace()))) {
             LoadReplayImage(result.replayImage, result.resources, result.depthPreview);
         }
@@ -1332,9 +1341,8 @@ void Workspace::DrawShader() {
     if(gles&&representation_==0&&glsl_.empty())ImGui::TextWrapped("%s",shaderEditLimitation_.c_str());
     const bool editableRepresentation=gles?representation_==0&&glesEditable:representation_<2;
     if(androidGles&&glesCurrent&&!glesEditable&&glesDocument!=glesShaderDocuments_.end()&&glesDocument->second.original.empty()&&capturedSource_.empty()){
-        ImGui::TextWrapped("GLSL was not retained in this trace. A matching application shader cache can provide verified source associations.");
-        ImGui::BeginDisabled(Busy()||CaptureSessionActive());if(ImGui::Button("Load application sources"))LoadGlesApplicationSources();ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Uses verified host cache data when available; otherwise reads shader cache files at an early debugger launch, then restores the stopped game and debug state. The capture stays unchanged.");
+        ImGui::TextWrapped("Import a shader source companion for this trace to inspect its GLSL.");
+        ImGui::BeginDisabled(Busy()||CaptureSessionActive());if(ImGui::Button("Import shader sources"))LoadGlesApplicationSources();ImGui::EndDisabled();
     }
     bool toolbarChanged=false;
     bool editing = !readOnly_;

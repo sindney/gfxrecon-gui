@@ -2,7 +2,7 @@
 
 The existing `perf --gpu-timing isolated-frame` measures one selected capture-relative frame interval at a time, preserves individual baseline/modified runs, and records actual replay metadata. It deliberately does not loop frames or collect production counters. A separate offscreen change exposes upstream swapchain policy before sustained work begins.
 
-The Adreno 840 OEM Perfetto provider advertises 80 counters with a 1 ms minimum period and no instrumented sampling. A probe of the actual three-frame game capture successfully co-collected full/half fragment ALU rates and ALU percentages. This establishes collection feasibility, not precise rendering-only attribution or proof that a particular relaxed-precision edit executes FP16.
+The Adreno 840 OEM Perfetto provider advertises 80 counters with a 1 ms minimum period and no instrumented sampling. The provider can expose full/half fragment ALU rates and ALU percentages. This establishes collection feasibility, not precise rendering-only attribution or proof that a particular relaxed-precision edit executes FP16.
 
 The Xcode reference shows multiple fine-grained vertex/fragment tracks and counter plots over a few milliseconds. Our first scope remains full-frame timing and sampled counters; the provider does not currently supply comparable render-stage events or sub-millisecond sampling guarantees.
 
@@ -86,7 +86,7 @@ RelaxedPrecision permits a compiler to use reduced precision; it does not force 
 
 Perfetto GPU counter samples use BOOTTIME nanoseconds. Raw GPU ticks multiplied by timestamp period are not BOOTTIME timestamps. Independent probes found the current driver's KHR and EXT calibrated DEVICE timestamps map about 28.99 seconds outside actual timestamp-query submit/fence brackets, with either MONOTONIC or RAW and with no counter producer. The implementation preserves those raw diagnostics and does not trust their advertised sub-microsecond deviation.
 
-The validated bridge instead executes owned GPU timestamp markers on the same measured queue, outside the render interval. BOOTTIME readings before submit and after fence completion bound each actual marker. Three probes must have consistent offset bounds; the best bracket plus one timestamp tick defines the reported uncertainty, which must not exceed the requested counter period. Raw GPU endpoints are mapped relative to the owned query marker, with actual brackets, queue/domain/period, availability and uncertainty retained and independently verified. This is measured bounded calibration, not a guessed epoch shift or a CPU iteration-start masquerading as GPU time. The actual game run achieved approximately 153 microseconds uncertainty for a 1 ms counter period. Failure to establish valid bounds rejects correlated results.
+The validated bridge instead executes owned GPU timestamp markers on the same measured queue, outside the render interval. BOOTTIME readings before submit and after fence completion bound each actual marker. Three probes must have consistent offset bounds; the best bracket plus one timestamp tick defines the reported uncertainty, which must not exceed the requested counter period. Raw GPU endpoints are mapped relative to the owned query marker, with actual brackets, queue/domain/period, availability and uncertainty retained and independently verified. This is measured bounded calibration, not a guessed epoch shift or a CPU iteration-start masquerading as GPU time. Failure to establish valid bounds rejects correlated results.
 
 Record render, restoration, pacing-idle and warm-up phases on a common axis. Restoration uses GPU copies and idle operations and may affect caches/clocks; excluding it from timestamp duration does not remove it from device-wide counter intervals. First release can report **whole-loop counter scope** across the measured window, clearly labelled. Rendering-only estimates require known sample-window semantics and validated overlap/uncertainty. Samples crossing restoration/phase boundaries are not exact frame measurements. Do not subtract GPU restoration activity from a global metric using host timestamps alone.
 
@@ -132,7 +132,7 @@ Address indexing consistently across SDL/OpenGL and SFML. SDL advertises vertex 
 
 ## Validation decisions and remaining limits
 
-- The selected game frame restores 699 buffers and 4,269 images using about 393 MB of shadows. Repeated output matches a fresh replay. This conservative restoration supports 5 FPS on this capture; it does not meet a 30 FPS budget.
+- Repeated output must match a fresh replay. Restoration cost can limit the achievable sample cadence.
 - Controlled FP32/explicit-FP16 workloads validate a qualitative full/half fragment instruction-rate response. Hardware averaging-window boundaries remain undocumented, so counter summaries retain system-wide whole-loop scope and do not claim exact frame or shader attribution.
 - The driver's calibrated DEVICE epoch is inconsistent with real query timestamps. Owned, fence-completed GPU marker brackets instead provide a verified BOOTTIME bridge with approximately 153 microseconds uncertainty in the validated game run.
 - The existing 16-bit index configuration is retained with bounded, extrema/gap-preserving plot reduction. Dense-data popup tests pass under both SDL and SFML without ImGui errors or draw-index overflow.

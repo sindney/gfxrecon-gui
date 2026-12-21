@@ -210,14 +210,18 @@ void Workspace::StartLiveCapture() {
         const auto session = captureSession_;
         const auto fullHistory = glesFullHistory_;
         const bool retainSources=glesRetainShaderSources_;
+        const bool liveDiagnostics=glesLiveEnabled_;
         const auto historyBytes = uint64_t(glesHistoryMiB_) * 1024 * 1024;
         const auto historyDuration = uint64_t(glesHistorySeconds_) * 1000;
-        Start("Starting GLES capture session", [this, tools, serial, package, arguments, session, fullHistory, historyBytes, historyDuration,retainSources] {
+        Start("Starting GLES capture session", [this, tools, serial, package, arguments, session, fullHistory, historyBytes, historyDuration,retainSources,liveDiagnostics] {
             const auto target = ResolveReplayTarget(ReplayMode::Android, true, serial, tools.at("adb"), &cancel_);
             GlesCaptureOptions opts;
             opts.output = session; opts.package = package; opts.arguments = arguments;
             opts.serial = target.serial; opts.enabled = true;
             opts.retainShaderSources=retainSources;opts.fullHistory = fullHistory; opts.historyMaxBytes = historyBytes; opts.historyDurationMs = historyDuration;
+            opts.liveDiagnostics=liveDiagnostics;
+            // Full coverage by default; the checkbox opts into the narrow "live" profile.
+            if(liveDiagnostics&&glesLiveDraws_){opts.hookProfile="live";opts.hookDraws=false;}
             opts.agent = std::filesystem::u8path(tools.at("gles_agent"));
             opts.validator = std::filesystem::u8path(tools.at("apitrace"));
             opts.progress = [this](const std::string& phase) { SetCaptureProgress(phase); };
@@ -267,6 +271,40 @@ void Workspace::TriggerGlesCaptureGui() {
             std::to_string(replay.value("window_frames", captured.frames)) + " captured frames, " +
             std::to_string(replay.value("warmup_frames", uint64_t{0})) + " startup frames, " + std::to_string(captured.calls) + " calls, " +
             std::to_string(captured.bytes) + " bytes).";
+        return r;
+    }, JobKind::Capture);
+}
+void Workspace::GlesLiveAction(const std::string& action, const std::vector<GlesLiveRule>& rules, const std::string& label) {
+    if (Busy() || !glesSession_ || !glesSession_->liveDiagnostics) return;
+    const auto session = *glesSession_;
+    const auto tools = tools_;
+    Start("GLES live diagnostics: " + action, [this, session, tools, action, rules, label] {
+        GlesLiveDiagnosticsOptions options;
+        options.session = session.journal;
+        options.label = label;
+        options.timeout = std::chrono::seconds(30);
+        options.progress = [this](const std::string& phase) { SetCaptureProgress(phase); };
+        const auto result = GlesLiveDiagnostics({tools.at("adb"), session.serial, &cancel_}, options, action);
+        WorkspaceResult r;
+        r.glesLiveStatus = result.status;
+        r.glesLiveImage = result.screenshot;
+        r.glesLiveRecord = result.record;
+        const auto counters = result.status.value("counters", Json::object());
+        if (action == "screenshot") {
+            r.glesLiveMessage = "Saved a screenshot of the device to " + result.screenshot.u8string() + " with its record " +
+                result.record.u8string() + ". This is a device screenshot of the running game, not a replayed frame.";
+        } else if (action == "clear") {
+            r.glesLiveMessage = "Rule set cleared: " + std::to_string(counters.value("replacements_deleted", uint64_t{0})) +
+                " replacement program(s) deleted, " + std::to_string(counters.value("replacements_live", uint64_t{0})) + " active.";
+        } else if (action == "apply") {
+            r.glesLiveMessage = "View applied to " + std::to_string(counters.value("replacements_live", uint64_t{0})) + " program(s), " +
+                std::to_string(counters.value("uniforms_translated", uint64_t{0})) + " uniform write(s) translated, " +
+                std::to_string(counters.value("build_failures", uint64_t{0})) + " build failure(s).";
+        } else {
+            r.glesLiveMessage = std::to_string(counters.value("programs_seen", uint64_t{0})) + " program(s) seen, " +
+                std::to_string(counters.value("binds_replacement", uint64_t{0})) + " bind(s) through replacements.";
+        }
+        r.message = r.glesLiveMessage;
         return r;
     }, JobKind::Capture);
 }

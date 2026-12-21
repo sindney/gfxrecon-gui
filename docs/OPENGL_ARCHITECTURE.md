@@ -52,19 +52,18 @@ independently.
 - **GLSL and program binaries.** An app can load an opaque driver binary with
   `glProgramBinary`, leaving the trace without GLSL for inspection or edits.
   Source retention asks cooperating apps to submit GLSL by advertising the
-  app-side binary cache as unavailable. Exact matches from supported app shader
-  caches can recover source for some older traces. Separately, the replay runner
+  app-side binary cache as unavailable. A trace-bound source companion can supply
+  GLSL for a matching binary. The replay runner
   can compile retained source in isolated workers and reuse compatible,
   validated program binaries while keeping the GLSL available.
 - **Initial GL state.** A window can start with textures, buffers, programs,
   bindings, and GPU-written contents created by earlier frames. Full-history
   recording supplies that context and remains the reference and fallback. The
   resident replay process restores a covered boundary for fast navigation.
-  Portable checkpoints also reconstruct verified storage in a fresh process
-  and have executed the real game-map final draw and swap with zero startup
-  calls. Complete multi-frame replay from portable state and compact
+  Portable checkpoints can reconstruct covered storage in a fresh process.
+  Complete multi-frame replay from portable state and compact
   trigger-time capture are the remaining goals.
 
 See the [CLI workflow](CLI.md#android-gles-finite-capture), the
 [GUI workflow](GUI.md), and the
-[real-trace reconstruction evidence](../openspec/changes/android-gles-portable-state/NEXT_STATE_RECONSTRUCTION.md).
+[portable state reconstruction notes](../openspec/changes/android-gles-portable-state/NEXT_STATE_RECONSTRUCTION.md).

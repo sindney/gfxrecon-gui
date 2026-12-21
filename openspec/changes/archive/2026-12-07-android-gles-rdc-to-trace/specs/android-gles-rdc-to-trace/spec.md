@@ -38,8 +38,8 @@ The CLI SHALL bound decode, lowering and output work. It SHALL preserve the inpu
 - **THEN** the converter leaves the input and existing outputs intact and does not publish a partial result
 
 ### Requirement: Real Android replay acceptance
-Release SHALL require fresh independent replay of complete converted Android fixture and game-map frames, with replay caches disabled and no source RDC available to the trace runner. Validation SHALL check original draw ordering and parameters, defined raw resource bytes, and selected intermediate and final GPU outputs against independent reference replay. It SHALL record conversion, transfer, replay, and readback timings and shall not count a parse, zero process exit code, screenshot match by substitution, or unexplained GL errors as a pass.
+Release SHALL require fresh independent replay of complete converted Android fixture and representative reference frames, with replay caches disabled and no source RDC available to the trace runner. Validation SHALL check original draw ordering and parameters, defined raw resource bytes, and selected intermediate and final GPU outputs against independent reference replay. It SHALL record conversion, transfer, replay, and readback timings and shall not count a parse, zero process exit code, screenshot match by substitution, or unexplained GL errors as a pass.
 
-#### Scenario: Validate converted game-map geometry and final output
-- **WHEN** the game-map RDC used for acceptance is converted and the generated trace is opened and replayed by the stock Inspector CLI and GUI
+#### Scenario: Validate converted reference geometry and final output
+- **WHEN** a reference RDC is converted and the generated trace is opened and replayed by the stock Inspector CLI and GUI
 - **THEN** all 172 draws, including the 43 instanced draws, are mapped in order; selected geometry and resource bytes match where defined; intermediate and final images meet documented format- and GPU-aware parity checks with no unexplained errors or material differences

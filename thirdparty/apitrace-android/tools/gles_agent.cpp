@@ -1,5 +1,7 @@
 #include "gles_agent.hpp"
+#include "gles_hook_profile.hpp"
 #include "gles_hook_table.hpp"
+#include "gles_live_diagnostics.hpp"
 #include "sha256.h"
 #include "xhook.h"
 #include "trace_writer_local.hpp"
@@ -57,6 +59,19 @@ bool g_historyFinished = false;
 uint64_t g_prefixFrames = 0;
 std::string g_historyOutput;
 std::chrono::steady_clock::time_point g_historyStart;
+
+// The profile as the agent reports it: the configured name, or "prefixes" when a bring-up
+// diagnostic prefix list overrides the selection.
+std::string ProfileName() {
+    return g_config.symbolPrefixes.empty() ? g_config.hookProfile : "prefixes";
+}
+hook_profile::Profile HookProfile() {
+    hook_profile::Profile profile;
+    profile.name = g_config.hookProfile;
+    profile.draws = g_config.hookDraws;
+    profile.symbolPrefixes = g_config.symbolPrefixes;
+    return profile;
+}
 
 std::string Trim(std::string value) {
     const char* ws = " \t\r\n";
@@ -146,6 +161,10 @@ std::string StatusJson(bool complete) {
         << ",\"status_path\":\"" << JsonString(g_activeStatus) << "\",\"trace_path\":\"" << JsonString(g_activeTrace) << "\""
         << ",\"limiting_reason\":\"" << JsonString(g_limiter) << "\",\"error_code\":\"" << JsonString(g_error) << "\""
         << ",\"diagnostics_path\":\"" << JsonString(g_config.diagnosticPath) << "\""
+        << ",\"hook_profile\":\"" << JsonString(ProfileName()) << "\""
+        << ",\"hook_draws\":" << (g_config.hookDraws ? "true" : "false")
+        << ",\"live_diagnostics\":" << (g_config.liveDiagnostics ? "true" : "false")
+        << ",\"live_diagnostics_protocol\":\"" << kDiagnosticsProtocol << "\""
         << ",\"hooks_installed\":" << g_hooks << ",\"symbols_resolved\":" << g_resolved
         << ",\"module_refreshes\":" << g_refreshes << ",\"unresolved_symbols\":" << g_unresolved << "}";
     return out.str();
@@ -170,6 +189,9 @@ Config ParseConfig(const std::string& text) {
     if (const auto v = JsonField(text, "hooks"); !v.empty()) c.hooks = v;
     if (const auto v = JsonField(text, "refresh"); !v.empty()) c.refresh = v;
     if (const auto v = JsonField(text, "symbol_prefixes"); !v.empty()) c.symbolPrefixes = v;
+    if (const auto v = JsonField(text, "hook_profile"); !v.empty()) c.hookProfile = v;
+    c.hookDraws = JsonField(text, "hook_draws") == "true";
+    c.liveDiagnostics = JsonField(text, "live_diagnostics") == "true";
     c.frameLimit = JsonNumber(text, "frame_limit", 1);
     c.callLimit = JsonNumber(text, "call_limit", 0);
     c.byteLimit = JsonNumber(text, "byte_limit", 0);
@@ -186,6 +208,10 @@ Config ParseConfig(const std::string& text) {
             else if (key == "status_path") c.statusPath = value; else if (key == "diagnostic_path") c.diagnosticPath = value;
             else if (key == "library_path") c.libraryPath = value; else if (key == "sha256") c.agentSha256 = value;
             else if (key == "mode") c.mode = value;
+            else if (key == "hook_profile") c.hookProfile = value;
+            else if (key == "hook_draws") c.hookDraws = value == "true" || value == "1";
+            else if (key == "live_diagnostics") c.liveDiagnostics = value == "true" || value == "1";
+            else if (key == "symbol_prefixes") c.symbolPrefixes = value;
             else if (key == "retain_shader_sources") c.retainShaderSources = value != "false" && value != "0";
             else if (key == "frame_limit") c.frameLimit = strtoull(value.c_str(), nullptr, 10);
             else if (key == "call_limit") c.callLimit = strtoull(value.c_str(), nullptr, 10);
@@ -224,7 +250,33 @@ bool ValidConfig(const Config& c, std::string& error) {
     for (const auto& path : {c.tracePath, c.statusPath, c.diagnosticPath})
         if (!AbsolutePrivatePath(path)) { error = "unsafe or missing app-private path"; return false; }
     if (Parent(c.tracePath) != Parent(c.statusPath)) { error = "trace and status must share one job directory"; return false; }
+    if (!hook_profile::Known(c.hookProfile)) { error = "unknown hook profile"; return false; }
+    // A mode that records from load, or a full-history session, needs the recording entry points now.
+    if (const auto missing = HookProfileMissing(c, true); !missing.empty() && (c.mode == "oneshot" || c.history)) {
+        error = "hook profile " + c.hookProfile + " omits " + missing + ", which recording requires";
+        return false;
+    }
+    if (c.liveDiagnostics)
+        if (const auto missing = HookProfileMissing(c, false); !missing.empty()) {
+            error = "hook profile " + c.hookProfile + " omits " + missing + ", which live shader diagnostics requires";
+            return false;
+        }
     return true;
+}
+const Config& CurrentConfig() { return g_config; }
+std::string HookProfileName() { return ProfileName(); }
+bool HookProfileSelects(const Config& config, const char* symbol) {
+    hook_profile::Profile profile;
+    profile.name = config.hookProfile; profile.draws = config.hookDraws; profile.symbolPrefixes = config.symbolPrefixes;
+    return hook_profile::Selects(profile, symbol);
+}
+std::vector<std::string> HookProfileRequirements(const Config& config, bool recording) {
+    return hook_profile::Requirements(recording, config.hookDraws);
+}
+std::string HookProfileMissing(const Config& config, bool recording) {
+    hook_profile::Profile profile;
+    profile.name = config.hookProfile; profile.draws = config.hookDraws; profile.symbolPrefixes = config.symbolPrefixes;
+    return hook_profile::FirstMissing(profile, hook_profile::Requirements(recording, config.hookDraws));
 }
 void Note(const std::string& text) {
     __android_log_print(ANDROID_LOG_INFO, kTag, "%s", text.c_str());
@@ -356,6 +408,7 @@ void AgentThread() {
     for (;;) {
         std::this_thread::sleep_for(kControlPoll);
         if (g_config.mode == "idle") HandleControl();
+        if (g_config.liveDiagnostics) gles_live::Poll();
         if (!g_recording.load()) { lastFlush = std::chrono::steady_clock::now(); continue; }
         const auto now = std::chrono::steady_clock::now();
         if (g_config.history && std::chrono::duration_cast<std::chrono::milliseconds>(now - g_historyStart).count() >= (long long)g_config.historyDurationMs) {
@@ -378,6 +431,8 @@ bool RetainShaderSources(){return g_config.retainShaderSources;}
 
 void* ResolveTracerSymbol(const char* symbol, void* realFunction) {
     if (!g_tracer || !symbol || !realFunction || realFunction == g_self) return realFunction;
+    // A profile that does not select the entry point leaves the application's own resolution alone.
+    if (!HookProfileSelects(g_config, symbol)) return realFunction;
     void* wrapper = dlsym(g_tracer, symbol);
     dlerror(); // clear stale diagnostics; only a non-null dlsym result counts as success
     if (!wrapper || wrapper == realFunction) { ++g_unresolved; return realFunction; }
@@ -394,31 +449,23 @@ void* OnAndroidDlopenExtImpl(const char* name, int flags, const void* info, void
 void* OnDlsymImpl(void* handle, const char* symbol, void* result) { return ResolveDynamicSymbol(symbol, result); }
 
 // Diagnostic filter (empty = every symbol): "egl", "gl", or a full name such as "glGetString".
-bool SymbolSelected(const char* symbol) {
-    const auto& list = g_config.symbolPrefixes;
-    if (list.empty()) return true;
-    size_t at = 0;
-    while (at <= list.size()) {
-        auto end = list.find(',', at); if (end == std::string::npos) end = list.size();
-        const auto prefix = list.substr(at, end - at);
-        if (!prefix.empty() && !strncmp(symbol, prefix.c_str(), prefix.size())) return true;
-        at = end + 1;
-    }
-    return false;
-}
+// Superseded by the hook profile; kept so existing bring-up configurations keep their meaning.
+bool SymbolSelected(const char* symbol) { return HookProfileSelects(g_config, symbol); }
 void InstallHooks(void* tracerHandle, void* selfHandle, void*) {
     g_tracer = tracerHandle; g_self = selfHandle;
     if (!g_tracer) { WriteIncompleteStatus("initialization_failed", "tracer_unavailable"); return; }
+    const auto profile = HookProfile();
     // xhook patches PLT JUMP_SLOT plus .rel(a).dyn GLOB_DAT/ABS relocations with
     // temporary RW page protection, then restores the original protection.
     xhook_ignore(".*libgles-agent\\.so$", nullptr);
     xhook_ignore(".*egltrace\\.so$", nullptr);
     xhook_ignore(".*/libc\\.so$", nullptr);
     xhook_ignore(".*/libdl\\.so$", nullptr);
-    size_t registered = 0, bad = 0;
+    size_t registered = 0, bad = 0, selected = 0;
     for (size_t i = 0; i < kTracerSymbolCount; ++i) {
         const char* symbol = kTracerSymbols[i];
-        if (!SymbolSelected(symbol)) continue;
+        if (!hook_profile::Selects(profile, symbol)) continue;
+        ++selected;
         void* wrapper = dlsym(g_tracer, symbol); dlerror();
         if (!wrapper) { ++bad; continue; }
         // Only application modules are patched. Hooking libEGL, libandroid_runtime, libhwui or the
@@ -427,17 +474,20 @@ void InstallHooks(void* tracerHandle, void* selfHandle, void*) {
         if (xhook_register(kAppModulePattern, symbol, wrapper, nullptr) == 0) ++registered; else ++bad;
     }
 
+    // The loader entry points are intercepted under every profile, including "none".
     xhook_register(kAppModulePattern, "dlsym", reinterpret_cast<void*>(&gles_agent_dlsym), nullptr);
     xhook_register(kAppModulePattern, "dlopen", reinterpret_cast<void*>(&gles_agent_dlopen), nullptr);
     xhook_register(kAppModulePattern, "android_dlopen_ext", reinterpret_cast<void*>(&gles_agent_android_dlopen_ext), nullptr);
     // System.loadLibrary() reaches android_dlopen_ext from libnativeloader, a platform module that is
-    // otherwise left unpatched. Hook only its dlopen entry points so late-loaded game modules (e.g. libUE4.so)
+    // otherwise left unpatched. Hook only its dlopen entry points so late-loaded application modules
     // are refreshed before their first EGL/GLES call.
     xhook_register(".*/libnativeloader\\.so$", "dlopen", reinterpret_cast<void*>(&gles_agent_dlopen), nullptr);
     xhook_register(".*/libnativeloader\\.so$", "android_dlopen_ext", reinterpret_cast<void*>(&gles_agent_android_dlopen_ext), nullptr);
     const int refresh = xhook_refresh(0);
     g_hooks = registered; g_unresolved = bad;
     Note("JNI_OnLoad pid=" + std::to_string(getpid()) + " tracer=" + std::to_string((uintptr_t)g_tracer) +
+         " hook_profile=" + ProfileName() + " hook_draws=" + (g_config.hookDraws ? "true" : "false") +
+         " selected=" + std::to_string(selected) + "/" + std::to_string(kTracerSymbolCount) +
          " registered=" + std::to_string(registered) + " unresolved=" + std::to_string(bad) + " refresh=" + std::to_string(refresh));
     if (!registered || refresh != 0) WriteIncompleteStatus("hook_installation_failed", "symbol_validation_failed");
 }
@@ -455,7 +505,9 @@ jint Initialize(JavaVM*, const Config& config) {
     g_limiter.clear(); g_error.clear();
     g_activeTrace = config.tracePath; g_activeStatus = config.statusPath;
     mkdir(Parent(config.tracePath).c_str(), 0700);
-    Note("library load schema=" + config.schema + " mode=" + config.mode + " agent_sha256=" + config.agentSha256);
+    Note("library load schema=" + config.schema + " mode=" + config.mode + " agent_sha256=" + config.agentSha256 +
+         " hook_profile=" + config.hookProfile + " hook_draws=" + (config.hookDraws ? "true" : "false") +
+         " live_diagnostics=" + (config.liveDiagnostics ? "true" : "false"));
     dlerror();
     // The generated Android dispatch shims bind private _<name> pointers
     // explicitly because LD_PRELOAD interposition is unavailable here.
@@ -480,6 +532,9 @@ jint Initialize(JavaVM*, const Config& config) {
     }
     if (config.hooks == "none") Note("hooks disabled by configuration (diagnostic)");
     else InstallHooks(selfHandle, selfHandle, nullptr);
+    // Live diagnostics intercept the driver pointers the dispatch shims just bound, so it is
+    // installed after them and only for a session that asked for it.
+    if (config.liveDiagnostics) gles_live::Install(Parent(config.statusPath));
     if (config.mode == "idle") {
         // Hooks are live but nothing is serialized and no trace file exists until a request arms one.
         g_state = "idle";
@@ -498,3 +553,4 @@ jint Initialize(JavaVM*, const Config& config) {
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     return gfx::gles_agent::Initialize(vm, gfx::gles_agent::ReadEnvironmentConfig());
 }
+extern "C" void JNICALL JNI_OnUnload(JavaVM*, void*) { gfx::gles_live::Shutdown(); }

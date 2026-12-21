@@ -86,7 +86,7 @@ Json GlesCapabilities(const GlesValidatorInfo& validator, const Json& agent, boo
             {"image_readback", "Owned runner inspection protocol 1: active sampler previews and color/depth attachments; unsupported layouts reported explicitly"},
             {"pipeline_inspection", "Owned runner state protocol 1: actual GL bindings/state and monolithic or separate-program stage interfaces with context/share-group identities"},
             {"shader_inspection", "Recorded or exact-binary-associated application GLSL and actual reflection; binary-only programs keep their original format/content provenance. Application-cache sources and captured runtime preprocessing remain explicit"},
-            {"application_shader_sources", "Program-sources protocol 1: exact driver binary SHA-256 to supported UE Android cache v4 stage hashes and shader database rows; captured same-share-group device definitions support runtime instrumentation"},
+            {"application_shader_sources", "Program-sources protocol 1: trace-bound GLSL companions matched by exact driver binary identity"},
             {"program_preparation", "Program-cache protocol 1: automatic first-open source-program warm-up in 1..8 isolated native processes, device/driver/input-keyed binary reuse, retained GLSL and source fallback; default 8 workers, GUI choice 4/8"},
             {"resident_state_replay", "State-cache and program-cache protocol 1: bounded device state reuse for covered full-history windows, with full-history replay fallback"},
             {"shader_edit", "Source-edit protocol 1: native compile/apply/reset of complete source-backed vertex/fragment programs at the selected draw; opaque/separable/storage-block paths are limited"},

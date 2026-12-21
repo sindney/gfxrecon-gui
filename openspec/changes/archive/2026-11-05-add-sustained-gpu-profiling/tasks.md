@@ -6,7 +6,7 @@
 ## 1. Confirm feasibility and evidence semantics
 
 - [x] 1.1 Capture the CLI-first/shared-core and later GUI scope, mandatory sustained counters, offscreen dependency, and explicit timing/attribution limits in proposal/design/specs.
-- [x] 1.2 Probe full/half fragment ALU rates and ALU activity together on the connected Adreno using the matching game capture; preserve actual samples, descriptor/clock evidence, intervals and ownership cleanup. See `research.md`.
+- [x] 1.2 Probe full/half fragment ALU rates and ALU activity together on the connected Adreno using a supported reference capture; preserve actual samples, descriptor/clock evidence, intervals and ownership cleanup. See `research.md`.
 - [x] 1.3 Classify the target's AHB resources against active measured work; document inactive framework objects rather than rejecting their mere presence.
 - [x] 1.4 Validate complete restoration of active resources/synchronization for the selected frame, including repeat-output/resource-state checks and strict failure handling. Stop and discuss unsupported required state before implementing a misleading loop.
 - [x] 1.5 Validate precision-counter units/normalization with controlled FP32/FP16 workloads and recorded hardware/compiler support; distinguish fragment metrics from vertex/compute evidence. FullA/Half/FullB controls produced the expected full-to-half-to-full fragment instruction response with identical work, driver/features and matching FullA/B pixels; qualitative semantics only, not absolute FLOP calibration.

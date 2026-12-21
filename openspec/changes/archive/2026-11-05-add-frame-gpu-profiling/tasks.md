@@ -1,7 +1,7 @@
 ## 1. Resolve measurement scope and feasibility
 
 - [x] 1.1 Confirm the user accepts isolated full-frame elapsed timing and one active command queue for the first milestone; record its overlap/attribution limits and stop-discuss cases. Accepted with "Good lets do it" on 2026-11-02.
-- [x] 1.2 Inspect the user's selected short capture for first/last submissions, trimmed-state boundaries, active queues, present behavior and unsupported external/protected/device-group/sparse operations. Stop and discuss if it does not fit the agreed scope. The three-frame capture hash `3c77f6fa01433cb46595109da7ccff5230634bc38c171cb72b52f78b4e49b1c4` has two null-pNext submissions/frame on queue 46. Extra logical devices are created in the state snapshot but do not submit measured work.
+- [x] 1.2 Inspect the user's selected short capture for first/last submissions, trimmed-state boundaries, active queues, present behavior and unsupported external/protected/device-group/sparse operations. Stop and discuss if it does not fit the agreed scope.
 - [x] 1.3 Verify actual replay-driver timestamp properties and endpoint clock-domain support, independently of the system-driver probe. Reject unsupported configurations explicitly. Actual Adreno 840 samples use 48 valid bits, 52.083332 ns/tick and enabled calibrated-device timestamps.
 
 ## 2. Implement backend GPU samples
@@ -17,7 +17,7 @@
 - [x] 3.1 Extend shared measurement requests, local arguments, Android transfer and report validation for explicit GPU mode.
 - [x] 3.2 Add separate per-frame GPU sample/comparison fields; retain CPU metrics, existing `--runs`, alternating variants and fresh result-cache bypass. Add no warm-up, loop or repetition automation.
 - [x] 3.3 Query actual replay device/GPU/driver properties and record capture/backend hashes, effective optimization settings, cache identities/policy and uncontrolled cache limitations.
-- [x] 3.4 Emit and validate structured per-module successful shader replacement evidence for GPU requests matching effective hashes; distinguish measured execution coverage from successful creation and retain ordinary/CPU-only backend compatibility. Real module 5168 control override confirmed selected, actual SHA-256 matched and creation returned success.
+- [x] 3.4 Emit and validate structured per-module successful shader replacement evidence for GPU requests matching effective hashes; distinguish measured execution coverage from successful creation and retain ordinary/CPU-only backend compatibility. A same-byte override verifies module creation and the reported hash.
 - [x] 3.5 Collect optional bounded host-side thermal/clock snapshots with source, context, units, freshness, time interval and explicit unavailable reasons; prefer current-HAL sensors over cached readings.
 
 ## 4. Complete the separate Adreno counter feasibility gate
