@@ -226,6 +226,7 @@ void Workspace::DrawGlesLivePanel(){
     ImGui::TextWrapped("Replace selected programs in the running game with a built-in view, then save a screenshot of the device. The screenshot shows the device screen, not a replayed frame.");
     auto views=GlesLiveViews();
     views.erase(std::remove(views.begin(),views.end(),"program_id"),views.end()); // this view needs a CLI rule-file palette slot
+    const auto label=[](const std::string& view){return view=="uv_density"?"UV checkerboard":view.c_str();};
     ImGui::BeginDisabled(Busy());
     if(ImGui::Button("Refresh programs"))GlesLiveAction("list");
     ImGui::SameLine();
@@ -235,9 +236,9 @@ void Workspace::DrawGlesLivePanel(){
     ImGui::EndDisabled();
     ImGui::TextUnformatted("View");ImGui::SameLine();
     ImGui::SetNextItemWidth(ImGui::GetFontSize()*12);
-    if(ImGui::BeginCombo("##gles-live-view",views[size_t(std::clamp(glesLiveView_,0,int(views.size())-1))].c_str())){
+    if(ImGui::BeginCombo("##gles-live-view",label(views[size_t(std::clamp(glesLiveView_,0,int(views.size())-1))]))){
         for(int index=0;index<int(views.size());++index)
-            if(ImGui::Selectable(views[size_t(index)].c_str(),glesLiveView_==index)){glesLiveView_=index;try{SaveConfiguration();}catch(const std::exception& error){LOGE("settings")<<error.what();}}
+            if(ImGui::Selectable(label(views[size_t(index)]),glesLiveView_==index)){glesLiveView_=index;try{SaveConfiguration();}catch(const std::exception& error){LOGE("settings")<<error.what();}}
         ImGui::EndCombo();
     }
     ImGui::SetNextItemWidth(-1);

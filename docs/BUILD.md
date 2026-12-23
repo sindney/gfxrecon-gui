@@ -450,10 +450,12 @@ copy, generates the EGL/GLES hook and dispatch bindings, adds the agent sources
 owned by this repository (`gles_agent`, `gles_hook_profile`,
 `gles_live_diagnostics`, `gles_live_rules`) to the staged copy, and emits a
 SHA-256-bound `.capabilities.json`. The manifest declares
-`live_shader_diagnostics_protocol` and `live_triangle_density_protocol` (both currently 1), the hook profiles the agent
-accepts (`full`, `live`, `none`) and the built-in live views. A host that does
-not see the protocol refuses the live actions, and an older agent ignores the
-diagnostics files and keeps working for capture. The Windows package smoke test
+`live_shader_diagnostics_protocol` (currently 2), hook profiles, built-in live
+views, rule and palette limits, color controls, and custom shader stages.
+Separate capability fields advertise triangle density, program inspection,
+texture inspection and replacement, full-size texture exports, draw inventory
+paging, and draw-framebuffer scoping.
+Live requests require matching host and agent protocol versions. The Windows package smoke test
 runs `doctor gles --operation live_shader_diagnostics` against the bundled agent.
 The build uses NDK r26, `arm64-v8a`,
 `android-26`, and `c++_static`; only public Android `liblog/libdl/libz/libm/libc`

@@ -11,18 +11,35 @@ namespace gfx::gles_agent::hook_profile {
 // The profile names the agent accepts in `hook_profile`.
 inline bool Known(const std::string& name) { return name == "full" || name == "live" || name == "none"; }
 
+// The base draw hooks also serve existing density and shader diagnostics. These generated GLES
+// entry points use the same draw accounting without assuming direct draw parameters.
+#define GFX_GLES_EXTRA_DRAW_SYMBOLS(X) \
+    X(glDrawArraysIndirect) X(glDrawElementsIndirect) \
+    X(glDrawElementsBaseVertex) X(glDrawRangeElementsBaseVertex) X(glDrawElementsInstancedBaseVertex) \
+    X(glDrawArraysInstancedBaseInstance) X(glDrawElementsInstancedBaseInstance) X(glDrawElementsInstancedBaseVertexBaseInstance) \
+    X(glDrawArraysInstancedANGLE) X(glDrawElementsInstancedANGLE) \
+    X(glDrawArraysInstancedEXT) X(glDrawElementsInstancedEXT) X(glDrawRangeElementsEXT) \
+    X(glDrawElementsBaseVertexEXT) X(glDrawRangeElementsBaseVertexEXT) X(glDrawElementsInstancedBaseVertexEXT) \
+    X(glDrawArraysInstancedBaseInstanceEXT) X(glDrawElementsInstancedBaseInstanceEXT) X(glDrawElementsInstancedBaseVertexBaseInstanceEXT) \
+    X(glMultiDrawArraysEXT) X(glMultiDrawElementsEXT) X(glMultiDrawElementsBaseVertexEXT) \
+    X(glMultiDrawArraysIndirectEXT) X(glMultiDrawElementsIndirectEXT)
+
 // Draw entry points a "live" profile adds when draw interception is requested. Only the entry
 // points the game's drivers actually expose are registered; the rest are reported as unresolved.
-inline const char* const* DrawSymbols() {
-    static const char* const symbols[] = {
-        "glDrawArrays", "glDrawArraysInstanced", "glDrawArraysInstancedBaseInstance", "glDrawArraysIndirect",
-        "glDrawElements", "glDrawElementsInstanced", "glDrawElementsInstancedBaseInstance",
-        "glDrawElementsInstancedBaseVertex", "glDrawElementsInstancedBaseVertexBaseInstance",
-        "glDrawElementsBaseVertex", "glDrawElementsIndirect", "glDrawRangeElements", "glDrawRangeElementsBaseVertex",
-    };
-    return symbols;
+inline const char* const kDrawSymbols[] = {
+    "glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawArraysInstanced", "glDrawElementsInstanced",
+#define GFX_DRAW_NAME(name) #name,
+    GFX_GLES_EXTRA_DRAW_SYMBOLS(GFX_DRAW_NAME)
+#undef GFX_DRAW_NAME
+};
+inline const char* const* DrawSymbols() { return kDrawSymbols; }
+inline size_t DrawSymbolCount() { return sizeof(kDrawSymbols) / sizeof(kDrawSymbols[0]); }
+
+inline bool CoverageSupport(const char* symbol) {
+    return !strcmp(symbol, "eglSwapBuffers") || !strcmp(symbol, "eglSwapBuffersWithDamageKHR") ||
+           !strcmp(symbol, "eglSwapBuffersWithDamageEXT") || !strcmp(symbol, "glCreateProgram") ||
+           !strcmp(symbol, "glDeleteProgram");
 }
-inline size_t DrawSymbolCount() { return 13; }
 
 // Every generated EGL/GLES entry point (the agent default).
 inline bool Full() { return true; }
@@ -66,7 +83,7 @@ inline bool Selects(const Profile& profile, const char* symbol) {
     if (!symbol) return false;
     if (!profile.symbolPrefixes.empty()) return PrefixSelected(profile.symbolPrefixes, symbol);
     if (profile.name == "none") return false;
-    if (profile.name == "live") return LiveBase(symbol) || (profile.draws && LiveDraw(symbol));
+    if (profile.name == "live") return LiveBase(symbol) || (profile.draws && (LiveDraw(symbol) || CoverageSupport(symbol)));
     return Full();
 }
 

@@ -81,7 +81,8 @@ def prepare_source(source: Path, work: Path, capture: bool = True):
     shutil.copy2(generated / "gles_hook_table.cpp", staged / "wrappers" / "gles_hook_table.cpp")
     shutil.copy2(generated / "gles_android_dispatch.cpp", staged / "wrappers" / "gles_android_dispatch.cpp")
     for name in ("gles_agent.cpp", "gles_agent.hpp", "gles_source_policy.hpp", "gles_hook_table.hpp", "gles_hook_profile.hpp",
-                 "gles_live_diagnostics.cpp", "gles_live_diagnostics.hpp", "gles_live_rules.hpp", "sha256.c", "sha256.h"):
+                 "gles_live_diagnostics.cpp", "gles_live_diagnostics.hpp", "gles_live_rules.hpp",
+                 "gles_shader_interface.hpp", "gles_texture_payload.hpp", "sha256.c", "sha256.h"):
         shutil.copy2(XHOOK.parent / "tools" / name, staged / "wrappers" / name)
     for name in XHOOK.glob("*"):
         if name.is_file():
@@ -137,9 +138,19 @@ def build(ndk: Path, source: Path, work: Path, output: Path, lz4_source: Path | 
         "validator": "apitrace info 14.0 (pinned)",
         "validator_binary_sha256": "c22c5f546fd258f363cb84a095eba85dacd4b0fe8b57e8948b15e75ef3a38a46",
         "protocol": "gles-agent-config/1", "operations": ["capture"],
-        "live_shader_diagnostics_protocol": 1, "live_triangle_density_protocol": 1,
+        "live_shader_diagnostics_protocol": 2, "live_triangle_density_protocol": 1,
+        "live_program_inspection_protocol": 1,
+        "live_texture_inspection_protocol": 1,
+        "live_texture_replacement_protocol": 1,
+        "live_texture_full_size": True,
+        "live_inventory_coverage_protocol": 1,
+        "live_draw_fbo": True,
         "hook_profiles": ["full", "live", "none"],
         "live_views": ["solid", "tint", "uv", "uv_density", "program_id"],
+        "live_rule_limit": 32, "live_program_id_slots": 32, "live_color_views": ["solid", "tint"],
+        "live_tint_strength": True, "live_custom_shader_stages": ["vertex", "fragment"],
+        "live_inherit_fragment_inputs": True, "live_uv_density_auto_scale": True,
+        "live_uv_density_pattern": "checkerboard",
         "capability_enabled": True, "release_gate": "passed tasks 8.1-8.6 on arm64 Android 16",
         "static_cxx_runtime": True,
     }

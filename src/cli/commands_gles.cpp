@@ -1,4 +1,5 @@
 #include "cli/cli.h"
+#include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
 #include "capture/gles_capture.h"
 #include "shaders/gles_source_cache.h"
 #include "capture/live_capture.h"
@@ -39,6 +40,10 @@ CliError GlesError(int exitCode, const std::string& code, const std::string& mes
         {"capture_busy", {kFailed, "capture_busy"}}, {"invalid_request", {kUsage, "invalid_request"}},
         {"screenshot_failed", {kFailed, "screenshot_failed"}}, {"rule_ack_mismatch", {kFailed, "rule_ack_mismatch"}},
         {"density_unavailable", {kFailed, "density_unavailable"}},
+        {"inspection_unavailable", {kFailed, "inspection_unavailable"}},
+        {"texture_unavailable", {kFailed, "texture_unavailable"}},
+        {"inventory_unavailable", {kFailed, "inventory_unavailable"}},
+        {"inventory_cursor_expired", {kFailed, "inventory_cursor_expired"}},
     };
     const auto found = codes.find(code);
     Json detail{{"diagnostics", diagnostics.u8string()}, {"reason", error.what()}};
@@ -64,7 +69,7 @@ Json DoctorGles(Context& context, const Args& args) {
     const auto operation = args.Get("operation");
     const bool stateOperation=operation=="pipeline_inspection"||operation=="shader_inspection"||operation=="shader_edit"||operation=="mesh_inspection"||operation=="texture_subresource_selection"||operation=="subdraw_selection"||operation=="draw_diagnostics"||operation=="checkpoint_audit"||operation=="application_shader_sources";
     const bool replayOperation = operation == "frame_replay" || operation == "draw_replay" || operation == "image_readback"||operation=="program_preparation"||operation=="resident_state_replay"||stateOperation;
-    if (!operation.empty() && !replayOperation && operation != "capture" && operation != "trace_validation" && operation != "offline_inspection" && operation != "gui_integration" && operation != "live_shader_diagnostics" && operation != "live_triangle_density")
+    if (!operation.empty() && !replayOperation && operation != "capture" && operation != "trace_validation" && operation != "offline_inspection" && operation != "gui_integration" && operation != "live_shader_diagnostics" && operation != "live_triangle_density" && operation != "live_program_inspection")
         throw GlesError(kMissingTool, "unsupported_capability", "Android GLES " + operation + " is unsupported",
             {{"operation", operation}, {"supported_operations", Json::array({"capture", "trace_validation", "offline_inspection"})}});
     const auto validator = InspectGlesValidator(context.tools, context.cancel);
@@ -114,16 +119,32 @@ Json DoctorGles(Context& context, const Args& args) {
     Json live{{"supported", liveProtocol == kGlesLiveProtocol}, {"protocol_version", liveProtocol},
         {"hook_profile", "full"}, {"views", liveProtocol == kGlesLiveProtocol ? agent.value("live_views", Json::array()) : Json::array()},
         {"draw_counts_available", true},
+        {"rule_limit", agent.value("live_rule_limit", 0)}, {"program_id_slots", agent.value("live_program_id_slots", 0)},
+        {"color_views", agent.value("live_color_views", Json::array())},
+        {"tint_strength", agent.value("live_tint_strength", false)},
+        {"custom_shader_stages", agent.value("live_custom_shader_stages", Json::array())},
+        {"inherit_fragment_inputs", agent.value("live_inherit_fragment_inputs", false)},
+        {"uv_density_auto_scale", agent.value("live_uv_density_auto_scale", false)},
+        {"uv_density_pattern", agent.value("live_uv_density_pattern", "")},
+        {"program_inspection_protocol", agent.value("live_program_inspection_protocol", 0)},
+        {"texture_inspection_protocol", agent.value("live_texture_inspection_protocol", 0)},
+        {"texture_replacement_protocol", agent.value("live_texture_replacement_protocol", 0)},
+        {"texture_full_size", agent.value("live_texture_full_size", false)},
+        {"inventory_coverage_protocol", agent.value("live_inventory_coverage_protocol", 0)},
+        {"draw_fbo", agent.value("live_draw_fbo", false)},
         {"draw_counts_with", "start --live-diagnostics (full coverage); --hook-profile live reports them as unavailable"},
         {"launch_cost", "Source retention can increase launch time while the application compiles GLSL"}};
     const int densityProtocol = agent.value("live_triangle_density_protocol", 0);
     Json density{{"supported", liveProtocol == kGlesLiveProtocol && densityProtocol == 1}, {"protocol_version", densityProtocol},
         {"requires", "Draw interception, a full program identity and OpenGL ES 3.1 or newer (3.2 for indexed draws)"}};
     if (operation == "live_shader_diagnostics" && liveProtocol != kGlesLiveProtocol)
-        throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent does not implement live shader diagnostics",
+        throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent reports live diagnostics protocol " +
+            std::to_string(liveProtocol) + "; this host requires " + std::to_string(kGlesLiveProtocol),
             {{"live_shader_diagnostics", live}, {"agent", agent}});
     if (operation == "live_triangle_density" && !density.at("supported").get<bool>())
         throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent does not implement live triangle density", {{"agent", agent}});
+    if (operation == "live_program_inspection" && (liveProtocol != kGlesLiveProtocol || live.at("program_inspection_protocol") != 1))
+        throw GlesError(kMissingTool, "missing_capability", "The configured GLES agent does not implement live program inspection", {{"agent", agent}});
     return {{"backend", kGlesBackend}, {"api", kGlesApi}, {"capabilities", GlesCapabilities(validator, agent, captureReady)}, {"android_replay", runner},
             {"live_shader_diagnostics", live}, {"live_triangle_density", density},
             {"agent", agent}, {"validator", {{"path", validator.path}, {"version", validator.version}, {"available", validator.available}}}};
@@ -301,65 +322,164 @@ std::vector<GlesLiveRule> ReadGlesLiveRules(const std::string& path) {
     const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     return ValidateGlesLiveRuleSet(text);
 }
+std::string ReadGlesLiveShader(const std::string& path) {
+    const auto file = std::filesystem::u8path(path);
+    std::error_code error;
+    const auto bytes = std::filesystem::file_size(file, error);
+    if (error || !std::filesystem::is_regular_file(file, error)) throw Usage("GLSL file is unreadable: " + path);
+    if (!bytes || bytes > gles_live::rules::kMaxShaderBytes) throw Usage("GLSL file must be nonempty and at most 128 KiB");
+    std::ifstream input(file, std::ios::binary);
+    std::string source(size_t(bytes), '\0');
+    if (!input.read(source.data(), std::streamsize(bytes)) || input.peek() != std::ifstream::traits_type::eof())
+        throw Usage("Could not read the complete GLSL file: " + path);
+    return source;
+}
+
+double LiveNumber(const Args& args, const std::string& name) {
+    const auto value = args.Get(name);
+    size_t consumed = 0;
+    try {
+        const double parsed = std::stod(value, &consumed);
+        if (consumed == value.size()) return parsed;
+    } catch (const std::exception&) {}
+    throw Usage("--" + name + " must be a number");
+}
 Json LiveGles(Context& context, const Args& args, const std::string& action) {
+    using namespace gles_live::rules;
     const bool saveInventory = args.Has("inventory-file");
+    const bool vertexShader = args.Has("vertex-shader"), fragmentShader = args.Has("fragment-shader");
+    const bool hasShader = vertexShader || fragmentShader;
     if (saveInventory && action != "list") throw Usage("--inventory-file is only supported by live-list");
+    for (const char* option : {"drawn", "last-frames", "unlisted", "limit", "cursor"}) {
+        if (args.Has(option) && action != "list") throw Usage(std::string("--") + option + " is only supported by live-list");
+        if (std::string_view(option) != "cursor" && args.Has(option) && args.Has("cursor"))
+            throw Usage("--cursor continues the original inventory query and takes no filters or page size");
+    }
     if (args.Has("label") && action != "screenshot") throw Usage("--label is only supported by live-screenshot");
     if (args.Has("tile-size") && action != "density") throw Usage("--tile-size is only supported by live-density");
-    for (const char* option : {"rules", "view", "match", "identity", "varying", "scale", "all", "color-slot"}) {
+    if (args.Has("texture") && action != "inspect" && action != "texture-apply")
+        throw Usage("--texture is only supported by live-inspect and live-texture-apply");
+    for (const char* option : {"texture-object", "texture-file"}) {
+        if (args.Has(option) && action != "texture-apply")
+            throw Usage(std::string("--") + option + " is only supported by live-texture-apply");
+    }
+    for (const char* option : {"texture-mip", "texture-layer", "texture-face", "texture-full-size"}) {
         if (!args.Has(option)) continue;
-        if (action == "density" && std::string(option) == "identity") continue;
+        if (action != "inspect") throw Usage(std::string("--") + option + " is only supported by live-inspect");
+        if (!args.Has("texture")) throw Usage(std::string("--") + option + " requires --texture NAME");
+    }
+    for (const char* option : {"rules", "view", "match", "identity", "varying", "draw-fbo", "scale", "all", "color-slot", "color", "strength", "vertex-shader", "fragment-shader", "inherit-inputs"}) {
+        if (!args.Has(option)) continue;
+        if ((action == "density" || action == "inspect" || action == "texture-apply") && std::string(option) == "identity") continue;
         if (action != "apply") throw Usage(std::string("--") + option + " is only supported by live-apply");
-        if (std::string(option) != "rules" && std::string(option) != "view" && !args.Has("view"))
+        if (std::string(option) != "rules" && std::string(option) != "view" && !args.Has("view") && !hasShader)
             throw Usage(std::string("--") + option + " requires --view");
     }
     GlesLiveDiagnosticsOptions options;
     options.requestId = args.Get("request-id");
     options.label = args.Get("label");
+    if (action == "list") {
+        const auto frames = args.Number("last-frames", 0);
+        const auto limit = args.Number("limit", 0);
+        if ((args.Has("last-frames") && !frames) || frames > 1000000 || (args.Has("limit") && !limit) || limit > 512)
+            throw Usage("--last-frames must be in [1, 1000000] and --limit must be in [1, 512]");
+        options.inventoryDrawn = args.Has("drawn");
+        options.inventoryUnlisted = args.Has("unlisted");
+        options.inventoryFrames = unsigned(frames);
+        options.inventoryLimit = unsigned(limit);
+        options.inventoryCursor = args.Get("cursor");
+        if (args.Has("cursor") && (options.inventoryCursor.empty() || options.inventoryCursor.size() > 96))
+            throw Usage("--cursor expects the token from the previous inventory page");
+    }
+    if (args.Has("texture")) {
+        options.textureSampler = args.Get("texture");
+        if (options.textureSampler.empty() || options.textureSampler.size() > 1023)
+            throw Usage("--texture requires a sampler name of at most 1023 bytes");
+        const auto mip = args.Number("texture-mip", 0);
+        const auto layer = args.Number("texture-layer", 0);
+        const auto face = args.Number("texture-face", 0);
+        if (mip > 31 || layer > 65535 || face > 5)
+            throw Usage("Texture mip, layer or face is out of range");
+        if (args.Has("texture-mip")) options.textureMip = unsigned(mip);
+        options.textureLayer = unsigned(layer);
+        options.textureFace = unsigned(face);
+        options.textureFullSize = args.Has("texture-full-size");
+    }
     if (context.timeout.count()) options.timeout = context.timeout;
-    if (action == "density") {
+    if (action == "texture-apply") {
+        const auto object = args.Number("texture-object", 0);
+        const auto file = args.Get("texture-file");
+        if (!object || object > UINT_MAX || file.empty() || options.textureSampler.empty())
+            throw Usage("live-texture-apply requires --texture NAME, --texture-object ID and --texture-file FILE");
+        options.textureObject = unsigned(object);
+        options.textureFile = std::filesystem::u8path(file);
+    }
+    if (action == "density" || action == "inspect" || action == "texture-apply") {
         options.identity = args.Get("identity");
-        if (options.identity.empty()) throw Usage("live-density requires --identity CONTEXT:PROGRAM:DIGEST");
+        if (options.identity.empty()) throw Usage("live-" + action + " requires --identity CONTEXT:PROGRAM:DIGEST");
+    }
+    if (action == "density") {
         const auto tile = args.Number("tile-size", 16);
         if (tile < 1 || tile > 256) throw Usage("--tile-size must be in [1, 256]");
         options.tileSize = unsigned(tile);
     }
-    // Every rule is read and validated here, before the session or the device is consulted: an
-    // unreadable file, an unknown view or shader source is a usage error (exit code 2).
+    // Validate rule parameters and any custom source before opening the session.
     for (const auto& file : args.All("rules")) {
         auto parsed = ReadGlesLiveRules(file);
         options.rules.insert(options.rules.end(), parsed.begin(), parsed.end());
     }
-    if (action == "apply" && !args.Has("view") && !args.Has("rules"))
-        throw Usage("apply needs --rules FILE, or --view NAME with --match TEXT, --identity ID or --all");
-    if (args.Has("view")) {
+    if (action == "apply" && !args.Has("view") && !args.Has("rules") && !hasShader)
+        throw Usage("live-apply needs --rules FILE, --view NAME with a selector, or a shader file with --identity ID");
+    if (args.Has("view") || hasShader) {
         GlesLiveRule rule;
-        rule.view = args.Get("view");
+        rule.view = hasShader && !args.Has("view") ? "custom" : args.Get("view");
+        if (hasShader && (rule.view != "custom" || vertexShader == fragmentShader))
+            throw Usage("A custom rule needs exactly one of --vertex-shader or --fragment-shader");
+        if (rule.view == "custom" && !hasShader) throw Usage("--view custom needs --vertex-shader FILE or --fragment-shader FILE");
+        if (args.Has("inherit-inputs") && !fragmentShader)
+            throw Usage("--inherit-inputs requires --fragment-shader");
+        rule.inheritInputs = args.Has("inherit-inputs");
         rule.match = args.Get("match");
         rule.identity = args.Get("identity");
         rule.varying = args.Get("varying");
+        if (args.Has("draw-fbo")) {
+            const auto framebuffer = args.Number("draw-fbo", UINT64_MAX);
+            if (framebuffer > UINT32_MAX) throw Usage("--draw-fbo expects an unsigned 32-bit framebuffer name");
+            rule.drawFbo = uint32_t(framebuffer);
+        }
+        if (rule.view == "custom" && rule.identity.empty()) throw Usage("A custom stage needs --identity CONTEXT:PROGRAM:DIGEST");
         if (args.Has("scale")) {
-            const auto scale = args.Get("scale");
-            size_t consumed = 0;
-            try { rule.scale = std::stod(scale, &consumed); }
-            catch (const std::exception&) { throw Usage("--scale must be a number"); }
-            if (consumed != scale.size()) throw Usage("--scale must be a number");
+            rule.scale = LiveNumber(args, "scale");
             if (!(rule.scale > 0.0 && rule.scale <= 4096.0)) throw Usage("--scale must be in (0, 4096]");
         }
         if (rule.view == "triangle_density") throw Usage("Use live-density to sample projected triangle density");
         if (rule.view == "screen_size") throw Usage("Live screen_size is unavailable; it requires measuring projected primitives");
-        if (!GlesLiveViewKnown(rule.view)) throw Usage("Unknown built-in view: " + rule.view);
+        if (!GlesLiveViewKnown(rule.view)) throw Usage("Unknown live view: " + rule.view);
         if (args.Has("color-slot")) {
             const auto slot = args.Number("color-slot", 0);
-            if (slot < 1 || slot > 3) throw Usage("--color-slot must be 1, 2, or 3");
+            if (slot < 1 || slot > kProgramIdColors) throw Usage("--color-slot must be in [1, " + std::to_string(kProgramIdColors) + "]");
             rule.colorSlot = int(slot);
         }
+        if (args.Has("color")) {
+            uint32_t rgb = 0;
+            if (!ParseColor(args.Get("color"), rgb)) throw Usage("--color must be #RRGGBB");
+            rule.color = FormatColor(rgb);
+        }
+        if (args.Has("strength")) {
+            const double strength = LiveNumber(args, "strength");
+            if (!(strength >= 0.0 && strength <= 1.0)) throw Usage("--strength must be in [0, 1]");
+            rule.strength = strength;
+        }
+        if (vertexShader) rule.vertexSource = ReadGlesLiveShader(args.Get("vertex-shader"));
+        if (fragmentShader) rule.fragmentSource = ReadGlesLiveShader(args.Get("fragment-shader"));
         rule.all = args.Has("all");
         if (!rule.all && rule.match.empty() && rule.identity.empty()) throw Usage("--view needs --match TEXT, --identity ID or --all");
         options.rules.push_back(rule);
     }
-    if (options.rules.size() > 16) throw Usage("A rule set is limited to 16 rules");
-    if (action == "apply") options.rules = ValidateGlesLiveRuleSet(GlesLiveRulesJson(options.rules).dump());
+    if (action == "apply") {
+        try { options.rules = ValidateGlesLiveRuleSet(GlesLiveRulesJson(options.rules).dump()); }
+        catch (const Json::type_error&) { throw Usage("GLSL and rule text must be valid UTF-8"); }
+    }
     const auto open = OpenGlesSession(context, args);
     options.session = open.journal;
     options.progress = [&](const std::string& text) { context.Progress(text); };
@@ -373,10 +493,16 @@ Json LiveGles(Context& context, const Args& args, const std::string& action) {
     }
     Json output{{"backend", kGlesBackend}, {"api", kGlesApi}, {"action", action}, {"request_id", result.requestId},
         {"session", open.journal.parent_path().u8string()}};
+    if (action == "inspect") {
+        output["program"] = std::move(result.program);
+        return output;
+    }
     if (action == "density") {
         output["density"] = std::move(result.density);
         return output;
     }
+    if (action == "list" && result.status.contains("inventory_page"))
+        output["next_cursor"] = result.status.at("inventory_page").at("next_cursor");
     if (!saveInventory) output["status"] = std::move(result.status);
     else {
         // Always write under the session in a request-specific file. Keep contract metadata on stdout.
@@ -403,7 +529,9 @@ Json AndroidGlesCommand(Context& context, const Args& args) {
     if (action == "start") return StartGles(context, args);
     if (action == "trigger") return TriggerGles(context, args);
     if (action == "stop") return StopGles(context, args);
-    if (action == "live-list" || action == "live-apply" || action == "live-clear" || action == "live-status" || action == "live-screenshot" || action == "live-density")
+    if (action == "live-list" || action == "live-apply" || action == "live-clear" || action == "live-status" ||
+        action == "live-screenshot" || action == "live-density" || action == "live-inspect" ||
+        action == "live-texture-apply" || action == "live-texture-clear")
         return LiveGles(context, args, action.substr(5));
     throw Usage("Unknown action '" + action + "'; expected start, trigger, stop or a live diagnostics action (run --help)");
 }
@@ -602,7 +730,7 @@ void RegisterGlesCommands() {
         }});
     Register({"capture", "restore-gles", "Android: release state owned by an interrupted GLES capture job (debug-app, forward, staged files) from its device-journal.json", {},
         {{"session", "DIR", "GLES job directory or its device-journal.json", false, true}}, RestoreGles});
-    Register({"capture", "android-gles", "Android: apitrace/GLES capture with JDWP-only injection, bounded recording, validation and recovery. No action: finite launch-time capture. 'start': launch the app with the agent idle; 'trigger': record N frames on demand; 'stop': release the session; 'live-list|live-apply|live-clear|live-status|live-screenshot|live-density': live diagnostics", {"[ACTION]"},
+    Register({"capture", "android-gles", "Android GLES capture and diagnostics. 'start': open a session; 'trigger': capture N frames; 'stop': release the session; 'live-list|live-apply|live-clear|live-status|live-screenshot|live-density|live-inspect|live-texture-apply|live-texture-clear': live diagnostics", {"[ACTION]"},
         {{"package", "PKG", "Debuggable ARM64 Android package (launch-time capture, start)"},
          {"session", "DIR", "Session directory printed by 'start' (trigger, stop, live actions)"},
          {"full-history", "", "Experimental start-only complete-history baseline; higher overhead, one trigger per session"},
@@ -610,17 +738,35 @@ void RegisterGlesCommands() {
          {"hook-profile", "NAME", "start: full or live (default: full; live registers only glGet*, glUseProgram, glUniform*)"},
          {"draw-counts", "", "start: add the draw entry points to the live profile so per-program draw counts are available"},
          {"rules", "FILE", "live-apply: rule-set file (gles-live-rules/1 JSON); repeatable"},
-         {"view", "NAME", "live-apply: built-in view: solid, tint, uv, uv_density, program_id"},
+         {"view", "NAME", "live-apply: solid, tint, uv, uv_density, program_id, or custom"},
          {"all", "", "live-apply: select every program bound while the rule is enabled"},
          {"match", "TEXT", "live-apply: select programs whose fragment source contains this text"},
-         {"identity", "ID", "live-apply, live-density: select one program by full '<context>:<program>:<digest>' identity"},
+         {"identity", "ID", "Select a program by full '<context>:<program>:<digest>' identity for a live action"},
          {"tile-size", "PX", "live-density: tile edge in pixels (1 through 256, default 16)"},
+         {"texture", "NAME", "live-inspect or live-texture-apply: select an original sampler by name"},
+         {"texture-object", "ID", "live-texture-apply: original texture object from live-inspect"},
+         {"texture-file", "FILE", "live-texture-apply: PNG or LDR ASTC matching the original 2D base image dimensions"},
+         {"texture-mip", "N", "live-inspect: absolute texture mip level (default: texture's base level)"},
+         {"texture-layer", "N", "live-inspect: texture array layer or 3D slice (default 0)"},
+         {"texture-face", "N", "live-inspect: cube face index, +X, -X, +Y, -Y, +Z, -Z (default 0)"},
+         {"texture-full-size", "", "live-inspect: export the selected mip without resizing (up to 4096 pixels per edge)"},
          {"varying", "NAME", "live-apply: fragment input carrying UVs (uv, uv_density)"},
-         {"scale", "N", "live-apply: UV tiling or UV density gain"},
-         {"color-slot", "N", "live-apply: program_id color slot (1-3); requires a full --identity"},
+         {"draw-fbo", "ID", "live-apply: apply this rule only while drawing to this framebuffer (0 selects the default framebuffer)"},
+         {"scale", "N", "live-apply: UV gradient repeats (default 8) or fixed uv_density cells per UV unit (default adaptive on GLSL ES 3.x)"},
+         {"inherit-inputs", "", "live-apply: with --fragment-shader, inherit the original fragment input declarations"},
+         {"color-slot", "N", "live-apply: program_id color slot (1-" + std::to_string(gles_live::rules::kProgramIdColors) + "); requires a full --identity"},
+         {"color", "#RRGGBB", "live-apply: solid or tint RGB color; default #ff00ff"},
+         {"strength", "N", "live-apply: tint blend fraction from 0 through 1; default 0.6"},
+         {"fragment-shader", "FILE", "live-apply: complete GLSL fragment stage (GLES 3.1+, full --identity). Preserve fragment outputs and types/bindings of retained resources; unused uniforms and samplers may be removed"},
+         {"vertex-shader", "FILE", "live-apply: complete GLSL vertex stage (GLES 3.1+, full --identity). Preserve active input bindings and the companion fragment interface; do not add resources"},
          {"label", "NAME", "live-screenshot: label for the image and its record"},
          {"request-id", "ID", "Live action: explicit request ID"},
-         {"inventory-file", "", "live-list: write the full inventory under the session and return a compact summary"},
+         {"inventory-file", "", "live-list: save this inventory page under the session and return a compact summary"},
+         {"drawn", "", "live-list: include every program observed drawing in this session"},
+         {"last-frames", "N", "live-list: include programs that drew in the last N observed presentation intervals"},
+         {"unlisted", "", "live-list: show drawn programs missing from the ordinary first page of this sample"},
+         {"limit", "N", "live-list: programs per page, 1 to 512 (default 256)"},
+         {"cursor", "TOKEN", "live-list: continue the immutable result from the previous page"},
          {"allow-program-binaries", "", "Compatibility opt-out of the default source-retention capability profile"},
          {"history-max-bytes", "N", "Full-history total compressed byte cap (default 512 MiB)"},
          {"history-duration-ms", "MS", "Full-history total session time cap (default 180000)"},
@@ -642,6 +788,6 @@ void RegisterGlesCommands() {
             return {{"source_companion", GlesProgramSourcesPath(imported.capture->source).u8string()}, {"programs", count}};
         }});
     Register({"doctor", "gles", "Report bounded Android GLES backend capabilities, unsupported operations, agent identity and pinned validator", {},
-        {{"operation", "NAME", "Probe capture, browsing, replay, live_shader_diagnostics, live_triangle_density or selected-call inspection"}}, DoctorGles});
+        {{"operation", "NAME", "Probe capture, replay, live_shader_diagnostics, live_triangle_density or live_program_inspection"}}, DoctorGles});
 }
 } // namespace gfx::cli

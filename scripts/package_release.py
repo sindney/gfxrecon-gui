@@ -337,14 +337,26 @@ def verify_cli(package, settings_dir):
     code, document = run_cli(package, ["doctor", "gles", "--operation", "live_shader_diagnostics",
                                       "--settings-dir", str(settings_dir)], cwd, environment)
     live = document.get("result", {}).get("live_shader_diagnostics", {})
-    if code or document.get("ok") is not True or live.get("protocol_version") != 1 or \
-            set(live.get("views", [])) != {"solid", "tint", "uv", "uv_density", "program_id"}:
+    if code or document.get("ok") is not True or live.get("protocol_version") != 2 or \
+            set(live.get("views", [])) != {"solid", "tint", "uv", "uv_density", "program_id"} or \
+            live.get("program_id_slots") != 32 or live.get("rule_limit") != 32 or \
+            set(live.get("color_views", [])) != {"solid", "tint"} or not live.get("tint_strength") or \
+            live.get("uv_density_pattern") != "checkerboard" or \
+            live.get("uv_density_auto_scale") is not True or \
+            live.get("inherit_fragment_inputs") is not True or \
+            live.get("program_inspection_protocol") != 1 or \
+            live.get("texture_inspection_protocol") != 1 or \
+            live.get("texture_replacement_protocol") != 1 or \
+            live.get("texture_full_size") is not True or \
+            live.get("inventory_coverage_protocol") != 1 or \
+            live.get("draw_fbo") is not True or \
+            set(live.get("custom_shader_stages", [])) != {"vertex", "fragment"}:
         raise ValueError(f"Bundled GLES agent does not provide the release live diagnostics views: {document}")
     density = document.get("result", {}).get("live_triangle_density", {})
     if density.get("supported") is not True or density.get("protocol_version") != 1:
         raise ValueError(f"Bundled GLES agent does not support live triangle density: {document}")
     code, document = run_cli(package, ["capture", "android-gles", "live-apply", "--view", "program_id",
-                                      "--identity", "12ffdf:17:0123456789abcdef", "--color-slot", "1",
+                                      "--identity", "12ffdf:17:0123456789abcdef", "--color-slot", "32",
                                       "--session", str(settings_dir / "absent-session")], cwd, environment)
     if code != 1 or document.get("error", {}).get("code") != "no_session":
         raise ValueError(f"{CLI} did not validate a program_id rule before checking its session: {document}")

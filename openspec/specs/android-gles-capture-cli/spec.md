@@ -72,52 +72,93 @@ Each GLES capture job SHALL create a versioned recovery journal before changing 
 - **THEN** it does not overwrite the current value and returns a conflict describing the observed value and the journaled prior value
 
 ### Requirement: Live shader diagnostics actions
-The CLI SHALL expose live shader diagnostics actions on an open session started by `capture android-gles start`: list the programs the application has bound, apply a diagnostic rule set, clear it, read replacement status, and capture a screenshot. Each action SHALL be a finite command that writes exactly one JSON document to stdout with `ok`, `command`, and either `result` or `error`, and SHALL use the documented exit codes. Each action SHALL check that the session is open, that the device is the session's device, that the application is still running with the session's agent, and that the agent implements the live diagnostics protocol version; otherwise it SHALL fail with the existing `no_session`, `wrong_device`, `app_not_running` or `missing_capability` errors before changing anything.
+The CLI SHALL provide live inventory, shader rule application and clearing, status, screenshot, triangle density, program and texture inspection, and texture override actions for an open GLES session. Each action SHALL return one JSON receipt or error and validate the session, device, process and agent capabilities before sending a request.
 
 #### Scenario: List programs
-- **WHEN** an agent runs the list action against an open session whose application is rendering
-- **THEN** the result contains the recently active programs with identities, draw counts where available, source digests and previews where resolved, and the status counters; no replacement is installed for discovery
+- **WHEN** the host requests the ordinary live inventory
+- **THEN** the result reports recent observed activity with identities and available source metadata without installing replacements
 
-#### Scenario: Write a searchable inventory without expanding stdout
-- **WHEN** an agent supplies `--inventory-file` to `live-list`
-- **THEN** the CLI writes the full bounded status JSON under the session and returns its path, program count and summary metadata without the program rows
+#### Scenario: Write a searchable inventory page
+- **WHEN** the host supplies `--inventory-file` to `live-list`
+- **THEN** the CLI saves one inventory page under the session and returns its path, row count, summary and next cursor when available
 
-#### Scenario: Apply a rule set from a file
-- **WHEN** an agent supplies a rule-set file naming built-in views and match text
-- **THEN** the CLI validates the file, hands it to the agent, and returns the resulting status including how many programs are replaced and any compile failures
+#### Scenario: Apply a rule file
+- **WHEN** the host supplies a valid ordered rule file
+- **THEN** the CLI returns the accepted rules and any compilation or link failures
 
-#### Scenario: Clear the rule set
-- **WHEN** an agent runs the clear action
-- **THEN** the CLI returns the status showing zero active replacements and the number of replacement programs deleted
+#### Scenario: Clear shader rules
+- **WHEN** the host clears live shader rules
+- **THEN** the CLI returns the status with zero active shader replacements
 
 #### Scenario: Screenshot while a view is active
-- **WHEN** an agent runs the screenshot action with a label while a rule set is active
-- **THEN** the CLI writes the image under the session directory together with a record of the rule set in effect and the status counters, and returns both paths
+- **WHEN** the host requests a screenshot
+- **THEN** the CLI writes the image and its rule and counter record under the session
 
-#### Scenario: Sample a selected live draw for triangle density
-- **WHEN** `live-density` receives a full program identity in an open session with a capable agent and draw interception
-- **THEN** the CLI samples one supported matching draw, writes the heatmap, counts and sample positions under the session directory, and returns their paths and summary
+#### Scenario: Sample live triangle density
+- **WHEN** the host requests a supported matching direct draw with a full program identity
+- **THEN** the CLI returns the heatmap, sample positions and counts
 
 #### Scenario: Live triangle density is unavailable
-- **WHEN** `live-density` is requested with an old agent or the running draw state cannot be sampled safely
-- **THEN** the CLI reports `missing_capability` for the old agent or `density_unavailable` for the draw and leaves the session open
+- **WHEN** the agent lacks density support or the draw cannot be sampled safely
+- **THEN** the CLI reports `missing_capability` or `density_unavailable` respectively
 
-#### Scenario: Invalid rule file
-- **WHEN** the rule-set file is unreadable, exceeds the size bound, names an unknown view, or carries shader source
-- **THEN** the CLI exits with usage error code 2 and does not contact the device
+#### Scenario: Reject a malformed rule file
+- **WHEN** the rule file is unreadable, exceeds its size limit, names an unknown view, or supplies source outside a custom rule
+- **THEN** the CLI exits with usage error code 2 before contacting the device
 
 #### Scenario: Session is not open
-- **WHEN** an agent runs a live diagnostics action against a session that was stopped, restored, or belongs to another device
-- **THEN** the CLI fails with `no_session` or `wrong_device` and changes nothing on the device
+- **WHEN** a live action targets a stopped or restored session, or a different device
+- **THEN** the CLI reports `no_session` or `wrong_device`
 
 #### Scenario: Application was restarted
-- **WHEN** the application is no longer running with the session's agent
-- **THEN** the CLI fails with `app_not_running` and the session journal stays intact for the existing stop or restore commands
+- **WHEN** the application no longer runs with the session's agent
+- **THEN** the CLI reports `app_not_running` and retains the recovery journal
 
-#### Scenario: Agent without live diagnostics
-- **WHEN** the session's agent does not implement the live diagnostics protocol version
-- **THEN** the CLI fails with `missing_capability` and exit code 4 before writing any request
+#### Scenario: Agent lacks the required live capability
+- **WHEN** the session agent does not support the requested live protocol or feature
+- **THEN** the CLI reports `missing_capability` before sending a request
 
 #### Scenario: Cancellation
-- **WHEN** a live diagnostics action is cancelled while waiting for the agent's answer
-- **THEN** the CLI exits with code 5, does not publish a result for that request, and leaves the session open with its previous rule set
+- **WHEN** a live action is cancelled while waiting for its response
+- **THEN** the CLI exits with code 5 and leaves the session open
+
+### Requirement: Live color and custom stage controls
+The live diagnostics CLI SHALL expose the agent's supported palette size, rule limit, color controls, custom stages and protocol version. It SHALL validate color and strength values and accept a single file-backed custom stage for an explicit full program identity. It SHALL check the agent's protocol before sending a request.
+
+#### Scenario: Use a larger palette
+- **WHEN** the host applies an ordered set of program IDs with distinct slots and requests a screenshot
+- **THEN** the receipt and screenshot record preserve the order, slot and effective color of each rule
+
+#### Scenario: Use a custom stage from a file
+- **WHEN** the host supplies one readable vertex or fragment override for an explicit full program identity
+- **THEN** the CLI submits the bounded source as a custom rule and records its digest without including its source in stdout or screenshot records
+
+#### Scenario: Reject a mismatched protocol
+- **WHEN** the host and agent use different live diagnostics protocol versions
+- **THEN** the command fails explicitly before any rule is applied
+
+### Requirement: Inspect a live program before editing a stage
+The CLI SHALL accept a full program identity and save its original retained shader sources and interface in the session directory. The receipt SHALL identify reflected fragment outputs, sampler names and types, and the vertex outputs and fragment inputs declared in the source. It SHALL include declared names, types, array sizes and explicit locations and report unknown or implicit locations as null. It SHALL report unavailable source or reflection explicitly. Inspection SHALL NOT install replacements or change existing rules.
+
+#### Scenario: Inspect a program with several sampler types
+- **WHEN** a program in the live inventory is inspected and its original stage sources are retained
+- **THEN** the CLI reports the output, sampler and varying names and saves complete GLSL for editing
+
+#### Scenario: Inspect textures while a shader replacement is active
+- **WHEN** the selected live program draws with a replacement active and draw interception is available
+- **THEN** the inspection reports the original sampler bindings, effective executable bindings and the rule generation without withdrawing the replacement
+
+#### Scenario: Export a selected live texture preview
+- **WHEN** the host requests a supported bound color texture subresource
+- **THEN** the CLI saves a bounded PNG sampled on the device and records the selected sampler and subresource
+
+### Requirement: Page observed live draw coverage
+The live inventory SHALL preserve the identity, draw counts and last observed frame of programs that drew during the session independently of the replacement cache. It SHALL provide a paged snapshot, report coverage omissions, and support filtering by observed draw history, recent presentation intervals and absence from the ordinary first page.
+
+#### Scenario: Discover a program whose cache entry was evicted
+- **WHEN** a program has drawn and its replacement-cache entry is later evicted
+- **THEN** a drawn inventory includes its history and any resolved source digest
+
+#### Scenario: Continue a bounded listing
+- **WHEN** the host follows a cursor from an inventory response
+- **THEN** the CLI returns the next page from the same snapshot or reports that the snapshot has expired

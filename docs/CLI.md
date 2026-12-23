@@ -1031,8 +1031,8 @@ The JSON uses schema `gfx-gles-program-sources/1`, the original capture's `trace
 ### Live shader diagnostics
 
 `capture android-gles start --live-diagnostics` opens a session whose agent answers
-`gles-live-diagnostics/1` requests while the game runs. A rule selects programs by fragment source text
-or program identity and names a built-in view (`solid`, `tint`, `uv`, `uv_density`, `program_id`).
+`gles-live-diagnostics/1` requests at protocol version 2 while the application runs. A rule can name
+a built-in view (`solid`, `tint`, `uv`, `uv_density`, `program_id`) or an explicit custom stage override.
 For the projected area and per-tile count of small triangles, use `live-density` on a running session or the [saved-draw reference](#saved-draw-triangle-density).
 
 ```powershell
@@ -1050,61 +1050,272 @@ $program = '<context>:<program>:<digest>'
 ```
 
 Each live action is a finite command that writes one JSON document with `ok`, `command` and `result`,
-using the documented exit codes. `live-list` returns the program inventory: per program its identity
-(`<context>:<program>:<digest>`), bind count, draw count where available, fragment byte length, digest
-and a bounded source preview. `live-list` samples recent draws for about 1.5 seconds (recent binds if
-using the narrow hook profile). It does not install a replacement to resolve source digests. Each row's
-`sample_count` reports activity in that sample. Use `live-list --inventory-file` to write the full
-status JSON under `<session>/live/` and return only metadata and the `inventory_file` path on stdout.
-Repeat the list during gameplay for entries whose source was not resolved within the query budget.
+using the documented exit codes. `live-list` samples recent draws for about 1.5 seconds (recent binds if
+using the narrow hook profile without `--draw-counts`). With draw interception,
+the agent keeps session draw coverage independently of the replacement cache.
+Each row reports its program identity (`<context>:<program>:<digest>`), total
+intercepted draw calls, calls in the sample, last draw frame, and available
+fragment digest and preview. Multi-draw submissions count as one intercepted
+call. The frame number advances on successful EGL presentations across the
+session.
+
+```powershell
+$page = .\gfxrecon-cli.exe capture android-gles live-list --session $session --drawn --limit 128 --inventory-file | ConvertFrom-Json
+.\gfxrecon-cli.exe capture android-gles live-list --session $session --cursor $page.result.next_cursor --inventory-file
+.\gfxrecon-cli.exe capture android-gles live-list --session $session --last-frames 60 --unlisted --inventory-file
+```
+
+`--drawn` includes programs observed earlier in the session, including those
+evicted from the replacement cache. `--last-frames N` includes the last N completed
+presentation intervals and the current in-progress interval. `--unlisted` shows
+the programs that would be absent from the ordinary first page of the same
+sample. It combines with the frame filter to surface recent omissions.
+An ordinary first page holds up to 256 rows. Follow `next_cursor` for all matching
+rows from the same snapshot. A fresh query replaces that snapshot. `--inventory-file`
+saves one page under `<session>/live/` and returns its path on stdout.
+
+`inventory_coverage` reports distinct drawn programs, distinct drawn programs
+evicted from the cache, unresolved identities, and programs missing from the
+ordinary first page, including omissions from the current sample. A program
+that only bound is absent from draw coverage. An unresolved row can acquire a
+digest on a later draw. Rows marked `retired` describe program lifetimes that
+have ended. The agent budgets eight inventory source reads per
+125 ms interval and keeps at most 512 preview bytes per resolved row. Memory
+grows with observed program lifetimes. The ledger stores metadata and short
+previews and leaves shader replacements unchanged. Use `live-inspect` after
+the identity resolves.
 `live-apply` and `live-clear` return the replacement status. `live-status`
 returns the status alone. `live-screenshot` writes the image and a JSON record (rule set, counters,
 time) under `<session>/live/` and returns both paths; the image is a screenshot of the device taken
 while the game was running, not a replayed frame. A screenshot that cannot be taken fails for that
 screenshot only and leaves the session running.
 
+#### Trigger a frame capture during a live edit
+
+With the default full hook profile, use the same session for shader edits and
+frame capture. Leave the rule active, then trigger a bounded capture and take
+a screenshot of the edited scene.
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles live-apply --session $session --identity $program --view tint --color "#ff8000"
+.\gfxrecon-cli.exe capture android-gles trigger --session $session --frames 1
+.\gfxrecon-cli.exe capture android-gles live-screenshot --session $session --label edited
+```
+
+The trigger leaves the application and live rules running. The screenshot shows
+the edit. The trace records the application's GLES calls, so replay starts with
+the original shaders and texture bindings. If the captured frame needs earlier texture uploads or
+other startup resources for replay, start with both `--live-diagnostics` and
+`--full-history`. Full history incurs recording overhead from launch and gives
+one replayable trigger per launch. Live commands remain available after that
+trigger. For texture checks in the running scene, use
+`live-inspect` directly.
+
 Use `--rules FILE` for a batch. The first enabled rule that selects a program takes effect. The file is `gles-live-rules/1`
 JSON: either `{"schema":"gles-live-rules/1","rules":[…]}` or a bare array. Each rule has `view`, an
 optional `enabled` (default true) and a selector: `match` (fragment source text), `identity`
 (`<context>:<program>:<digest>` or `<program>:<digest>`), both, or `"all": true` (every program bound
 while the rule is enabled). Use the identity as printed by `live-list`: the program name is decimal;
-the context and digest are hexadecimal. On the command line `--all` is the same selector. The UV views accept `varying` (the
-fragment input carrying UVs) and `scale`. A rule set is limited to 16 rules. The file is validated on
-the host before anything contacts the device: an unreadable file, a file over 256 KiB, an unknown view,
-a malformed rule or any shader source text exits with usage error code 2.
+the context and digest are hexadecimal. On the command line `--all` is the same selector. `uv` shows
+the U and V coordinates as repeated red and green ramps. `uv_density` applies a grayscale checkerboard
+to the actual UVs to show stretching and seams. It adapts to the local UV gradients, targeting cells
+roughly 16–32 framebuffer pixels wide on the faster-changing axis. Amber marks fragments with
+essentially constant UVs. Adaptation uses one scale for both axes and can change between parts of
+a surface. Set `--scale 128` to compare mapping density at a fixed number of cells per UV unit.
+GLSL ES 1.00 shaders use eight cells per UV unit by default. The `uv` gradient view defaults to eight
+repeats per UV unit.
+
+Use `--varying` to select the fragment input. The checker prefers UV0 or TEXCOORD0. A rule set is
+limited to 32 rules. An unreadable rule file, a file
+over 256 KiB, or an invalid rule exits with usage error code 2 before contacting the device.
 
 ```json
 {"schema": "gles-live-rules/1", "rules": [
-  {"view": "uv_density", "match": "in_TEXCOORD0", "scale": 400},
-  {"view": "solid", "identity": "12ffdf:17:0123456789abcdef"},
-  {"view": "tint", "all": true}
+  {"view": "uv_density", "match": "in_TEXCOORD0", "scale": 8, "draw_fbo": 52},
+  {"view": "solid", "identity": "12ffdf:17:0123456789abcdef", "color": "#ffbf00"},
+  {"view": "tint", "all": true, "color": "#ff8500", "strength": 0.25}
 ]}
 ```
 
-For a visual program-to-pixel probe, apply a rule file with up to three `program_id` rules using
-full identities copied from this session and distinct `color_slot` values (1–3):
+Scope a rule to a draw framebuffer with `--draw-fbo` or the numeric
+`draw_fbo` field:
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles live-apply --session $session --view uv_density --all --draw-fbo 52
+```
+
+Use the framebuffer name captured in the same running session. `live-inspect`
+reports `program.draw.framebuffer` for the draw it samples. Use `--identity`
+with a framebuffer name to select a program in one EGL context when framebuffer
+names repeat. Framebuffer `0` selects the default framebuffer. Draw interception
+is required. The agent tests the currently bound draw framebuffer on each draw,
+applies the first enabled rule matching both the program and draw, and restores
+the application program afterward. An unscoped rule in the same batch matches
+any framebuffer at its position in the rule order.
+
+Use the scene framebuffer to let later post-processing and UI draws consume the
+edited scene through their normal shaders. Offscreen post-process passes can
+have their own nonzero framebuffer names. Status and screenshot records include
+each rule's `draw_fbo`. Rules without a draw framebuffer retain the ordinary
+live shader behavior.
+
+`solid` and `tint` accept `color` as an RGB hex value (`#RRGGBB`). `tint` also accepts a `strength`
+from 0 (original shading) through 1 (full tint color). Magenta and 0.6 remain the defaults. Use
+`--color '#ff8500' --strength 0.25` for an orange tint on the command line.
+
+For visual program attribution, use up to 32 `program_id` rules with full identities from the
+current session and distinct `color_slot` values from 1 through 32:
 
 ```json
 {"schema":"gles-live-rules/1","rules":[
   {"view":"program_id","identity":"12ffdf:17:0123456789abcdef","color_slot":1},
-  {"view":"program_id","identity":"12ffdf:18:0123456789abcdee","color_slot":2}
+  {"view":"program_id","identity":"12ffdf:18:0123456789abcdee","color_slot":32}
 ]}
 ```
 
-Use `live-apply --rules FILE`, then `live-screenshot`, then `live-clear`. Choose known scene
-programs: the CLI does not yet automatically classify UI, postprocessing, or programs shared by
-multiple passes. The screenshot's rule record includes the identity and source `diagnostic_rgb`
-legend. Blending and tonemapping can change the presented color; it is not an exact per-pixel ID
-buffer. If an older agent silently applies a partial rule set, the host reports `rule_ack_mismatch`;
-run `live-clear` before retrying with the rebuilt agent.
+Apply the rule file, open the PNG from `live-screenshot`, and compare it with the JSON record beside
+the PNG. The record gives each rule's effective `diagnostic_rgb` and, as applicable, its `color_slot`
+or tint `strength`. `diagnostic_rgb` describes the shader color before later passes. Blending, shared
+programs and postprocessing affect visual attribution. Select scene programs explicitly. Slots 1–3
+keep their original colors. For a larger inventory, clear the rule set between batches.
+
+#### Supply a custom live stage
+
+Start with `live-inspect` and a full identity copied from `live-list`:
+
+```powershell
+$inspect = .\gfxrecon-cli.exe capture android-gles live-inspect --session $session --identity $program | ConvertFrom-Json
+$inspect.result.program
+```
+
+The receipt reports the original program's reflected fragment outputs, sampler names, types and base
+texture units, plus `vertex_outputs` and `fragment_inputs` with each declared varying's name, type,
+array size and location. Implicit locations and unresolved array sizes are `null`. The `report` file
+adds full declarations and qualifiers, vertex inputs, uniforms and buffer bindings.
+`sources.fragment` and `sources.vertex` point to the driver's complete
+retained sources, saved locally under the session. The command leaves the current rules in effect.
+Programs without attached retained GLSL are reported as unavailable. The varying lists describe
+source declarations, including conditional branches, and the GLES driver determines the linked
+interface. Sampler bindings identify where to look in the source to determine how a texture is used.
+
+#### Inspect bound textures while a shader edit is active
+
+With draw interception and GLES 3.1 or newer, `live-inspect` samples the next
+matching draw. `textures` maps the original program's sampler uniforms to the
+bound texture and sampler objects, with the target, filtering and wrap modes, and available level metadata.
+`draw` identifies the original and effective programs, draw framebuffer and rule
+generation. `effective_textures` describes the replacement when one is active.
+The manifest includes input bindings without transferring pixels.
+
+```powershell
+$probe = .\gfxrecon-cli.exe capture android-gles live-inspect --session $session --identity $program --texture u_albedo | ConvertFrom-Json
+$probe.result.program.texture_preview
+```
+
+`--texture` exports an RGBA8 PNG from one texture in the original material.
+The default mip is the texture's base level. Use `--texture-mip`,
+`--texture-layer` or `--texture-face` to select a mip in the active range, an
+array layer or volume slice, or a cube face. Cube faces 0 through 5 follow
+`+X, -X, +Y, -Y, +Z, -Z`. The phone samples floating-point color samplers
+including ASTC into a preview with a longest edge of 512 pixels. This can briefly
+synchronize the GPU. The receipt records capture time and either the PNG path
+or an unavailability reason. The live edit stays active.
+
+The Windows package includes both AVX2 and SSE2 builds of `astcenc` for offline
+ASTC decoding and encoding. A live preview is sampled RGBA8 and can include
+texture swizzle and sRGB decoding. Exact compressed upload blocks require
+capture of their original upload payload.
+
+#### Replace a bound texture during a live GLES session
+
+Use the default full hook profile on GLES 3.1 or newer. Identify the original
+texture in `live-inspect` and select the sampler name and `texture` object from
+the same row. Export the editable image at its original dimensions when needed.
+
+```powershell
+$probe = .\gfxrecon-cli.exe capture android-gles live-inspect --session $session --identity $program --texture u_albedo --texture-full-size | ConvertFrom-Json
+$original = $probe.result.program.textures | Where-Object uniform -eq u_albedo
+.\gfxrecon-cli.exe capture android-gles live-texture-apply --session $session --identity $program --texture u_albedo --texture-object $original.texture --texture-file edited.png
+.\gfxrecon-cli.exe capture android-gles live-screenshot --session $session --label edited-texture
+.\gfxrecon-cli.exe capture android-gles live-texture-clear --session $session
+```
+
+The replacement must match the original base image dimensions, up to 4096 by
+4096. A PNG can replace a scalar `sampler2D` bound to RGBA8, sRGB RGBA8, or ASTC.
+Use a two-dimensional LDR `.astc` file to keep an ASTC texture compressed. The
+file's block footprint selects the new storage format. The agent preserves the
+original color space for either input and creates a separate texture with one
+mip. PNGs are uploaded in GL row order. ASTC files are used as encoded, so flip
+an image exported as PNG vertically before encoding it with `astcenc` for this
+workflow. The full-size PNG uses the original texture's swizzle. An unusual
+channel swizzle can require remapping before replacement.
+
+The agent temporarily binds the texture on matching draws and restores the
+application's binding afterward. One override is active per session. A valid
+new upload supersedes the previous override. `live-texture-clear` clears the
+texture override independently of live shader rules. A custom shader can still
+use the replacement when it retains the selected sampler. The status and
+screenshot record contain the original and replacement object IDs, payload
+digest, and the count of draws that used the replacement. The original sampler
+may share a texture unit with other sampler uniforms in the same draw. Those
+uniforms see the same replacement binding.
+
+Pass a complete stage file and the same full identity. For example, if the original program
+has a single `vec4 color` output at location zero, a red fragment stage can write
+`color = vec4(1.0, 0.0, 0.0, 1.0);` from its `main`:
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles live-apply --session $session --identity $program --fragment-shader red.frag
+.\gfxrecon-cli.exe capture android-gles live-screenshot --session $session --label custom-red
+.\gfxrecon-cli.exe capture android-gles live-clear --session $session
+```
+
+Add `--inherit-inputs` to have the agent insert the original fragment input declarations and
+their precision statements. The replacement file should include its GLSL version, any required
+extensions and the original output declaration. Its `main` can use any inherited varying.
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles live-apply --session $session --identity $program --fragment-shader probe.frag --inherit-inputs
+```
+
+In a rules file use `"inherit_inputs": true` with `fragment_source`. Omit input declarations from
+the replacement when inheriting. Supply declarations explicitly if the original uses conditional
+input or precision declarations, or if an input depends on a macro or type definition.
+
+To blend over the original output, start with the exported fragment file. Rename its `main`
+function to `original_main`, keep its declarations and code, and append a new `main`. Use the
+output name from the inspection report. This example assumes the output is `color`:
+
+```glsl
+void main() {
+    original_main();
+    color.rgb = mix(color.rgb, vec3(1.0, 0.45, 0.0), 0.25);
+}
+```
+
+Pass the complete edited file to `--fragment-shader`. Existing discard handling, alpha, and the
+other output writes stay in the original function.
+
+Use `--vertex-shader FILE` for a vertex stage. A `custom` rule in a rules JSON file can supply
+one `vertex_source` or `fragment_source` string with a full `identity`. GLSL is limited to 128 KiB
+per stage. Built-in rules reject shader source fields. The custom stage requires GLES 3.1 or newer
+and links with the other original stage. Keep fragment output names, types and locations, vertex
+input bindings, and any retained uniforms, samplers and buffer layouts compatible with the original.
+Unused uniforms and samplers can be omitted. The agent rejects new active resources, separable
+programs, active atomic counters and programs with transform-feedback outputs on the custom path.
+Read compile, link or interface failures in `status.failures`. On a custom link failure,
+`varying_mismatches` lists source-detectable differences with expected types and locations next to
+the driver's log. Implicit locations are `null`. The screenshot record includes the custom stage
+digest and input inheritance flag. [Selected-draw replay](#android-gles-finite-capture) also supports
+`--shader-override`.
 
 Each action first checks that the session is open, that the device is the session's device, that the
 application is still running with the session's agent, and that the agent implements the protocol;
 otherwise it fails with `no_session`, `wrong_device`, `app_not_running` or `missing_capability` before
 writing anything. A cancelled action exits with code 5 and publishes nothing.
 
-For each matching program the agent links the original vertex shader and a modified fragment shader
-into a second program with the same attribute locations. It copies the original's uniform values and
+For each matching program the agent links a separate program with the original attribute locations.
+It copies the original's uniform values and
 block bindings on the first bind. Later `glUniform*` writes keep the original current and update the
 matching uniforms in the replacement so clearing the rules restores the scene with up-to-date values.
 A replacement that fails to compile or link leaves
@@ -1121,13 +1332,15 @@ entry points in its log and status, and refuses a mode whose required entry poin
 
 Source retention is enabled by default. Applications that compile their shaders from GLSL can take longer to launch.
 
-`doctor gles` reports `live_shader_diagnostics` with the protocol version, the hook profile a live
-session uses, the built-in views and draw-count availability. `doctor gles --operation
-live_shader_diagnostics` fails with `missing_capability` for an agent without the protocol.
+`doctor gles` reports the protocol version, rule limit, palette size, color controls, custom stage
+support, input inheritance, adaptive checker scaling, program and texture inspection, and draw-count availability.
+Use a matching protocol-2 host and agent. Inheritance and automatic checker scaling require an agent
+with the corresponding capability. With an older checkerboard agent, specify a numeric `--scale`.
+Texture replacement and full-size exports have separate capability fields.
 
 ### Live triangle density
 
-`live-density` samples one matching draw while the Android application is running. Use a full program identity from `live-list` and clear active shader replacement rules before sampling.
+`live-density` samples one matching draw while the Android application is running. Use a full program identity from `live-list` and clear active shader and texture overrides before sampling.
 
 ```powershell
 .\gfxrecon-cli.exe doctor gles --operation live_triangle_density

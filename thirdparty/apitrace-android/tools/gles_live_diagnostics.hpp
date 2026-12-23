@@ -2,8 +2,7 @@
 // Live shader diagnostics for the Android GLES agent.
 //
 // Selected programs are replaced, while the application runs, with a parallel program built from the
-// application's own shader objects and a built-in diagnostic view. No shader text ever arrives from
-// the host: a request names a view and selects programs by fragment-source text or by identity.
+// application's shader objects and a built-in view or an explicit custom stage override.
 //
 // Pure parts (request parsing, rule validation, identity formatting) live in gles_live_rules.hpp so
 // host-side tests can compile them without a device.
@@ -12,12 +11,16 @@
 namespace gfx::gles_live {
 constexpr const char* kControlSchema = "gles-live-diagnostics/1";
 constexpr const char* kStatusSchema = "gles-live-diagnostics-status/1";
-constexpr int kProtocolVersion = 1;
+constexpr int kProtocolVersion = 2;
 constexpr int kDensityProtocolVersion = 1;
+constexpr int kProgramInspectionProtocolVersion = 1;
+constexpr int kTextureInspectionProtocolVersion = 1;
+constexpr int kTextureReplacementProtocolVersion = 1;
+constexpr int kInventoryCoverageProtocolVersion = 1;
+constexpr unsigned kTexturePreviewEdge = 512;
 constexpr size_t kMaxDensityVertices = 24576;
 
 // Bounded device footprint.
-constexpr size_t kMaxRules = 16;
 constexpr size_t kMaxInventoryEntries = 256;
 constexpr size_t kMaxPublishedEntries = 48;
 constexpr size_t kMaxLiveReplacements = 512;

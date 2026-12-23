@@ -1,12 +1,17 @@
 #pragma once
 // Pure request parsing and validation for live shader diagnostics. Header-only so the agent and the
-// device-free host tests compile the same code. No shader text is ever accepted from the host.
+// device-free host tests compile the same code. Only explicit custom rules carry shader source.
+#include <bitset>
+#include <charconv>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+#include "gles_texture_payload.hpp"
 
 namespace gfx::gles_live::rules {
 
@@ -18,9 +23,48 @@ inline size_t ViewCount() { return sizeof(kViews) / sizeof(kViews[0]); }
 inline const char* const* AvailableViews() { return kViews; }
 inline size_t AvailableViewCount() { return ViewCount(); }
 
-// Fixed RGB diagnostic values, before any blending/tonemapping in the running app.
-inline constexpr uint32_t kProgramIdPalette[] = {0x338ced, 0xe76624, 0x00a888};
+// Vary both hue and lightness so color grading has more than hue alone to preserve.
+// The first three RGB outputs are kept for existing rule files.
+inline constexpr uint32_t kProgramIdPalette[] = {
+    0x338ced, 0xe76624, 0x00a888, 0xffdf20, 0xde3b91, 0x884ee8, 0x64e624, 0xe31a35,
+    0x1460b0, 0xf5e9c5, 0x23d9f2, 0xa8f0ac, 0x60176b, 0x6d351a, 0xb68b0e, 0xfa20dd,
+    0x1849ff, 0x365453, 0x175b22, 0x8d191f, 0x442b23, 0x54672d, 0x899fff, 0x00ed71,
+    0x5700cf, 0x006166, 0x970052, 0x49abb0, 0xff9bd7, 0xa693ca, 0xff6e54, 0xa8a8a8,
+};
 inline constexpr size_t kProgramIdColors = sizeof(kProgramIdPalette) / sizeof(kProgramIdPalette[0]);
+inline constexpr size_t kMaxRules = kProgramIdColors;
+inline constexpr size_t kMaxShaderBytes = 128 * 1024;
+inline constexpr size_t kMaxRequestBytes = 1024 * 1024;
+inline constexpr uint32_t kDefaultColor = 0xff00ff;
+inline constexpr double kDefaultStrength = 0.6;
+
+inline bool ColorView(const std::string& view) { return view == "solid" || view == "tint"; }
+
+inline bool ParseColor(const std::string& text, uint32_t& rgb) {
+    if (text.size() != 7 || text.front() != '#') return false;
+    rgb = 0;
+    for (size_t i = 1; i < text.size(); ++i) {
+        const auto c = std::tolower(static_cast<unsigned char>(text[i]));
+        if (c >= '0' && c <= '9') rgb = (rgb << 4) | uint32_t(c - '0');
+        else if (c >= 'a' && c <= 'f') rgb = (rgb << 4) | uint32_t(c - 'a' + 10);
+        else return false;
+    }
+    return true;
+}
+
+inline std::string FormatColor(uint32_t rgb) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string text = "#000000";
+    for (size_t i = 1; i < text.size(); ++i) text[i] = digits[(rgb >> ((6 - i) * 4)) & 15];
+    return text;
+}
+
+inline bool ValidShaderSource(const std::string& source) {
+    if (source.empty() || source.size() > kMaxShaderBytes) return false;
+    for (unsigned char c : source)
+        if (c < 0x20 && c != '\r' && c != '\n' && c != '\t') return false;
+    return true;
+}
 
 struct Rule {
     bool enabled = false;
@@ -32,10 +76,16 @@ struct Rule {
     std::string identity;
     // UV views only: the fragment input carrying UVs. Empty: the first vec2/vec3/vec4 "in" input.
     std::string varying;
-    // Tiling factor (uv) or gain (uv_density). Each view has its own default.
+    std::optional<uint32_t> drawFbo;
+    // UV gradient repeats or checker cells per UV unit.
     double scale = 8.0;
     bool scaleGiven = false;
+    bool autoScale = false;
+    bool inheritInputs = false;
     size_t colorSlot = 0; // one-based index in kProgramIdPalette
+    uint32_t color = kDefaultColor;
+    double strength = kDefaultStrength;
+    std::shared_ptr<const std::string> vertexSource, fragmentSource;
     // Selects every program bound while the rule is enabled.
     bool all = false;
     // Parsed `identity`: the program (and, when given, the EGL context) and the source digest.
@@ -50,7 +100,17 @@ struct Request {
     std::string errorCode;    // stable machine code
     std::string requestId;
     std::string action;
-    Rule densityTarget;
+    Rule programTarget;
+    std::string textureSampler;
+    std::optional<unsigned> textureMip;
+    bool textureFullSize = false;
+    unsigned textureLayer = 0, textureFace = 0;
+    unsigned textureObject = 0;
+    texture_payload::Layout textureLayout;
+    std::string textureDigest;
+    bool inventoryDrawn = false, inventoryUnlisted = false;
+    unsigned inventoryFrames = 0, inventoryLimit = 0;
+    std::string inventoryCursor;
     std::vector<Rule> rules;
     bool clear = false;       // apply with an empty or fully disabled rule set
 };
@@ -64,69 +124,63 @@ inline std::string Trim(const std::string& value) {
     return first == std::string::npos ? "" : value.substr(first, last - first + 1);
 }
 
+// Find a top-level property without confusing nested rule objects or quoted GLSL with properties.
+inline size_t ValueAt(const std::string& text, const std::string& key) {
+    unsigned depth = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '{' || text[i] == '[') ++depth;
+        else if (text[i] == '}' || text[i] == ']') {
+            if (!depth) return std::string::npos;
+            --depth;
+        } else if (text[i] == '"') {
+            const auto start = i++;
+            for (; i < text.size() && text[i] != '"'; ++i)
+                if (text[i] == '\\') ++i;
+            if (i >= text.size()) return std::string::npos;
+            const auto separator = text.find_first_not_of(" \t\r\n", i + 1);
+            if (depth == 1 && separator != std::string::npos && text[separator] == ':' &&
+                i - start == key.size() + 1 && text.compare(start + 1, key.size(), key) == 0)
+                return text.find_first_not_of(" \t\r\n", separator + 1);
+        }
+    }
+    return std::string::npos;
+}
+
 // Reads the raw token of `key` at the top level of an object: a string (unescaped), or a number/bool/null
 // token. Returns false when the key is absent.
-inline bool Field(const std::string& text, const std::string& key, std::string& out) {
-    const auto quoted = '"' + key + '"';
-    auto at = text.find(quoted);
-    while (at != std::string::npos) {
-        // Skip a key that appears inside a string value: a match must be preceded by '{' or ','.
-        auto before = at;
-        while (before > 0 && (text[before - 1] == ' ' || text[before - 1] == '\t' || text[before - 1] == '\n' || text[before - 1] == '\r')) --before;
-        if (before > 0 && (text[before - 1] == '{' || text[before - 1] == ',')) {
-            const auto colon = text.find(':', at + quoted.size());
-            if (colon == std::string::npos) return false;
-            auto value = colon + 1;
-            while (value < text.size() && (text[value] == ' ' || text[value] == '\t' || text[value] == '\n' || text[value] == '\r')) ++value;
-            if (value >= text.size()) return false;
-            if (text[value] == '"') {
-                std::string result; ++value;
-                for (; value < text.size(); ++value) {
-                    if (text[value] == '"') { out = result; return true; }
-                    if (text[value] == '\\' && value + 1 < text.size()) {
-                        const char next = text[++value];
-                        if (next == 'n') result += '\n'; else if (next == 't') result += '\t';
-                        else if (next == 'r') result += '\r'; else if (next == 'b') result += '\b';
-                        else if (next == 'f') result += '\f';
-                        else if (next == 'u' && value + 4 < text.size()) {
-                            // Only code points below 0x80 are needed here; anything else becomes '?'.
-                            const auto code = std::strtoul(text.substr(value + 1, 4).c_str(), nullptr, 16);
-                            result += code < 0x80 ? char(code) : '?';
-                            value += 4;
-                        } else result += next;
-                        continue;
-                    }
-                    result += text[value];
-                }
-                return false; // unterminated string
+inline bool Field(const std::string& text, const std::string& key, std::string& out, bool* quoted = nullptr) {
+    auto value = ValueAt(text, key);
+    if (value == std::string::npos) return false;
+    if (quoted) *quoted = text[value] == '"';
+    if (text[value] == '"') {
+        std::string result; ++value;
+        for (; value < text.size(); ++value) {
+            if (text[value] == '"') { out = result; return true; }
+            if (text[value] == '\\' && value + 1 < text.size()) {
+                const char next = text[++value];
+                if (next == 'n') result += '\n'; else if (next == 't') result += '\t';
+                else if (next == 'r') result += '\r'; else if (next == 'b') result += '\b';
+                else if (next == 'f') result += '\f';
+                else if (next == 'u' && value + 4 < text.size()) {
+                    // Only code points below 0x80 are needed here; anything else becomes '?'.
+                    const auto code = std::strtoul(text.substr(value + 1, 4).c_str(), nullptr, 16);
+                    result += code < 0x80 ? char(code) : '?';
+                    value += 4;
+                } else result += next;
+                continue;
             }
-            const auto end = text.find_first_of(",}\n\r ", value);
-            out = Trim(text.substr(value, end == std::string::npos ? std::string::npos : end - value));
-            return true;
+            result += text[value];
         }
-        at = text.find(quoted, at + quoted.size());
+        return false; // unterminated string
     }
-    return false;
+    const auto end = text.find_first_of(",}\n\r ", value);
+    out = Trim(text.substr(value, end == std::string::npos ? std::string::npos : end - value));
+    return true;
 }
 
 // The raw text of the array or object value of `key` (balanced, strings respected).
 inline bool Container(const std::string& text, const std::string& key, std::string& out) {
-    std::string token;
-    if (!Field(text, key, token)) return false;
-    const auto colon = [&] {
-        const auto quoted = '"' + key + '"';
-        auto at = text.find(quoted);
-        while (at != std::string::npos) {
-            auto before = at;
-            while (before > 0 && (text[before - 1] == ' ' || text[before - 1] == '\t' || text[before - 1] == '\n' || text[before - 1] == '\r')) --before;
-            if (before > 0 && (text[before - 1] == '{' || text[before - 1] == ',')) return text.find(':', at + quoted.size());
-            at = text.find(quoted, at + quoted.size());
-        }
-        return std::string::npos;
-    }();
-    if (colon == std::string::npos) return false;
-    auto at = colon + 1;
-    while (at < text.size() && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r')) ++at;
+    const auto at = ValueAt(text, key);
     if (at >= text.size() || (text[at] != '[' && text[at] != '{')) return false;
     const char open = text[at], close = open == '[' ? ']' : '}';
     int depth = 0; bool inString = false;
@@ -178,17 +232,18 @@ inline bool Elements(const std::string& array, std::vector<std::string>& result)
     return false;
 }
 
-// Keys that would carry shader text. The first version supports built-in views only.
-inline bool CarriesShaderSource(const std::string& object) {
+// Shader source fields are reserved to the explicit custom rule.
+inline bool CarriesShaderSource(const std::string& object, bool custom = false) {
     static const char* const keys[] = {"source", "glsl", "shader", "shader_source", "fragment_source", "vertex_source", "fragment", "vertex", "code", "text"};
     for (const char* key : keys) {
-        std::string value;
-        if (Field(object, key, value) && !value.empty() && value != "false" && value != "null") return true;
+        if (custom && (std::string(key) == "vertex_source" || std::string(key) == "fragment_source")) continue;
+        if (ValueAt(object, key) != std::string::npos) return true;
     }
     return false;
 }
 
 inline bool KnownView(const std::string& view) {
+    if (view == "custom") return true;
     const auto names = ViewNames();
     for (size_t i = 0; i < ViewCount(); ++i)
         if (view == names[i]) return true;
@@ -242,7 +297,8 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
         request.error = "unsupported schema '" + schema + "'; this agent implements " + controlSchema;
         return request;
     }
-    if (!Field(text, "protocol_version", version) || std::atoi(version.c_str()) != protocolVersion) {
+    bool quotedVersion = false;
+    if (!Field(text, "protocol_version", version, &quotedVersion) || quotedVersion || version != std::to_string(protocolVersion)) {
         request.errorCode = "unsupported_protocol_version";
         request.error = "unsupported protocol_version '" + version + "'; this agent implements " + std::to_string(protocolVersion);
         return request;
@@ -261,14 +317,99 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             return request;
         }
     if (request.action == "clear") { request.clear = true; request.valid = true; return request; }
-    if (request.action == "density") {
-        auto& target = request.densityTarget;
+    if (request.action == "texture-clear") { request.valid = true; return request; }
+    if (request.action == "list") {
+        const auto flag = [&](const char* key, bool& target) {
+            if (ValueAt(text, key) == std::string::npos) return true;
+            std::string value;
+            bool quoted = false;
+            target = Field(text, key, value, &quoted) && !quoted && value == "true";
+            return target;
+        };
+        const auto number = [&](const char* key, unsigned& target, unsigned limit) {
+            if (ValueAt(text, key) == std::string::npos) return true;
+            std::string value;
+            bool quoted = false;
+            if (!Field(text, key, value, &quoted) || quoted || value.empty()) return false;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, target);
+            return parsed.ec == std::errc{} && parsed.ptr == end && target && target <= limit;
+        };
+        bool quoted = false;
+        const bool cursor = ValueAt(text, "inventory_cursor") != std::string::npos;
+        if (!flag("inventory_drawn", request.inventoryDrawn) || !flag("inventory_unlisted", request.inventoryUnlisted) ||
+            !number("inventory_frames", request.inventoryFrames, 1000000) ||
+            !number("inventory_limit", request.inventoryLimit, 512) ||
+            (cursor && (!Field(text, "inventory_cursor", request.inventoryCursor, &quoted) || !quoted ||
+                        request.inventoryCursor.empty() || request.inventoryCursor.size() > 96 || request.inventoryDrawn ||
+                        request.inventoryUnlisted || request.inventoryFrames || request.inventoryLimit))) {
+            request.errorCode = "invalid_request";
+            request.error = "Invalid inventory filters, page size or cursor";
+            return request;
+        }
+    }
+    if (request.action == "density" || request.action == "inspect" || request.action == "texture-apply") {
+        auto& target = request.programTarget;
         if (!Field(text, "identity", target.identity) || CarriesShaderSource(text) ||
             !ParseIdentity(target.identity, target.identityContext, target.identityProgram, target.identityDigest) ||
             !target.identityContext || target.identityDigest == "0000000000000000") {
             request.errorCode = "invalid_request";
-            request.error = "live-density requires a full identity with a resolved fragment digest";
+            request.error = "live-" + request.action + " requires a full identity with a resolved fragment digest";
             return request;
+        }
+        if (request.action == "inspect") {
+            bool quoted = false;
+            const bool hasTexture = Field(text, "texture_sampler", request.textureSampler, &quoted);
+            const auto index = [&](const char* key, unsigned& value, unsigned max) {
+                if (ValueAt(text, key) == std::string::npos) return true;
+                std::string digits;
+                if (!hasTexture || !Field(text, key, digits, &quoted) || quoted || digits.empty()) return false;
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, value);
+                return parsed.ec == std::errc{} && parsed.ptr == end && value <= max;
+            };
+            unsigned mip = 0;
+            if ((ValueAt(text, "texture_sampler") != std::string::npos &&
+                 (!hasTexture || !quoted || request.textureSampler.empty() || request.textureSampler.size() > 1023)) ||
+                !index("texture_mip", mip, 31) ||
+                !index("texture_layer", request.textureLayer, 65535) ||
+                !index("texture_face", request.textureFace, 5)) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid texture sampler or subresource address";
+                return request;
+            }
+            if (ValueAt(text, "texture_mip") != std::string::npos) request.textureMip = mip;
+            if (ValueAt(text, "texture_full_size") != std::string::npos) {
+                std::string fullSize;
+                if (!hasTexture || !Field(text, "texture_full_size", fullSize, &quoted) || quoted || fullSize != "true") {
+                    request.errorCode = "invalid_request";
+                    request.error = "texture_full_size requires a texture sampler";
+                    return request;
+                }
+                request.textureFullSize = true;
+            }
+        }
+        if (request.action == "texture-apply") {
+            const auto field = [&](const char* name, unsigned& value) {
+                std::string digits;
+                bool quoted = false;
+                if (!Field(text, name, digits, &quoted) || quoted || digits.empty()) return false;
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, value);
+                return parsed.ec == std::errc{} && parsed.ptr == end;
+            };
+            bool quoted = false;
+            if (!Field(text, "texture_sampler", request.textureSampler, &quoted) || !quoted ||
+                request.textureSampler.empty() || request.textureSampler.size() > 1023 ||
+                !field("texture_object", request.textureObject) || !request.textureObject ||
+                !field("texture_width", request.textureLayout.width) || !field("texture_height", request.textureLayout.height) ||
+                !field("texture_astc", request.textureLayout.astc) || !request.textureLayout.Bytes() ||
+                !Field(text, "texture_sha256", request.textureDigest, &quoted) || !quoted || request.textureDigest.size() != 64 ||
+                request.textureDigest.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid texture replacement selector or payload";
+                return request;
+            }
         }
         request.valid = true;
         return request;
@@ -288,7 +429,7 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
     }
     if (CarriesShaderSource(text)) {
         request.errorCode = "shader_source_not_supported";
-        request.error = "this version supports built-in views only; shader source text is not accepted";
+        request.error = "shader source belongs inside an explicit custom rule";
         return request;
     }
     std::vector<std::string> elements;
@@ -297,21 +438,16 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
         request.error = "rules must be a well-formed array of objects";
         return request;
     }
-    if (elements.size() > 16) {
+    if (elements.size() > kMaxRules) {
         request.errorCode = "invalid_rules";
-        request.error = "a rule set is limited to 16 rules";
+        request.error = "a rule set is limited to " + std::to_string(kMaxRules) + " rules";
         return request;
     }
     bool anyEnabled = false;
-    unsigned usedSlots = 0;
+    std::bitset<kProgramIdColors> usedSlots;
     for (const auto& element : elements) {
         Rule rule;
         std::string enabled, scale;
-        if (CarriesShaderSource(element)) {
-            request.errorCode = "shader_source_not_supported";
-            request.error = "this version supports built-in views only; shader source text is not accepted";
-            return request;
-        }
         Field(element, "enabled", enabled);
         rule.enabled = enabled == "true" || enabled == "1";
         std::string all;
@@ -327,9 +463,29 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             request.error = "unknown view '" + rule.view + "'";
             return request;
         }
+        const bool custom = rule.view == "custom";
+        if (CarriesShaderSource(element, custom)) {
+            request.errorCode = "shader_source_not_supported";
+            request.error = "shader source requires an explicit custom rule";
+            return request;
+        }
         Field(element, "match", rule.match);
         Field(element, "identity", rule.identity);
         Field(element, "varying", rule.varying);
+        if (ValueAt(element, "draw_fbo") != std::string::npos) {
+            std::string value;
+            bool quoted = false;
+            uint32_t framebuffer = 0;
+            const bool present = Field(element, "draw_fbo", value, &quoted);
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, framebuffer);
+            if (!present || quoted || parsed.ec != std::errc{} || parsed.ptr != end) {
+                request.errorCode = "invalid_rules";
+                request.error = "draw_fbo must be an unsigned 32-bit framebuffer name";
+                return request;
+            }
+            rule.drawFbo = framebuffer;
+        }
         if (Field(element, "scale", scale) && !scale.empty()) {
             char* end = nullptr;
             const auto value = std::strtod(scale.c_str(), &end);
@@ -340,6 +496,24 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             }
             rule.scale = value;
             rule.scaleGiven = true;
+        }
+        std::string autoScale, inheritInputs;
+        bool flagQuoted = false;
+        if (Field(element, "auto_scale", autoScale, &flagQuoted)) {
+            if (flagQuoted || autoScale != "true" || rule.view != "uv_density" || rule.scaleGiven) {
+                request.errorCode = "invalid_rules";
+                request.error = "auto_scale requires uv_density without a fixed scale";
+                return request;
+            }
+            rule.autoScale = true;
+        }
+        if (Field(element, "inherit_inputs", inheritInputs, &flagQuoted)) {
+            if (flagQuoted || (inheritInputs != "true" && inheritInputs != "false") || !custom) {
+                request.errorCode = "invalid_rules";
+                request.error = "inherit_inputs must be a boolean and requires a custom fragment stage";
+                return request;
+            }
+            rule.inheritInputs = inheritInputs == "true";
         }
         if (rule.enabled && !rule.all && rule.match.empty() && rule.identity.empty()) {
             request.errorCode = "invalid_rules";
@@ -366,27 +540,65 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             }
             rule.hasIdentity = true;
         }
-        std::string slot;
-        const bool hasSlot = Field(element, "color_slot", slot);
-        if (rule.view == "program_id") {
-            if (!rule.hasIdentity || !rule.identityContext || rule.all || !rule.match.empty() || !rule.varying.empty() ||
-                rule.scaleGiven || !hasSlot || slot.size() != 1 || slot[0] < '1' || size_t(slot[0] - '0') > kProgramIdColors) {
+        std::string color, strength, slot;
+        bool quoted = false;
+        if (Field(element, "color", color, &quoted) && (!ColorView(rule.view) || !quoted || !ParseColor(color, rule.color))) {
+            request.errorCode = "invalid_rules";
+            request.error = "color must be #RRGGBB and is only used by solid or tint";
+            return request;
+        }
+        if (Field(element, "strength", strength, &quoted)) {
+            char* end = nullptr;
+            const auto value = std::strtod(strength.c_str(), &end);
+            if (rule.view != "tint" || quoted || end == strength.c_str() || *end != 0 || !(value >= 0.0 && value <= 1.0)) {
                 request.errorCode = "invalid_rules";
-                request.error = "program_id requires one full context:program:digest identity and color_slot 1, 2, or 3";
+                request.error = "strength must be a number in [0, 1] and is only used by tint";
                 return request;
             }
-            rule.colorSlot = size_t(slot[0] - '0');
-            const unsigned bit = 1u << rule.colorSlot;
-            if (rule.enabled && (usedSlots & bit)) {
+            rule.strength = value;
+        }
+        const bool hasSlot = Field(element, "color_slot", slot, &quoted);
+        if (rule.view == "program_id") {
+            size_t parsedSlot = !quoted && slot.size() <= 2 && !slot.empty() && slot.find_first_not_of("0123456789") == std::string::npos
+                ? size_t(std::strtoul(slot.c_str(), nullptr, 10)) : 0;
+            if (!rule.hasIdentity || !rule.identityContext || rule.all || !rule.match.empty() || !rule.varying.empty() ||
+                rule.scaleGiven || !hasSlot || parsedSlot == 0 || parsedSlot > kProgramIdColors) {
+                request.errorCode = "invalid_rules";
+                request.error = "program_id requires one full context:program:digest identity and color_slot in [1, " + std::to_string(kProgramIdColors) + "]";
+                return request;
+            }
+            rule.colorSlot = parsedSlot;
+            if (rule.enabled && usedSlots.test(parsedSlot - 1)) {
                 request.errorCode = "invalid_rules";
                 request.error = "each enabled program_id rule needs a unique color_slot";
                 return request;
             }
-            if (rule.enabled) usedSlots |= bit;
+            if (rule.enabled) usedSlots.set(parsedSlot - 1);
         } else if (hasSlot) {
             request.errorCode = "invalid_rules";
             request.error = "color_slot is only used by program_id";
             return request;
+        }
+        if (custom) {
+            std::string vertex, fragment;
+            bool vertexQuoted = false, fragmentQuoted = false;
+            const bool hasVertex = Field(element, "vertex_source", vertex, &vertexQuoted);
+            const bool hasFragment = Field(element, "fragment_source", fragment, &fragmentQuoted);
+            if (!inheritInputs.empty() && !hasFragment) {
+                request.errorCode = "invalid_rules";
+                request.error = "inherit_inputs requires a custom fragment stage";
+                return request;
+            }
+            if (!rule.identityContext || rule.identityDigest == "0000000000000000" || rule.all || !rule.match.empty() ||
+                !rule.varying.empty() || rule.scaleGiven || hasVertex == hasFragment ||
+                (hasVertex && (!vertexQuoted || !ValidShaderSource(vertex))) ||
+                (hasFragment && (!fragmentQuoted || !ValidShaderSource(fragment)))) {
+                request.errorCode = "invalid_rules";
+                request.error = "custom requires a full program identity and one vertex or fragment source of at most 128 KiB";
+                return request;
+            }
+            if (hasVertex) rule.vertexSource = std::make_shared<const std::string>(std::move(vertex));
+            else rule.fragmentSource = std::make_shared<const std::string>(std::move(fragment));
         }
         anyEnabled = anyEnabled || rule.enabled;
         request.rules.push_back(rule);

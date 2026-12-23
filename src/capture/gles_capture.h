@@ -6,6 +6,7 @@
 #include "core/gles_capability.h"
 #include "platform/adb.h"
 #include <functional>
+#include <optional>
 
 namespace gfx {
 constexpr int kGlesJournalSchema = 3;
@@ -78,11 +79,10 @@ struct GlesValidatorResult {
     std::string output;
 };
 // ---- Live shader diagnostics ---------------------------------------------------------------------------
-// The host never sends shader text: a rule names a built-in view and selects programs by fragment
-// source text or by program identity. The agent's answer is the diagnostics status record.
+// Built-in views take numeric parameters. Explicit custom rules can carry a single shader stage.
 constexpr const char* kGlesLiveControlSchema = "gles-live-diagnostics/1";
 constexpr const char* kGlesLiveStatusSchema = "gles-live-diagnostics-status/1";
-constexpr int kGlesLiveProtocol = 1;
+constexpr int kGlesLiveProtocol = 2;
 constexpr uint64_t kGlesLiveRuleFileBytes = 256 * 1024;
 struct GlesLiveRule {
     bool enabled = true;
@@ -91,15 +91,29 @@ struct GlesLiveRule {
     bool all = false;        // selects every program bound while the rule is enabled
     std::string identity;    // "<context>:<program>:<digest>" or "<program>:<digest>"
     std::string varying;     // UV views: the fragment input carrying UVs (default: first UV-like input)
+    std::optional<uint32_t> drawFbo;
     double scale = 0;        // view parameter; 0: the view's default
-    int colorSlot = 0;       // program_id only: a unique palette slot in [1, 3]
+    bool inheritInputs = false;
+    int colorSlot = 0;       // program_id only: a unique one-based palette slot
+    std::string color;       // solid/tint only: #RRGGBB
+    std::optional<double> strength;
+    std::string vertexSource, fragmentSource;
 };
 struct GlesLiveDiagnosticsOptions {
     std::filesystem::path session;   // job directory or device-journal.json
     std::string requestId;           // optional; generated when empty
     std::vector<GlesLiveRule> rules; // apply only
     std::string label;               // screenshot only
-    std::string identity;            // density only
+    std::string identity;            // density and program inspection
+    std::string textureSampler;      // program inspection preview
+    std::filesystem::path textureFile; // texture replacement
+    unsigned textureObject = 0;
+    std::optional<unsigned> textureMip;
+    bool textureFullSize = false;
+    bool inventoryDrawn = false, inventoryUnlisted = false;
+    unsigned inventoryFrames = 0, inventoryLimit = 0;
+    std::string inventoryCursor;
+    unsigned textureLayer = 0, textureFace = 0;
     unsigned tileSize = 16;
     std::chrono::seconds timeout{30}, ackTimeout{15};
     std::chrono::milliseconds deviceLossGrace{10000};
@@ -111,6 +125,7 @@ struct GlesLiveDiagnosticsResult {
     std::filesystem::path screenshot; // screenshot only
     std::filesystem::path record;     // screenshot only: the rule set, counters and time beside the image
     Json density;                     // density only: summary and artifact paths
+    Json program;                     // inspect only: interface and source paths
 };
 // Pure, device-free helpers used by the CLI, the GUI and the tests.
 std::vector<std::string> GlesLiveViews();
@@ -122,7 +137,7 @@ Json GlesLiveRulesJson(const std::vector<GlesLiveRule>& rules);
 Json GlesLiveRequestJson(const std::string& requestId, const std::string& action, const std::vector<GlesLiveRule>& rules);
 // The protocol version an agent manifest declares (0 when the agent has no live diagnostics).
 int GlesLiveAgentProtocol(const Json& capability);
-// One finite live diagnostics action on an open session: list, apply, clear, status, screenshot or density.
+// One finite live diagnostics action on an open session.
 // Each checks the session, the device, the application and the agent's protocol before writing anything.
 GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
                                               const std::string& action);

@@ -13,8 +13,11 @@
 // try-locked g_buildMutex; when it is held the original program is bound for that call.
 #include "gles_live_diagnostics.hpp"
 #include "gles_live_rules.hpp"
+#include "gles_hook_profile.hpp"
+#include "gles_shader_interface.hpp"
 #include "gles_agent.hpp"
 #include "glproc.hpp"
+#include "sha256.h"
 
 #include <android/log.h>
 
@@ -34,6 +37,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -50,14 +54,41 @@ enum State { kUnknown = 0, kNoMatch = 1, kReplaced = 2, kFailed = 3, kSkipped = 
 constexpr const char* kStatusFile = "diag-status.json";
 constexpr const char* kControlFile = "diag-control.json";
 constexpr const char* kDensityFile = "diag-density.bin";
-constexpr uint64_t kMaxInventorySourceReads = 4096;
+constexpr const char* kVertexFile = "diag-program.vert";
+constexpr const char* kFragmentFile = "diag-program.frag";
+constexpr const char* kTextureFile = "diag-texture.rgba";
 constexpr uint64_t kMaxRuleSourceReads = 4096;
 constexpr auto kInventorySampleTime = std::chrono::milliseconds(1500);
+constexpr int kUvTargetCellPixels = 16;
+
+using Key = std::pair<uintptr_t, GLuint>;
+
+struct CoverageSource {
+    size_t bytes = 0;
+    uint64_t digest = 0;
+    bool failed = false;
+    std::string preview;
+};
+
+// Coverage survives replacement-cache eviction. One row is created only after an actual draw.
+struct DrawCoverage {
+    Key key;
+    std::shared_ptr<std::atomic<uint64_t>> binds, draws, sample;
+    std::atomic<uint64_t> lastDrawFrame{0};
+    std::shared_ptr<const CoverageSource> source; // guarded by g_mutex
+    bool evicted = false, retired = false;
+};
+
+struct UniformCopy {
+    GLenum type;
+    GLint arraySize, count, from, to;
+};
 
 struct Entry {
     std::shared_ptr<std::atomic<uint64_t>> binds = std::make_shared<std::atomic<uint64_t>>(0);
     std::shared_ptr<std::atomic<uint64_t>> draws = std::make_shared<std::atomic<uint64_t>>(0);
     std::shared_ptr<std::atomic<uint64_t>> sample = std::make_shared<std::atomic<uint64_t>>(0);
+    std::atomic<DrawCoverage*> coverage{nullptr};
     uintptr_t context = 0;
     GLuint program = 0;
     uint64_t generation = 0;            // rule generation this entry was decided for
@@ -67,16 +98,19 @@ struct Entry {
     int rule = -1;
     std::string view;                   // view of the built replacement
     std::string failure;                // driver message, for a failed build
+    std::string varyingMismatches;      // JSON array attached to a custom link failure
     size_t sourceBytes = 0;
     uint64_t sourceDigest = 0;
     std::atomic<bool> sourceRead{false}, sourceFailed{false};
     std::string preview;
     std::atomic<uint64_t> lastBind{0};  // bind sequence number, for eviction
     std::vector<GLint> locations;       // original location -> replacement location (-1: drop)
+    std::vector<UniformCopy> drawUniforms;
+    std::vector<std::pair<GLuint, GLuint>> drawBlocks;
+    std::atomic<uint64_t> scopedDraws{0};
+    bool es3 = false;
     bool directUniformWrites = false;  // glProgramUniform* is core in GLES 3.1+
 };
-
-using Key = std::pair<uintptr_t, GLuint>;
 
 // A fresh entry carrying the inventory facts of `from` (its counters are shared, so the counts
 // survive a rebuild). The atomics make Entry non-copyable, hence the explicit function.
@@ -85,6 +119,7 @@ std::shared_ptr<Entry> CloneFor(const Entry& from) {
     entry->binds = from.binds;
     entry->draws = from.draws;
     entry->sample = from.sample;
+    entry->coverage.store(from.coverage.load());
     entry->context = from.context;
     entry->program = from.program;
     entry->generation = from.generation;
@@ -94,6 +129,7 @@ std::shared_ptr<Entry> CloneFor(const Entry& from) {
     entry->rule = from.rule;
     entry->view = from.view;
     entry->failure = from.failure;
+    entry->varyingMismatches = from.varyingMismatches;
     entry->sourceBytes = from.sourceBytes;
     entry->sourceDigest = from.sourceDigest;
     entry->sourceRead.store(from.sourceRead.load());
@@ -106,25 +142,68 @@ std::shared_ptr<Entry> CloneFor(const Entry& from) {
 std::mutex g_mutex;       // rules, entry map, pending deletes. Never held across a GL call.
 std::mutex g_buildMutex;  // one replacement build at a time; only ever try-locked.
 std::map<Key, std::shared_ptr<Entry>> g_entries;
+using DrawKey = std::pair<Key, std::optional<GLuint>>;
+std::map<DrawKey, std::shared_ptr<Entry>> g_drawEntries;
+std::vector<GLuint> g_drawScopes;
+bool g_drawFallback = false;
+std::atomic<bool> g_drawScoped{false};
+std::map<Key, DrawCoverage*> g_boundCoverage;
+std::vector<std::unique_ptr<DrawCoverage>> g_drawCoverage;
+std::atomic<uint64_t> g_presentedFrames{0};
 std::vector<rules::Rule> g_rules;
 std::vector<std::pair<uintptr_t, GLuint>> g_pendingDeletes;
 std::string g_directory;
 std::string g_handledRequest;
 std::string g_lastFailure;
-struct PendingStatus { std::string id, action; std::chrono::steady_clock::time_point due; };
+struct PendingStatus {
+    std::string id, action;
+    std::chrono::steady_clock::time_point due;
+    bool drawn = false, unlisted = false;
+    unsigned frames = 0, limit = 0;
+};
 PendingStatus g_pendingStatus;
-struct DensitySample {
+struct ProgramSample {
     std::string id;
     rules::Rule target;
     std::chrono::steady_clock::time_point deadline;
     std::atomic<bool> started{false}, done{false};
+    std::string error;
+};
+struct DensitySample : ProgramSample {
     std::array<GLint, 4> viewport{};
     std::vector<float> positions;
-    std::string error;
     bool indexed = false;
+};
+struct InspectionSample : ProgramSample {
+    std::string vertex, fragment, interface;
+    std::string textureSampler, textureError, pixels;
+    std::optional<unsigned> textureMip;
+    unsigned textureLayer = 0, textureFace = 0;
+    bool textureFullSize = false, textureSrgb = false;
+    unsigned textureWidth = 0, textureHeight = 0;
+    double textureMilliseconds = 0;
 };
 std::shared_ptr<DensitySample> g_density;
 std::atomic<bool> g_densityArmed{false};
+std::shared_ptr<InspectionSample> g_inspection;
+std::atomic<bool> g_inspectionArmed{false};
+struct TextureOverride {
+    std::string id, uniform, digest, pixels, error;
+    rules::Rule target;
+    texture_payload::Layout layout;
+    unsigned original = 0;
+    GLuint replacement = 0;
+    GLint originalLocation = -1, unitLimit = 0;
+    GLint level = 0;
+    GLenum format = 0;
+    std::chrono::steady_clock::time_point deadline;
+    std::atomic<uint64_t> draws{0};
+    bool done = false;
+};
+std::mutex g_textureMutex;
+std::shared_ptr<TextureOverride> g_pendingTexture, g_activeTexture;
+std::vector<std::pair<uintptr_t, GLuint>> g_textureDeletes;
+std::atomic<bool> g_textureWork{false};
 bool g_installed = false;
 bool g_drawsIntercepted = false;
 unsigned g_uniformHooks = 0; // uniform entry points whose wrapper is installed
@@ -182,6 +261,10 @@ LIVE_REAL(UniformBlockBinding, _glUniformBlockBinding);
 LIVE_REAL(DrawArrays, _glDrawArrays); LIVE_REAL(DrawElements, _glDrawElements);
 LIVE_REAL(DrawRangeElements, _glDrawRangeElements); LIVE_REAL(DrawArraysInstanced, _glDrawArraysInstanced);
 LIVE_REAL(DrawElementsInstanced, _glDrawElementsInstanced);
+LIVE_REAL(DeleteTextures, _glDeleteTextures);
+LIVE_REAL(SwapBuffers, _eglSwapBuffers);
+LIVE_REAL(SwapBuffersWithDamageKHR, _eglSwapBuffersWithDamageKHR);
+LIVE_REAL(SwapBuffersWithDamageEXT, _eglSwapBuffersWithDamageEXT);
 #undef LIVE_REAL
 
 bool Ready() {
@@ -204,6 +287,16 @@ std::string Hex16(uint64_t value) {
     char text[17];
     snprintf(text, sizeof text, "%016llx", (unsigned long long)value);
     return text;
+}
+std::string ShaderDigest(const std::string& source) {
+    gles_sha256_ctx ctx;
+    uint8_t digest[32];
+    gles_sha256_init(&ctx);
+    gles_sha256_update(&ctx, source.data(), source.size());
+    gles_sha256_final(&ctx, digest);
+    char hex[65];
+    for (size_t i = 0; i < sizeof digest; ++i) snprintf(hex + i * 2, 3, "%02x", unsigned(digest[i]));
+    return hex;
 }
 bool WordChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
 bool ContainsIdentifier(const std::string& source, const std::string& name) {
@@ -315,7 +408,8 @@ std::vector<Declaration> Declarations(const std::string& source, const char* qua
 }
 int TypeSize(const std::string& type) { return type == "float" ? 1 : type == "vec2" ? 2 : type == "vec3" ? 3 : 4; }
 
-bool UvVarying(const std::string& source, const std::string& requested, std::string& name, std::string& type, std::string& error) {
+bool UvVarying(const std::string& source, const std::string& requested, bool requireNamed,
+               std::string& name, std::string& type, std::string& error) {
     auto inputs = Declarations(source, "in");
     if (inputs.empty()) inputs = Declarations(source, "varying");
     if (!requested.empty()) {
@@ -328,27 +422,44 @@ bool UvVarying(const std::string& source, const std::string& requested, std::str
         error = "the fragment shader has no input named " + requested;
         return false;
     }
-    // Default: the first vector input whose name mentions a UV/texcoord semantic, else the first vector input.
-    const Declaration* first = nullptr;
+    // Prefer UV0/TEXCOORD0 even when a shader declares another UV set first.
+    const Declaration* selected = nullptr;
+    int best = requireNamed ? 2 : 3;
     for (const auto& input : inputs) {
         if (TypeSize(input.type) < 2) continue;
-        if (!first) first = &input;
         std::string lower = input.name;
         for (char& c : lower) c = char(std::tolower((unsigned char)c));
-        if (lower.find("uv") != std::string::npos || lower.find("texcoord") != std::string::npos) {
-            name = input.name; type = input.type;
-            return true;
+        lower.erase(std::remove(lower.begin(), lower.end(), '_'), lower.end());
+        int rank = 2;
+        for (const std::string semantic : {"uv", "texcoord"}) {
+            const auto position = lower.find(semantic);
+            if (position == std::string::npos) continue;
+            rank = std::min(rank, 1);
+            const auto index = position + semantic.size();
+            if (index < lower.size() && lower[index] == '0' &&
+                (index + 1 == lower.size() || !std::isdigit(static_cast<unsigned char>(lower[index + 1])))) rank = 0;
+        }
+        if (rank < best) {
+            selected = &input;
+            best = rank;
         }
     }
-    if (first) { name = first->name; type = first->type; return true; }
-    error = "the fragment shader has no vector input to read UVs from";
+    if (selected) { name = selected->name; type = selected->type; return true; }
+    error = requireNamed ? "no named UV input; supply --varying with the UV fragment input" :
+                           "the fragment shader has no vector input to read UVs from";
     return false;
 }
 
 std::string Number(double value) {
-    char text[64];
-    snprintf(text, sizeof text, "%.6f", value);
-    return text;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(9) << value;
+    return out.str();
+}
+
+std::string ShaderRgb(uint32_t color) {
+    return "vec3(" + Number(((color >> 16) & 255) / 255.0) + ", " + Number(((color >> 8) & 255) / 255.0) +
+        ", " + Number((color & 255) / 255.0) + ")";
 }
 
 // Writes a vec3 RGB expression to a colour output of any supported shape. An output that carries
@@ -380,28 +491,38 @@ ViewCode FragmentView(const std::string& source, const rules::Rule& rule) {
     std::string body;
     if (rule.view == "program_id") {
         if (out.type != "vec4" && out.type != "vec3") { code.error = "program_id requires an RGB or RGBA output"; return code; }
-        const auto rgb = rules::kProgramIdPalette[rule.colorSlot - 1];
-        body = Assign(out, "vec3(" + Number((rgb >> 16) / 255.0) + ", " + Number(((rgb >> 8) & 255) / 255.0) +
-                      ", " + Number((rgb & 255) / 255.0) + ")");
+        body = Assign(out, ShaderRgb(rules::kProgramIdPalette[rule.colorSlot - 1]));
     } else if (rule.view == "solid") {
-        body = Assign(out, "vec3(1.0, 0.0, 1.0)");
+        body = Assign(out, ShaderRgb(rule.color));
     } else if (rule.view == "tint") {
-        if (out.type == "float") body = out.name + " = mix(" + out.name + ", 1.0, 0.6);\n";
-        else if (out.type == "vec2") body = out.name + " = mix(" + out.name + ", vec2(1.0, 0.0), 0.6);\n";
-        else body = out.name + ".rgb = mix(" + out.name + ".rgb, vec3(1.0, 0.0, 1.0), 0.6);\n";
+        const auto target = out.type == "vec4" ? out.name + ".rgb" : out.name;
+        auto color = ShaderRgb(rule.color);
+        if (out.type == "float") color += ".x";
+        if (out.type == "vec2") color += ".xy";
+        body = target + " = mix(" + target + ", " + color + ", " + Number(rule.strength) + ");\n";
     } else if (rule.view == "uv" || rule.view == "uv_density") {
         std::string name, type, error;
-        if (!UvVarying(source, rule.varying, name, type, error)) { code.error = error; return code; }
+        if (!UvVarying(source, rule.varying, rule.view == "uv_density", name, type, error)) { code.error = error; return code; }
         const std::string xy = type == "vec2" ? name : name + ".xy";
+        const std::string cells = "(" + xy + " * " + Number(rule.scale) + ")";
+        shader_interface::Tokens tokens(source);
+        tokens.Next();
         if (rule.view == "uv") {
-            const double scale = rule.scaleGiven ? rule.scale : 8.0;
-            body = Assign(out, "vec3(fract(" + xy + " * " + Number(scale) + "), 0.0)");
+            body = Assign(out, "vec3(fract(" + cells + "), 0.0)");
+        } else if (rule.autoScale && tokens.version >= 300) {
+            // Use a common scale on both axes so the checker still shows UV stretching.
+            body = "highp vec2 gfx_live_uv = " + xy + ";\n"
+                   "highp vec2 gfx_live_width = fwidth(gfx_live_uv);\n"
+                   "highp float gfx_live_rate = max(gfx_live_width.x, gfx_live_width.y);\n"
+                   "highp float gfx_live_scale = exp2(clamp(floor(-log2(" +
+                   Number(kUvTargetCellPixels) + " * max(gfx_live_rate, 1e-12))), -16.0, 16.0));\n"
+                   "highp vec2 gfx_live_cell = floor(gfx_live_uv * gfx_live_scale);\n"
+                   "highp float gfx_live_parity = mod(gfx_live_cell.x + gfx_live_cell.y, 2.0);\n";
+            body += Assign(out, "gfx_live_rate < 1e-9 ? vec3(0.9, 0.57, 0.16) : vec3(mix(0.52, 0.82, gfx_live_parity))");
         } else {
-            // UV area covered by one screen pixel; red is fast UV change, not primitive density.
-            const double gain = rule.scaleGiven ? rule.scale : 400.0;
-            const std::string measure = "sqrt(abs(dFdx(" + xy + ").x * dFdy(" + xy + ").y - dFdx(" + xy + ").y * dFdy(" + xy + ").x))";
-            const std::string d = "clamp(" + measure + " * " + Number(gain) + ", 0.0, 1.0)";
-            body = Assign(out, "vec3(" + d + ", 1.0 - " + d + ", 0.0)");
+            // Tile the original interpolated coordinates, including across negative UVs.
+            const std::string parity = "mod(floor(" + cells + ".x) + floor(" + cells + ".y), 2.0)";
+            body = Assign(out, "vec3(mix(0.52, 0.82, " + parity + "))");
         }
     } else {
         code.error = "view " + rule.view + " is not a fragment-stage view";
@@ -412,6 +533,99 @@ ViewCode FragmentView(const std::string& source, const rules::Rule& rule) {
     code.source += "\nvoid main()\n{\n\tgfx_live_orig_main();\n\t" + body + "}\n";
     code.ok = true;
     return code;
+}
+
+ViewCode InheritFragmentInputs(const std::string& original, const std::string& replacement) {
+    ViewCode code;
+    const auto inputs = shader_interface::Parse(original, "in", true);
+    if (inputs.conditionalDeclarations) {
+        code.error = "inherit_inputs cannot resolve conditional input or precision declarations; supply the resolved declarations explicitly";
+        return code;
+    }
+    if (!shader_interface::Parse(replacement, "in").varyings.empty()) {
+        code.error = "omit fragment input declarations when using inherit_inputs";
+        return code;
+    }
+    shader_interface::Tokens prologue(replacement);
+    const auto first = prologue.Next();
+    if (first.empty() || prologue.conditionalDepth) {
+        code.error = "inherit_inputs needs an unconditional first declaration after the shader preamble";
+        return code;
+    }
+    const size_t insertion = first.data() - replacement.data();
+    code.source = replacement;
+    code.source.insert(insertion, "\n" + inputs.inputDeclarations);
+    code.ok = true;
+    return code;
+}
+
+std::string VaryingMismatches(const std::string& companion, const std::string& original,
+                             const std::string& replacement, bool vertexOverride) {
+    using shader_interface::Varying;
+    const auto expected = shader_interface::Parse(original, vertexOverride ? "out" : "in");
+    const auto other = shader_interface::Parse(companion, vertexOverride ? "in" : "out");
+    const auto supplied = shader_interface::Parse(replacement, vertexOverride ? "out" : "in");
+    const auto find = [](const auto& varyings, const Varying& target) {
+        const auto byLocation = std::find_if(varyings.begin(), varyings.end(), [&](const Varying& item) {
+            return !item.conditional && item.location && item.location == target.location;
+        });
+        if (byLocation != varyings.end()) return byLocation;
+        return std::find_if(varyings.begin(), varyings.end(), [&](const Varying& item) {
+            return !item.conditional && item.name == target.name;
+        });
+    };
+    const auto quote = [](std::string_view word) {
+        return "\"" + gles_agent::JsonEscape(std::string(word.substr(0, 256))) + "\"";
+    };
+    const auto number = [](const std::optional<int>& value) { return value ? std::to_string(*value) : "null"; };
+    std::ostringstream out;
+    size_t count = 0;
+    const auto compare = [&](const Varying& item, const Varying* peer) {
+        if (item.conditional || count >= 64) return;
+        const auto actual = find(supplied.varyings, item);
+        std::vector<const char*> reasons;
+        if (actual == supplied.varyings.end()) reasons.push_back("missing");
+        else {
+            if (actual->type != item.type || actual->block != item.block) reasons.push_back("type");
+            if (actual->blockMembers != item.blockMembers) reasons.push_back("block_members");
+            if (actual->dimensions != item.dimensions) reasons.push_back("array_size");
+            if (actual->location != item.location && actual->location && item.location) reasons.push_back("location");
+            if (actual->interpolation != item.interpolation) reasons.push_back("interpolation");
+            if (actual->centroid != item.centroid) reasons.push_back("centroid");
+            if (actual->sample != item.sample) reasons.push_back("sample");
+            if (!actual->precision.empty() && !item.precision.empty() && actual->precision != item.precision)
+                reasons.push_back("precision");
+        }
+        if (reasons.empty()) return;
+        out << (count++ ? "," : "[") << "{\"name\":" << quote(item.name)
+            << ",\"expected_type\":" << quote(item.type) << ",\"expected_array_size\":" << number(item.arraySize)
+            << ",\"expected_location\":" << number(item.location ? item.location : (peer ? peer->location : std::nullopt))
+            << ",\"actual_type\":" << (actual != supplied.varyings.end() ? quote(actual->type) : "null")
+            << ",\"actual_array_size\":" << (actual != supplied.varyings.end() ? number(actual->arraySize) : "null")
+            << ",\"actual_location\":" << (actual != supplied.varyings.end() ? number(actual->location) : "null")
+            << ",\"differences\":[";
+        for (size_t i = 0; i < reasons.size(); ++i) out << (i ? "," : "") << quote(reasons[i]);
+        out << "]}";
+    };
+    for (const auto& item : expected.varyings) {
+        const auto peer = find(other.varyings, item);
+        compare(item, peer != other.varyings.end() ? &*peer : nullptr);
+    }
+    for (const auto& item : other.varyings) {
+        if (find(expected.varyings, item) == expected.varyings.end()) compare(item, nullptr);
+    }
+    if (!vertexOverride && !companion.empty()) {
+        for (const auto& item : supplied.varyings) {
+            if (item.conditional || count >= 64 || find(expected.varyings, item) != expected.varyings.end() ||
+                find(other.varyings, item) != other.varyings.end()) continue;
+            out << (count++ ? "," : "[") << "{\"name\":" << quote(item.name)
+                << ",\"expected_type\":null,\"expected_location\":null,\"expected_array_size\":null"
+                << ",\"actual_type\":" << quote(item.type) << ",\"actual_location\":" << number(item.location)
+                << ",\"actual_array_size\":" << number(item.arraySize) << ",\"differences\":[\"no_vertex_output\"]}";
+        }
+    }
+    if (count) out << ']';
+    return out.str();
 }
 
 // --- Uniforms -----------------------------------------------------------------------------------------------
@@ -425,6 +639,38 @@ bool SamplerType(GLenum type) {
         return true;
     default: return false;
     }
+}
+
+const char* GlslType(GLenum type) {
+#define GLSL_TYPE(token, name) case token: return #name
+    switch (type) {
+    GLSL_TYPE(GL_FLOAT, float); GLSL_TYPE(GL_FLOAT_VEC2, vec2); GLSL_TYPE(GL_FLOAT_VEC3, vec3); GLSL_TYPE(GL_FLOAT_VEC4, vec4);
+    GLSL_TYPE(GL_FLOAT_MAT2, mat2); GLSL_TYPE(GL_FLOAT_MAT3, mat3); GLSL_TYPE(GL_FLOAT_MAT4, mat4);
+    GLSL_TYPE(GL_FLOAT_MAT2x3, mat2x3); GLSL_TYPE(GL_FLOAT_MAT2x4, mat2x4); GLSL_TYPE(GL_FLOAT_MAT3x2, mat3x2);
+    GLSL_TYPE(GL_FLOAT_MAT3x4, mat3x4); GLSL_TYPE(GL_FLOAT_MAT4x2, mat4x2); GLSL_TYPE(GL_FLOAT_MAT4x3, mat4x3);
+    GLSL_TYPE(GL_INT, int); GLSL_TYPE(GL_INT_VEC2, ivec2); GLSL_TYPE(GL_INT_VEC3, ivec3); GLSL_TYPE(GL_INT_VEC4, ivec4);
+    GLSL_TYPE(GL_UNSIGNED_INT, uint); GLSL_TYPE(GL_UNSIGNED_INT_VEC2, uvec2); GLSL_TYPE(GL_UNSIGNED_INT_VEC3, uvec3); GLSL_TYPE(GL_UNSIGNED_INT_VEC4, uvec4);
+    GLSL_TYPE(GL_BOOL, bool); GLSL_TYPE(GL_BOOL_VEC2, bvec2); GLSL_TYPE(GL_BOOL_VEC3, bvec3); GLSL_TYPE(GL_BOOL_VEC4, bvec4);
+    GLSL_TYPE(GL_SAMPLER_2D, sampler2D); GLSL_TYPE(GL_SAMPLER_3D, sampler3D); GLSL_TYPE(GL_SAMPLER_CUBE, samplerCube);
+    GLSL_TYPE(GL_SAMPLER_2D_SHADOW, sampler2DShadow); GLSL_TYPE(GL_SAMPLER_CUBE_SHADOW, samplerCubeShadow);
+    GLSL_TYPE(GL_SAMPLER_2D_ARRAY, sampler2DArray); GLSL_TYPE(GL_SAMPLER_2D_ARRAY_SHADOW, sampler2DArrayShadow);
+    GLSL_TYPE(GL_INT_SAMPLER_2D, isampler2D); GLSL_TYPE(GL_INT_SAMPLER_3D, isampler3D);
+    GLSL_TYPE(GL_INT_SAMPLER_CUBE, isamplerCube); GLSL_TYPE(GL_INT_SAMPLER_2D_ARRAY, isampler2DArray);
+    GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_2D, usampler2D); GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_3D, usampler3D);
+    GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_CUBE, usamplerCube); GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_2D_ARRAY, usampler2DArray);
+    GLSL_TYPE(GL_SAMPLER_BUFFER, samplerBuffer); GLSL_TYPE(GL_INT_SAMPLER_BUFFER, isamplerBuffer);
+    GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_BUFFER, usamplerBuffer);
+    GLSL_TYPE(GL_SAMPLER_CUBE_MAP_ARRAY, samplerCubeArray); GLSL_TYPE(GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW, samplerCubeArrayShadow);
+    GLSL_TYPE(GL_INT_SAMPLER_CUBE_MAP_ARRAY, isamplerCubeArray); GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY, usamplerCubeArray);
+    GLSL_TYPE(GL_SAMPLER_2D_MULTISAMPLE, sampler2DMS); GLSL_TYPE(GL_INT_SAMPLER_2D_MULTISAMPLE, isampler2DMS);
+    GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE, usampler2DMS);
+    GLSL_TYPE(GL_SAMPLER_2D_MULTISAMPLE_ARRAY, sampler2DMSArray);
+    GLSL_TYPE(GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY, isampler2DMSArray);
+    GLSL_TYPE(GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY, usampler2DMSArray);
+    GLSL_TYPE(0x8D66, samplerExternalOES);
+    default: return "unknown";
+    }
+#undef GLSL_TYPE
 }
 
 GLint MapLocation(const Entry& entry, GLint location);
@@ -498,11 +744,11 @@ LIVE_MATRIX(2x3) LIVE_MATRIX(2x4) LIVE_MATRIX(3x2) LIVE_MATRIX(3x4) LIVE_MATRIX(
 #undef LIVE_UNIFORM
 
 struct UniformInfo { std::string name; GLenum type; GLint size; };
-std::vector<UniformInfo> ActiveUniforms(GLuint program) {
+std::vector<UniformInfo> ActiveUniforms(GLuint program, GLint limit = 4096) {
     std::vector<UniformInfo> result;
     GLint uniforms = 0;
     real_GetProgramiv(program, GL_ACTIVE_UNIFORMS, &uniforms);
-    for (GLint i = 0; i < uniforms && i < 4096; ++i) {
+    for (GLint i = 0; i < uniforms && i < limit; ++i) {
         GLint size = 0; GLenum type = 0; GLsizei nameLength = 0; char name[1024] = {};
         real_GetActiveUniform(program, i, sizeof name, &nameLength, &size, &type, name);
         if (nameLength <= 0 || nameLength >= GLsizei(sizeof name) || size <= 0) continue; // truncated or invalid
@@ -510,12 +756,17 @@ std::vector<UniformInfo> ActiveUniforms(GLuint program) {
     }
     return result;
 }
-// Element names of an active uniform: "foo" or "foo[0]" -> {foo[0]} for scalars, foo[0..size-1] for arrays.
+// Reflection normally names an array's first element with [0]. For members
+// of aggregate uniforms the subscript may appear before a field name.
 std::vector<std::string> ElementNames(const UniformInfo& info) {
+    if (info.size == 1) return {info.name};
+    const auto index = info.name.rfind("[0]");
+    const auto prefix = info.name.substr(0, index);
+    const auto suffix = index == std::string::npos ? std::string{} : info.name.substr(index + 3);
     std::vector<std::string> names;
-    const bool array = info.size > 1 && info.name.size() > 3 && info.name.compare(info.name.size() - 3, 3, "[0]") == 0;
-    for (GLint j = 0; j < (array ? info.size : 1); ++j)
-        names.push_back(array ? info.name.substr(0, info.name.size() - 3) + "[" + std::to_string(j) + "]" : info.name);
+    names.reserve(size_t(info.size));
+    for (GLint i = 0; i < info.size; ++i)
+        names.push_back(prefix + "[" + std::to_string(i) + "]" + suffix);
     return names;
 }
 
@@ -536,67 +787,59 @@ int TypeComponents(GLenum type) {
     }
 }
 
-// Copies one active uniform, or a run of `count` consecutive elements of it, from the original program
-// into the currently bound replacement. The whole run is read in one call into a heap buffer sized for
-// the entire declared array: a driver may return every element for any of an array's locations, which
-// would overrun a one-element buffer.
+// A GLES getter reads the element at its location. Locations in this run have
+// been verified by name for both programs. Pack the elements for one setter
+// call, with separate scratch space for drivers that write beyond one element.
 bool CopyUniform(GLenum type, GLint arraySize, GLint count, GLuint original, GLint from, GLint to) {
-    const int components = SamplerType(type) ? 1 : TypeComponents(type); // a sampler holds a texture unit
-    if (!components || count <= 0) return false;
-    const size_t declared = size_t(components) * size_t(arraySize > 0 ? arraySize : 1);
-    if (declared > 4096) return false; // beyond any sane active uniform
-    // Slack past the declared size: a driver may return std140 padding or the whole array for any
-    // of an array's locations, and the read must never run past the buffer.
-    const size_t capacity = declared + 64;
-    const GLsizei n = GLsizei(count);
-    // A setter the driver did not provide is skipped rather than called.
-    const auto usable = [](const void* setter) { return setter != nullptr; };
+    const int components = SamplerType(type) ? 1 : TypeComponents(type);
+    if (!components || count <= 0 || count > arraySize) return false;
+    const size_t declared = size_t(components) * size_t(arraySize);
+    if (declared > 4096) return false;
+    const size_t packed = size_t(components) * size_t(count);
+    const size_t capacity = packed + declared + 64;
+    thread_local std::vector<GLfloat> floats;
+    thread_local std::vector<GLint> ints;
+    thread_local std::vector<GLuint> uints;
+    const auto copy = [&](auto& values, auto getter, auto setter, auto... parameters) {
+        if (!getter || !setter) return false;
+        if (values.size() < capacity) values.resize(capacity);
+        auto* scratch = values.data() + packed;
+        for (GLint element = 0; element < count; ++element) {
+            getter(original, from + element, scratch);
+            std::copy_n(scratch, components, values.data() + size_t(element) * size_t(components));
+        }
+        setter(to, count, parameters..., values.data());
+        return true;
+    };
+    if (SamplerType(type)) return copy(ints, real_GetUniformiv, real_glUniform1iv);
     switch (type) {
-    case GL_FLOAT_MAT2x3: if (!real_glUniformMatrix2x3fv) return false; break;
-    case GL_FLOAT_MAT2x4: if (!real_glUniformMatrix2x4fv) return false; break;
-    case GL_FLOAT_MAT3x2: if (!real_glUniformMatrix3x2fv) return false; break;
-    case GL_FLOAT_MAT3x4: if (!real_glUniformMatrix3x4fv) return false; break;
-    case GL_FLOAT_MAT4x2: if (!real_glUniformMatrix4x2fv) return false; break;
-    case GL_FLOAT_MAT4x3: if (!real_glUniformMatrix4x3fv) return false; break;
-    default: break;
-    }
-    std::vector<GLfloat> f(capacity);
-    std::vector<GLint> i(capacity);
-    std::vector<GLuint> u(capacity);
-    if (SamplerType(type)) {
-        if (!usable(reinterpret_cast<const void*>(real_glUniform1iv))) return false;
-        real_GetUniformiv(original, from, i.data()); real_glUniform1iv(to, n, i.data()); return true;
-    }
-    switch (type) {
-    case 0x1404: case 0x8B56: { real_GetUniformiv(original, from, i.data()); real_glUniform1iv(to, n, i.data()); return true; }
-    case 0x8B53: case 0x8B57: { real_GetUniformiv(original, from, i.data()); real_glUniform2iv(to, n, i.data()); return true; }
-    case 0x8B54: case 0x8B58: { real_GetUniformiv(original, from, i.data()); real_glUniform3iv(to, n, i.data()); return true; }
-    case 0x8B55: case 0x8B59: { real_GetUniformiv(original, from, i.data()); real_glUniform4iv(to, n, i.data()); return true; }
-    case 0x1405: { real_GetUniformuiv(original, from, u.data()); real_glUniform1uiv(to, n, u.data()); return true; }
-    case 0x8DC6: { real_GetUniformuiv(original, from, u.data()); real_glUniform2uiv(to, n, u.data()); return true; }
-    case 0x8DC7: { real_GetUniformuiv(original, from, u.data()); real_glUniform3uiv(to, n, u.data()); return true; }
-    case 0x8DC8: { real_GetUniformuiv(original, from, u.data()); real_glUniform4uiv(to, n, u.data()); return true; }
-    case 0x1406: { real_GetUniformfv(original, from, f.data()); real_glUniform1fv(to, n, f.data()); return true; }
-    case 0x8B50: { real_GetUniformfv(original, from, f.data()); real_glUniform2fv(to, n, f.data()); return true; }
-    case 0x8B51: { real_GetUniformfv(original, from, f.data()); real_glUniform3fv(to, n, f.data()); return true; }
-    case 0x8B52: { real_GetUniformfv(original, from, f.data()); real_glUniform4fv(to, n, f.data()); return true; }
-    case 0x8B5A: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix2fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B5B: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix3fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B5C: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix4fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B65: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix2x3fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B66: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix2x4fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B67: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix3x2fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B68: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix3x4fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B69: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix4x2fv(to, n, GL_FALSE, f.data()); return true; }
-    case 0x8B6A: { real_GetUniformfv(original, from, f.data()); real_glUniformMatrix4x3fv(to, n, GL_FALSE, f.data()); return true; }
+    case 0x1404: case 0x8B56: return copy(ints, real_GetUniformiv, real_glUniform1iv);
+    case 0x8B53: case 0x8B57: return copy(ints, real_GetUniformiv, real_glUniform2iv);
+    case 0x8B54: case 0x8B58: return copy(ints, real_GetUniformiv, real_glUniform3iv);
+    case 0x8B55: case 0x8B59: return copy(ints, real_GetUniformiv, real_glUniform4iv);
+    case 0x1405: return copy(uints, real_GetUniformuiv, real_glUniform1uiv);
+    case 0x8DC6: return copy(uints, real_GetUniformuiv, real_glUniform2uiv);
+    case 0x8DC7: return copy(uints, real_GetUniformuiv, real_glUniform3uiv);
+    case 0x8DC8: return copy(uints, real_GetUniformuiv, real_glUniform4uiv);
+    case 0x1406: return copy(floats, real_GetUniformfv, real_glUniform1fv);
+    case 0x8B50: return copy(floats, real_GetUniformfv, real_glUniform2fv);
+    case 0x8B51: return copy(floats, real_GetUniformfv, real_glUniform3fv);
+    case 0x8B52: return copy(floats, real_GetUniformfv, real_glUniform4fv);
+    case 0x8B5A: return copy(floats, real_GetUniformfv, real_glUniformMatrix2fv, GL_FALSE);
+    case 0x8B5B: return copy(floats, real_GetUniformfv, real_glUniformMatrix3fv, GL_FALSE);
+    case 0x8B5C: return copy(floats, real_GetUniformfv, real_glUniformMatrix4fv, GL_FALSE);
+    case 0x8B65: return copy(floats, real_GetUniformfv, real_glUniformMatrix2x3fv, GL_FALSE);
+    case 0x8B66: return copy(floats, real_GetUniformfv, real_glUniformMatrix2x4fv, GL_FALSE);
+    case 0x8B67: return copy(floats, real_GetUniformfv, real_glUniformMatrix3x2fv, GL_FALSE);
+    case 0x8B68: return copy(floats, real_GetUniformfv, real_glUniformMatrix3x4fv, GL_FALSE);
+    case 0x8B69: return copy(floats, real_GetUniformfv, real_glUniformMatrix4x2fv, GL_FALSE);
+    case 0x8B6A: return copy(floats, real_GetUniformfv, real_glUniformMatrix4x3fv, GL_FALSE);
     default: return false;
     }
 }
 
-// Called with the replacement bound and the program's own context current. The replacement's
-// locations for one array are consecutive from its base location, so the longest run that maps
-// one-to-one is copied in one call.
-void SeedUniforms(const Entry& entry, GLuint original) {
+std::vector<UniformCopy> UniformCopies(const Entry& entry, GLuint original) {
+    std::vector<UniformCopy> copies;
     const auto uniforms = ActiveUniforms(original);
     LIVE_LOG("seed program %u uniforms %zu", original, uniforms.size());
     for (const UniformInfo& info : uniforms) {
@@ -609,13 +852,26 @@ void SeedUniforms(const Entry& entry, GLuint original) {
             if (to < 0) { ++at; continue; }
             GLint count = 1;
             while (at + size_t(count) < names.size() && from + count >= 0 && size_t(from + count) < entry.locations.size() &&
+                   real_GetUniformLocation(original, names[at + size_t(count)].c_str()) == from + count &&
                    entry.locations[size_t(from + count)] == to + count)
                 ++count;
             LIVE_LOG("seed copy %s from %d to %d count %d", names[at].c_str(), from, to, count);
-            if (CopyUniform(info.type, info.size, count, original, from, to)) g_uniformsSeeded += uint64_t(count);
+            copies.push_back({info.type, info.size, count, from, to});
             at += size_t(count);
         }
     }
+    return copies;
+}
+
+void SyncUniforms(const std::vector<UniformCopy>& copies, GLuint original) {
+    for (const auto& copy : copies)
+        if (CopyUniform(copy.type, copy.arraySize, copy.count, original, copy.from, copy.to))
+            g_uniformsSeeded += uint64_t(copy.count);
+}
+
+// Called with the replacement bound and the program's own context current.
+void SeedUniforms(const Entry& entry, GLuint original) {
+    SyncUniforms(UniformCopies(entry, original), original);
     LIVE_STAGE("seed:copied");
     DrainErrors();
 }
@@ -660,7 +916,7 @@ void CopyAttributeLocations(GLuint original, GLuint clone) {
     }
 }
 
-void CopyBlockBindings(GLuint original, GLuint clone) {
+void CopyBlockBindings(GLuint original, GLuint clone, std::vector<std::pair<GLuint, GLuint>>* mapping = nullptr) {
     GLint blocks = 0;
     real_GetProgramiv(original, GL_ACTIVE_UNIFORM_BLOCKS, &blocks);
     for (GLint i = 0; i < blocks && i < 64; ++i) {
@@ -670,15 +926,697 @@ void CopyBlockBindings(GLuint original, GLuint clone) {
         GLsizei length = 0;
         real_GetActiveUniformBlockName(original, i, sizeof name, &length, name);
         const GLuint index = real_GetUniformBlockIndex(clone, name);
-        if (index != GL_INVALID_INDEX) real_UniformBlockBinding(clone, index, GLuint(binding));
+        if (index != GL_INVALID_INDEX) {
+            real_UniformBlockBinding(clone, index, GLuint(binding));
+            if (mapping) mapping->emplace_back(GLuint(i), index);
+        }
     }
+}
+
+std::string ResourceName(GLuint program, GLenum interface, GLuint index) {
+    char name[1024] = {};
+    GLsizei length = 0;
+    _glGetProgramResourceName(program, interface, index, sizeof name, &length, name);
+    if (length <= 0 || length >= GLsizei(sizeof name) - 1) return {};
+    return std::string(name, size_t(length));
+}
+
+std::string ResourceBlock(GLuint program, GLenum interface, GLuint index) {
+    const GLenum property = GL_BLOCK_INDEX;
+    GLint block = -1;
+    _glGetProgramResourceiv(program, interface, index, 1, &property, 1, nullptr, &block);
+    if (block < 0) return "-";
+    return ResourceName(program, interface == GL_UNIFORM ? GL_UNIFORM_BLOCK : GL_SHADER_STORAGE_BLOCK, GLuint(block));
+}
+
+std::string CheckResources(GLuint original, GLuint replacement, GLenum interface, const char* label,
+                           std::initializer_list<GLenum> properties, bool exactCount = false) {
+    GLint count = 0;
+    _glGetProgramInterfaceiv(replacement, interface, GL_ACTIVE_RESOURCES, &count);
+    if (exactCount) {
+        GLint originalCount = 0;
+        _glGetProgramInterfaceiv(original, interface, GL_ACTIVE_RESOURCES, &originalCount);
+        if (originalCount != count) return std::string("changed active ") + label + " count";
+    }
+    if (count < 0 || count > 4096) return std::string("too many active ") + label + " resources";
+    std::vector<GLint> before(properties.size()), after(properties.size());
+    for (GLint i = 0; i < count; ++i) {
+        const auto name = ResourceName(replacement, interface, GLuint(i));
+        if (name.empty()) return std::string("could not read an active ") + label + " name";
+        const auto old = _glGetProgramResourceIndex(original, interface, name.c_str());
+        if (old == GL_INVALID_INDEX) return std::string("added active ") + label + " " + name;
+        const auto size = GLsizei(properties.size());
+        _glGetProgramResourceiv(original, interface, old, size, properties.begin(), size, nullptr, before.data());
+        _glGetProgramResourceiv(replacement, interface, GLuint(i), size, properties.begin(), size, nullptr, after.data());
+        if (before != after) return std::string("changed active ") + label + " " + name;
+        if (interface == GL_UNIFORM || interface == GL_BUFFER_VARIABLE) {
+            const auto block = ResourceBlock(replacement, interface, GLuint(i));
+            if (block.empty() || block != ResourceBlock(original, interface, old))
+                return std::string("changed the buffer of ") + label + " " + name;
+        }
+    }
+    return {};
+}
+
+std::string CheckCustomInterface(GLuint original, GLuint replacement) {
+    GLint atomicBuffers = 0;
+    _glGetProgramInterfaceiv(replacement, GL_ATOMIC_COUNTER_BUFFER, GL_ACTIVE_RESOURCES, &atomicBuffers);
+    if (atomicBuffers) return "active atomic counters are unsupported in custom shaders";
+    auto error = CheckResources(original, replacement, GL_PROGRAM_INPUT, "vertex input", {GL_TYPE, GL_ARRAY_SIZE, GL_LOCATION});
+    if (error.empty()) error = CheckResources(original, replacement, GL_PROGRAM_OUTPUT, "fragment output", {GL_TYPE, GL_ARRAY_SIZE, GL_LOCATION}, true);
+    if (error.empty()) error = CheckResources(original, replacement, GL_UNIFORM, "uniform", {GL_TYPE, GL_ARRAY_SIZE, GL_OFFSET, GL_ARRAY_STRIDE, GL_MATRIX_STRIDE, GL_IS_ROW_MAJOR});
+    if (error.empty()) error = CheckResources(original, replacement, GL_UNIFORM_BLOCK, "uniform block", {GL_BUFFER_BINDING, GL_BUFFER_DATA_SIZE});
+    if (error.empty()) error = CheckResources(original, replacement, GL_SHADER_STORAGE_BLOCK, "storage block", {GL_BUFFER_BINDING, GL_BUFFER_DATA_SIZE});
+    if (error.empty()) error = CheckResources(original, replacement, GL_BUFFER_VARIABLE, "storage member",
+        {GL_TYPE, GL_ARRAY_SIZE, GL_OFFSET, GL_ARRAY_STRIDE, GL_MATRIX_STRIDE, GL_IS_ROW_MAJOR, GL_TOP_LEVEL_ARRAY_SIZE, GL_TOP_LEVEL_ARRAY_STRIDE});
+    if (real_GetError() != GL_NO_ERROR && error.empty()) return "could not inspect the linked shader interface";
+    return error;
+}
+
+constexpr GLint kMaxInspectResources = 256;
+
+struct LiveTexture {
+    std::string name;
+    GLenum type = 0, target = 0;
+    GLint unit = -1, object = 0, sampler = 0, base = 0, max = 0;
+    GLint width = 0, height = 0, depth = 1, format = 0, compressed = 0;
+    GLint minFilter = 0, magFilter = 0, wrapS = 0, wrapT = 0, wrapR = 0, compareMode = 0;
+};
+
+struct TextureTarget {
+    std::string_view type;
+    GLenum target, binding;
+};
+
+constexpr TextureTarget kTextureTargets[] = {
+    {"2D", GL_TEXTURE_2D, GL_TEXTURE_BINDING_2D},
+    {"2DArray", GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BINDING_2D_ARRAY},
+    {"3D", GL_TEXTURE_3D, GL_TEXTURE_BINDING_3D},
+    {"Cube", GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BINDING_CUBE_MAP},
+    {"ExternalOES", 0x8D65, 0x8D67},
+    {"Buffer", GL_TEXTURE_BUFFER, GL_TEXTURE_BINDING_BUFFER},
+    {"2DMS", GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_BINDING_2D_MULTISAMPLE},
+    {"2DMSArray", GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY},
+    {"CubeArray", GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_BINDING_CUBE_MAP_ARRAY},
+};
+
+const TextureTarget* SamplerTarget(GLenum type) {
+    std::string_view name = GlslType(type);
+    const auto sampler = name.find("sampler");
+    if (sampler == name.npos) return nullptr;
+    name.remove_prefix(sampler + 7);
+    if (name.size() > 6 && name.substr(name.size() - 6) == "Shadow") name.remove_suffix(6);
+    for (const auto& target : kTextureTargets) if (target.type == name) return &target;
+    return nullptr;
+}
+
+bool InspectableTexture(GLenum target) {
+    return target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY ||
+           target == GL_TEXTURE_3D || target == GL_TEXTURE_CUBE_MAP;
+}
+
+constexpr GLenum kAstcLinear = 0x93B0, kAstcSrgb = 0x93D0;
+bool AstcColorFormat(GLenum format, GLenum first) {
+    return format >= first && format < first + texture_payload::kAstcBlocks.size();
+}
+
+bool SrgbColorFormat(GLenum format) {
+    return format == GL_SRGB8_ALPHA8 || format == GL_SRGB8 || AstcColorFormat(format, kAstcSrgb) ||
+           format == GL_COMPRESSED_SRGB8_ETC2 || format == GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2 ||
+           format == GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC;
+}
+
+void DescribeTexture(LiveTexture& texture, GLint mip, unsigned face) {
+    const GLenum levelTarget = texture.target == GL_TEXTURE_CUBE_MAP
+        ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : texture.target;
+    _glGetTexLevelParameteriv(levelTarget, mip, GL_TEXTURE_WIDTH, &texture.width);
+    _glGetTexLevelParameteriv(levelTarget, mip, GL_TEXTURE_HEIGHT, &texture.height);
+    _glGetTexLevelParameteriv(levelTarget, mip, GL_TEXTURE_INTERNAL_FORMAT, &texture.format);
+    _glGetTexLevelParameteriv(levelTarget, mip, GL_TEXTURE_COMPRESSED, &texture.compressed);
+    if (texture.target == GL_TEXTURE_2D_ARRAY || texture.target == GL_TEXTURE_3D)
+        _glGetTexLevelParameteriv(levelTarget, mip, GL_TEXTURE_DEPTH, &texture.depth);
+}
+
+std::vector<LiveTexture> BoundTextures(GLuint program, const std::vector<UniformInfo>& uniforms, bool& truncated) {
+    std::vector<LiveTexture> rows;
+    GLint active = GL_TEXTURE0, units = 0;
+    _glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    _glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+    for (const auto& uniform : uniforms) {
+        const auto* target = SamplerTarget(uniform.type);
+        if (!target) continue;
+        for (const auto& name : ElementNames(uniform)) {
+            if (rows.size() >= 128) { truncated = true; break; }
+            const GLint location = real_GetUniformLocation(program, name.c_str());
+            if (location < 0) continue;
+            std::vector<GLint> values(size_t(uniform.size), -1);
+            real_GetUniformiv(program, location, values.data());
+            auto& row = rows.emplace_back();
+            row.name = name;
+            row.type = uniform.type;
+            row.target = target->target;
+            row.unit = values.front();
+            if (row.unit < 0 || row.unit >= units) continue;
+            _glActiveTexture(GL_TEXTURE0 + row.unit);
+            _glGetIntegerv(target->binding, &row.object);
+            _glGetIntegerv(GL_SAMPLER_BINDING, &row.sampler);
+            if (row.object && InspectableTexture(row.target)) {
+                const auto getSampler = [&](GLenum name, GLint& value) {
+                    if (row.sampler) _glGetSamplerParameteriv(GLuint(row.sampler), name, &value);
+                    else _glGetTexParameteriv(row.target, name, &value);
+                };
+                getSampler(GL_TEXTURE_MIN_FILTER, row.minFilter);
+                getSampler(GL_TEXTURE_MAG_FILTER, row.magFilter);
+                getSampler(GL_TEXTURE_WRAP_S, row.wrapS);
+                getSampler(GL_TEXTURE_WRAP_T, row.wrapT);
+                getSampler(GL_TEXTURE_WRAP_R, row.wrapR);
+                getSampler(GL_TEXTURE_COMPARE_MODE, row.compareMode);
+                _glGetTexParameteriv(row.target, GL_TEXTURE_BASE_LEVEL, &row.base);
+                _glGetTexParameteriv(row.target, GL_TEXTURE_MAX_LEVEL, &row.max);
+                DescribeTexture(row, row.base, 0);
+            }
+        }
+        if (rows.size() >= 128) { truncated = true; break; }
+    }
+    _glActiveTexture(GLenum(active));
+    return rows;
+}
+
+void WriteTextures(std::ostream& out, const std::vector<LiveTexture>& rows) {
+    out << '[';
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        out << (i ? "," : "") << "{\"uniform\":\"" << gles_agent::JsonEscape(row.name) << "\""
+            << ",\"sampler_type\":\"" << GlslType(row.type) << "\",\"unit\":" << row.unit
+            << ",\"texture\":" << row.object << ",\"sampler_object\":" << row.sampler
+            << ",\"target\":" << row.target;
+        if (row.width > 0 && row.height > 0)
+            out << ",\"base_level\":" << row.base << ",\"max_level\":" << row.max
+                << ",\"width\":" << row.width << ",\"height\":" << row.height << ",\"depth\":" << row.depth
+                << ",\"internal_format\":" << row.format << ",\"compressed\":" << (row.compressed ? "true" : "false")
+                << ",\"sampling\":{\"min_filter\":" << row.minFilter << ",\"mag_filter\":" << row.magFilter
+                << ",\"wrap_s\":" << row.wrapS << ",\"wrap_t\":" << row.wrapT << ",\"wrap_r\":" << row.wrapR
+                << ",\"compare_mode\":" << row.compareMode << '}';
+        out << '}';
+    }
+    out << ']';
+}
+
+// The mutex protects pointer publication and retirement. No GL operation runs while it is held.
+void UpdateTextureWork() {
+    g_textureWork.store(g_pendingTexture || g_activeTexture || !g_textureDeletes.empty());
+}
+
+void RetireTexture() {
+    if (!g_activeTexture) return;
+    g_textureDeletes.emplace_back(uintptr_t(g_activeTexture->target.identityContext), g_activeTexture->replacement);
+    g_activeTexture.reset();
+}
+
+void ReapTextures(uintptr_t context) {
+    std::vector<GLuint> textures;
+    {
+        std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
+        if (!lock) return;
+        const auto first = std::remove_if(g_textureDeletes.begin(), g_textureDeletes.end(), [&](const auto& item) {
+            if (item.first != context) return false;
+            textures.push_back(item.second);
+            return true;
+        });
+        g_textureDeletes.erase(first, g_textureDeletes.end());
+        UpdateTextureWork();
+    }
+    if (!textures.empty()) real_DeleteTextures(GLsizei(textures.size()), textures.data());
+}
+
+static void APIENTRY LiveDeleteTextures(GLsizei count, const GLuint* textures) {
+    if (count > 0 && textures && g_textureWork.load()) {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        const auto deletes = [&](unsigned object) {
+            return std::find(textures, textures + count, object) != textures + count;
+        };
+        // GL names can be shared by EGL contexts. Revoke conservatively when the selected name is deleted.
+        if (g_activeTexture && deletes(g_activeTexture->original)) RetireTexture();
+        if (g_pendingTexture && !g_pendingTexture->done && deletes(g_pendingTexture->original)) {
+            g_pendingTexture->error = "The application deleted the selected texture object";
+            g_pendingTexture->done = true;
+        }
+        UpdateTextureWork();
+    }
+    real_DeleteTextures(count, textures);
+}
+
+class TextureUnit {
+public:
+    explicit TextureUnit(GLint unit) : unit_(unit) {
+        _glGetIntegerv(GL_ACTIVE_TEXTURE, &previous_);
+        _glActiveTexture(GL_TEXTURE0 + unit);
+        _glGetIntegerv(GL_TEXTURE_BINDING_2D, &original_);
+    }
+    ~TextureUnit() {
+        if (bound_) {
+            _glActiveTexture(GL_TEXTURE0 + unit_);
+            _glBindTexture(GL_TEXTURE_2D, GLuint(original_));
+        }
+        RestoreSelector();
+    }
+    GLuint Object() const { return GLuint(original_); }
+    void Bind(GLuint object) {
+        _glBindTexture(GL_TEXTURE_2D, object);
+        bound_ = true;
+    }
+    void RestoreSelector() const { _glActiveTexture(GLenum(previous_)); }
+private:
+    GLint unit_, previous_ = GL_TEXTURE0, original_ = 0;
+    bool bound_ = false;
+};
+
+std::string UploadTexture(TextureOverride& replacement, const LiveTexture& original) {
+    const auto& layout = replacement.layout;
+    const auto format = GLenum(original.format);
+    const bool astc = AstcColorFormat(format, kAstcSrgb) || AstcColorFormat(format, kAstcLinear);
+    const bool srgb = SrgbColorFormat(format);
+    if (!astc && format != GL_RGBA8 && format != GL_SRGB8_ALPHA8)
+        return "Texture replacement supports RGBA8, sRGB RGBA8 and ASTC color textures";
+    if (layout.astc && !astc) return "An ASTC replacement requires an original ASTC texture";
+    if (GLint(layout.width) != original.width || GLint(layout.height) != original.height)
+        return "Replacement dimensions differ from the original texture's base level";
+
+    TextureUnit unit(original.unit);
+    GLint unpack = 0;
+    const GLenum pixelStore[] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS};
+    GLint previous[4]{};
+    _glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+    _glGenTextures(1, &replacement.replacement);
+    if (!replacement.replacement) return "Could not create the replacement texture";
+    const GLint level = original.base;
+    const GLenum storage = layout.astc ? (srgb ? kAstcSrgb : kAstcLinear) + layout.astc - 1 :
+                           (srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8);
+    const GLenum textureParams[] = {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+                                    GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B, GL_TEXTURE_SWIZZLE_A};
+    GLint parameters[8]{};
+    for (size_t i = 0; i < std::size(textureParams); ++i)
+        _glGetTexParameteriv(GL_TEXTURE_2D, textureParams[i], &parameters[i]);
+    unit.Bind(replacement.replacement);
+    for (size_t i = 0; i < std::size(textureParams); ++i)
+        _glTexParameteri(GL_TEXTURE_2D, textureParams[i], parameters[i]);
+    _glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, level);
+    _glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, level);
+    for (size_t i = 0; i < std::size(pixelStore); ++i) {
+        _glGetIntegerv(pixelStore[i], &previous[i]);
+        _glPixelStorei(pixelStore[i], i == 0 ? 1 : 0);
+    }
+    _glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (layout.astc)
+        _glCompressedTexImage2D(GL_TEXTURE_2D, level, storage, original.width, original.height, 0,
+                                GLsizei(replacement.pixels.size()), replacement.pixels.data());
+    else
+        _glTexImage2D(GL_TEXTURE_2D, level, storage, original.width, original.height, 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, replacement.pixels.data());
+    _glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(unpack));
+    for (size_t i = 0; i < std::size(pixelStore); ++i) _glPixelStorei(pixelStore[i], previous[i]);
+    LiveTexture uploaded;
+    uploaded.target = GL_TEXTURE_2D;
+    DescribeTexture(uploaded, level, 0);
+    if (uploaded.width != original.width || uploaded.height != original.height || GLenum(uploaded.format) != storage)
+        return "The GLES driver did not allocate the requested replacement image";
+    replacement.level = level;
+    replacement.format = storage;
+    return {};
+}
+
+bool MatchesTextureProgram(const TextureOverride& texture, const Entry& entry) {
+    return texture.target.identityContext == uint64_t(entry.context) && texture.target.identityProgram == entry.program;
+}
+
+// Called on the owning context. A prior override stays in effect until the new upload succeeds.
+void TryInstallTexture(const std::shared_ptr<TextureOverride>& pending, const Entry& entry) {
+    if (!pending || !MatchesTextureProgram(*pending, entry) ||
+        std::chrono::steady_clock::now() >= pending->deadline) return;
+    {
+        std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
+        if (!lock || g_pendingTexture != pending || pending->done) return;
+    }
+    std::string error;
+    if (pending->originalLocation < 0) {
+        GLint major = 0, minor = 0;
+        const auto* version = reinterpret_cast<const char*>(_glGetString(GL_VERSION));
+        if (!version || sscanf(version, "OpenGL ES %d.%d", &major, &minor) != 2 || major < 3 || (major == 3 && minor < 1)) {
+            error = "Texture replacement requires GLES 3.1 or newer";
+        } else {
+            const auto uniforms = ActiveUniforms(entry.program, kMaxInspectResources);
+            const auto found = std::find_if(uniforms.begin(), uniforms.end(), [&](const UniformInfo& uniform) {
+                return uniform.name == pending->uniform;
+            });
+            if (found != uniforms.end() && found->type == GL_SAMPLER_2D && found->size == 1)
+                pending->originalLocation = real_GetUniformLocation(entry.program, pending->uniform.c_str());
+            if (pending->originalLocation < 0) error = "Texture replacement requires an active scalar sampler2D in the original program";
+            _glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &pending->unitLimit);
+        }
+    }
+    if (error.empty()) {
+        LiveTexture original;
+        original.target = GL_TEXTURE_2D;
+        real_GetUniformiv(entry.program, pending->originalLocation, &original.unit);
+        if (original.unit < 0 || original.unit >= pending->unitLimit) return;
+        TextureUnit unit(original.unit);
+        if (unit.Object() != pending->original) return;
+        GLuint vertex = 0, fragment = 0;
+        bool sourceOk = false;
+        if (!ShaderStages(entry.program, vertex, fragment) ||
+            Hex16(Digest(ReadShaderSource(fragment, sourceOk))) != pending->target.identityDigest || !sourceOk) {
+            error = "The program source changed. Refresh the live program inventory.";
+        } else {
+            _glGetTexParameteriv(original.target, GL_TEXTURE_BASE_LEVEL, &original.base);
+            DescribeTexture(original, original.base, 0);
+            error = UploadTexture(*pending, original);
+        }
+    }
+    std::string().swap(pending->pixels);
+    bool installed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        if (g_pendingTexture == pending && !pending->done) {
+            if (std::chrono::steady_clock::now() >= pending->deadline && error.empty())
+                error = "The texture upload exceeded its deadline";
+            pending->error = std::move(error);
+            pending->done = true;
+            if (pending->error.empty()) {
+                RetireTexture();
+                g_activeTexture = pending;
+                installed = true;
+            }
+        }
+        UpdateTextureWork();
+    }
+    if (!installed && pending->replacement) real_DeleteTextures(1, &pending->replacement);
+}
+
+class ScopedTextureOverride {
+public:
+    ScopedTextureOverride() {
+        if (!g_textureWork.load() || !t_entry) return;
+        const auto& entry = *t_entry;
+        if ((uintptr_t)real_GetCurrentContext() != entry.context) return;
+        ReapTextures(entry.context);
+        std::shared_ptr<TextureOverride> pending, active;
+        {
+            std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
+            if (!lock) return;
+            pending = g_pendingTexture;
+            active = g_activeTexture;
+        }
+        if (pending && pending != active && MatchesTextureProgram(*pending, entry)) {
+            TryInstallTexture(pending, entry);
+            std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
+            if (!lock) return;
+            active = g_activeTexture;
+        }
+        if (!active || !MatchesTextureProgram(*active, entry)) return;
+        if (entry.sourceRead.load() && !entry.sourceFailed.load() && Hex16(entry.sourceDigest) != active->target.identityDigest)
+            return;
+        const auto program = t_boundReplacement ? t_boundReplacement : entry.program;
+        const auto location = t_boundReplacement ? real_GetUniformLocation(program, active->uniform.c_str()) : active->originalLocation;
+        if (location < 0) return;
+        GLint unit = -1;
+        real_GetUniformiv(program, location, &unit);
+        if (unit < 0 || unit >= active->unitLimit) return;
+        binding_.emplace(unit);
+        if (binding_->Object() != active->original) { binding_.reset(); return; }
+        binding_->Bind(active->replacement);
+        binding_->RestoreSelector();
+        active->draws.fetch_add(1, std::memory_order_relaxed);
+    }
+private:
+    std::optional<TextureUnit> binding_;
+};
+
+// A compute shader avoids touching framebuffer, raster, viewport and vertex state. Use a free
+// indexed SSBO slot so an application's existing range binding is never changed.
+std::string PreviewTexture(InspectionSample& sample, const LiveTexture& binding) {
+    if (!binding.object) return "No texture is bound to this sampler";
+    if (binding.type != GL_SAMPLER_2D && binding.type != GL_SAMPLER_2D_ARRAY &&
+        binding.type != GL_SAMPLER_3D && binding.type != GL_SAMPLER_CUBE)
+        return "Previews require a floating-point color sampler for 2D, 2D array, 3D or cube textures";
+    GLint previous = 0, active = 0, storage = 0, slots = 0;
+    GLboolean feedback = GL_FALSE;
+    _glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback);
+    if (feedback) return "Texture preview is unavailable during active transform feedback";
+    _glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+    _glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    _glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING, &storage);
+    _glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &slots);
+    GLint slot = 0;
+    for (; slot < slots; ++slot) {
+        GLint buffer = 0;
+        _glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, slot, &buffer);
+        if (!buffer) break;
+    }
+    if (slot == slots) return "Texture preview needs one unbound shader storage buffer slot";
+
+    auto level = binding;
+    const auto mip = sample.textureMip.value_or(unsigned(level.base));
+    sample.textureMip = mip;
+    if (GLint(mip) < level.base || GLint(mip) > level.max)
+        return "Requested mip lies outside the texture's active level range";
+    if ((sample.textureFace && level.target != GL_TEXTURE_CUBE_MAP) ||
+        (sample.textureLayer && level.target != GL_TEXTURE_3D && level.target != GL_TEXTURE_2D_ARRAY))
+        return "Requested face or layer does not apply to this texture target";
+    _glActiveTexture(GL_TEXTURE0 + level.unit);
+    DescribeTexture(level, GLint(mip), sample.textureFace);
+    _glActiveTexture(GLenum(active));
+    if (level.width <= 0 || level.height <= 0 || GLint(sample.textureLayer) >= level.depth)
+        return "Requested texture subresource is not allocated";
+    if (level.format == GL_DEPTH_COMPONENT || level.format == GL_DEPTH_COMPONENT16 ||
+        level.format == GL_DEPTH_COMPONENT24 || level.format == GL_DEPTH_COMPONENT32F ||
+        level.format == GL_DEPTH24_STENCIL8 || level.format == GL_DEPTH32F_STENCIL8 ||
+        level.format == GL_DEPTH_STENCIL || level.format == GL_STENCIL_INDEX8)
+        return "Depth and stencil textures are outside the live color preview profile";
+
+    if (sample.textureFullSize && std::max(level.width, level.height) > GLint(texture_payload::kMaxEdge))
+        return "The requested subresource exceeds the 4096-pixel full-size export limit";
+    const double ratio = sample.textureFullSize ? 1.0 : std::min(1.0, double(kTexturePreviewEdge) / std::max(level.width, level.height));
+    const int width = std::max(1, int(level.width * ratio)), height = std::max(1, int(level.height * ratio));
+    const GLsizeiptr bytes = GLsizeiptr(width) * height * 4;
+    GLint64 maxStorage = 0;
+    _glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxStorage);
+    if (bytes + GLsizeiptr(sizeof(uint32_t)) > maxStorage) return "The texture exceeds the GPU readback buffer limit";
+    sample.textureSrgb = sample.textureFullSize && SrgbColorFormat(GLenum(level.format));
+    std::string coord = "uv";
+    if (level.target == GL_TEXTURE_2D_ARRAY) coord = "vec3(uv, " + Number(sample.textureLayer) + ")";
+    if (level.target == GL_TEXTURE_3D) coord = "vec3(uv, " + Number((sample.textureLayer + 0.5) / level.depth) + ")";
+    if (level.target == GL_TEXTURE_CUBE_MAP) {
+        const char* faces[] = {"vec3(1,-q.y,-q.x)", "vec3(-1,-q.y,q.x)", "vec3(q.x,1,q.y)",
+                               "vec3(q.x,-1,-q.y)", "vec3(q.x,-q.y,1)", "vec3(-q.x,-q.y,-1)"};
+        coord = faces[sample.textureFace];
+    }
+    const auto extent = std::to_string(width) + "," + std::to_string(height);
+    const std::string encode = sample.textureSrgb
+        ? "pixel.rgb=mix(12.92*pixel.rgb,1.055*pow(max(pixel.rgb,vec3(0)),vec3(1.0/2.4))-0.055,greaterThan(pixel.rgb,vec3(0.0031308)));\n" : "";
+    const std::string source = "#version 310 es\nprecision highp float; precision highp int;\n"
+        "layout(local_size_x=8, local_size_y=8) in;\nlayout(std430,binding=" + std::to_string(slot) +
+        ") writeonly buffer Preview { uint rgba[]; };\nuniform highp " + GlslType(level.type) + " input_image;\n"
+        "void main() { ivec2 p=ivec2(gl_GlobalInvocationID.xy); ivec2 extent=ivec2(" + extent +
+        "); if (any(greaterThanEqual(p, extent))) return;\n"
+        "vec2 uv=(vec2(p.x, extent.y-1-p.y)+0.5)/vec2(extent); vec2 q=uv*2.0-1.0;\n"
+        "vec4 pixel=textureLod(input_image," + coord + "," + Number(mip - unsigned(level.base)) + ");\n" +
+        encode + "rgba[p.y*extent.x+p.x]=packUnorm4x8(pixel);\n"
+        "if (all(equal(p, ivec2(0)))) rgba[extent.x*extent.y]=0x47584652u; }\n";
+    const GLuint shader = real_CreateShader(GL_COMPUTE_SHADER);
+    const auto* text = source.c_str();
+    real_ShaderSource(shader, 1, &text, nullptr);
+    real_CompileShader(shader);
+    GLint ok = 0;
+    real_GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    const GLuint program = ok ? real_CreateProgram() : 0;
+    if (program) {
+        real_AttachShader(program, shader);
+        real_LinkProgram(program);
+        real_GetProgramiv(program, GL_LINK_STATUS, &ok);
+    }
+    real_DeleteShader(shader);
+    if (!ok || !program) {
+        if (program) real_DeleteProgram(program);
+        return "Could not compile or link the texture preview program";
+    }
+    GLuint buffer = 0, sampler = 0;
+    _glGenBuffers(1, &buffer);
+    _glGenSamplers(1, &sampler);
+    if (buffer && sampler) {
+        _glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER,
+            GLint(mip) == level.base ? GL_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
+        _glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        _glBindSampler(level.unit, sampler);
+        const uint32_t zero = 0;
+        const auto bufferBytes = bytes + GLsizeiptr(sizeof zero);
+        _glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+        _glBufferData(GL_SHADER_STORAGE_BUFFER, bufferBytes, nullptr, GL_STREAM_READ);
+        _glBufferSubData(GL_SHADER_STORAGE_BUFFER, bytes, sizeof zero, &zero);
+        _glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, buffer);
+        real_UseProgram(program);
+        _glProgramUniform1i(program, real_GetUniformLocation(program, "input_image"), level.unit);
+        _glDispatchCompute((width + 7) / 8, (height + 7) / 8, 1);
+        _glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        if (const auto* pixels = static_cast<const char*>(_glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bufferBytes, GL_MAP_READ_BIT))) {
+            uint32_t marker = 0;
+            std::memcpy(&marker, pixels + bytes, sizeof marker);
+            if (marker == 0x47584652u) sample.pixels.assign(pixels, size_t(bytes));
+            if (!_glUnmapBuffer(GL_SHADER_STORAGE_BUFFER)) sample.pixels.clear();
+        }
+        real_UseProgram(GLuint(previous));
+        _glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, 0);
+        _glBindBuffer(GL_SHADER_STORAGE_BUFFER, GLuint(storage));
+        _glBindSampler(level.unit, GLuint(level.sampler));
+    }
+    if (buffer) _glDeleteBuffers(1, &buffer);
+    if (sampler) _glDeleteSamplers(1, &sampler);
+    real_DeleteProgram(program);
+    if (sample.pixels.empty()) return "GPU texture readback failed";
+    sample.textureWidth = width;
+    sample.textureHeight = height;
+    return {};
+}
+
+void WriteProgramResources(std::ostream& out, GLuint program, GLenum interface, bool buffers, bool& truncated) {
+    GLint count = 0;
+    _glGetProgramInterfaceiv(program, interface, GL_ACTIVE_RESOURCES, &count);
+    const GLenum attributes[] = {GL_TYPE, GL_ARRAY_SIZE, GL_LOCATION};
+    const GLenum bindings[] = {GL_BUFFER_BINDING, GL_BUFFER_DATA_SIZE};
+    const GLsizei size = buffers ? 2 : 3;
+    truncated |= count > kMaxInspectResources;
+    out << '[';
+    bool first = true;
+    for (GLint i = 0; i < count && i < kMaxInspectResources; ++i) {
+        const auto name = ResourceName(program, interface, GLuint(i));
+        if (name.empty()) { truncated = true; continue; }
+        GLint values[3] = {};
+        _glGetProgramResourceiv(program, interface, GLuint(i), size, buffers ? bindings : attributes, size, nullptr, values);
+        if (!first) out << ',';
+        first = false;
+        out << "{\"name\":\"" << gles_agent::JsonEscape(name) << "\"";
+        if (buffers) out << ",\"binding\":" << values[0] << ",\"bytes\":" << values[1];
+        else out << ",\"type\":\"" << GlslType(GLenum(values[0])) << "\",\"gl_type\":" << values[0]
+                 << ",\"array_size\":" << values[1] << ",\"location\":" << values[2];
+        out << '}';
+    }
+    out << ']';
+}
+
+std::string InspectProgram(InspectionSample& sample, GLuint program, bool atDraw) {
+    GLuint vertex = 0, fragment = 0;
+    if (!ShaderStages(program, vertex, fragment)) return "the original program needs one attached vertex and fragment shader";
+    bool foundFragment = false;
+    sample.fragment = ReadShaderSource(fragment, foundFragment);
+    if (!foundFragment || Hex16(Digest(sample.fragment)) != sample.target.identityDigest)
+        return "the selected fragment source is unavailable or no longer matches the identity; refresh live-list";
+    bool foundVertex = false;
+    sample.vertex = ReadShaderSource(vertex, foundVertex);
+
+    int major = 0, minor = 0;
+    const auto* version = reinterpret_cast<const char*>(_glGetString(GL_VERSION));
+    const bool reflect = version && sscanf(version, "OpenGL ES %d.%d", &major, &minor) == 2 &&
+        (major > 3 || (major == 3 && minor >= 1)) && _glGetProgramInterfaceiv && _glGetProgramResourceName && _glGetProgramResourceiv;
+    GLint uniformCount = 0;
+    real_GetProgramiv(program, GL_ACTIVE_UNIFORMS, &uniformCount);
+    const auto uniforms = ActiveUniforms(program, kMaxInspectResources);
+    bool truncated = uniformCount > GLint(uniforms.size());
+    std::ostringstream out;
+    out << "{\"program_interface_query_available\":" << (reflect ? "true" : "false") << ",\"vertex_inputs\":";
+    if (reflect) WriteProgramResources(out, program, GL_PROGRAM_INPUT, false, truncated);
+    else out << "[]";
+    out << ",\"fragment_outputs\":";
+    if (reflect) WriteProgramResources(out, program, GL_PROGRAM_OUTPUT, false, truncated);
+    else out << "[]";
+    out << ",\"uniform_blocks\":";
+    if (reflect) WriteProgramResources(out, program, GL_UNIFORM_BLOCK, true, truncated);
+    else out << "[]";
+    out << ",\"storage_blocks\":";
+    if (reflect) WriteProgramResources(out, program, GL_SHADER_STORAGE_BLOCK, true, truncated);
+    else out << "[]";
+    out << ",\"uniforms\":[";
+    std::ostringstream samplers;
+    bool firstSampler = true;
+    for (size_t i = 0; i < uniforms.size(); ++i) {
+        const auto& field = uniforms[i];
+        const char* type = GlslType(field.type);
+        const auto location = real_GetUniformLocation(program, field.name.c_str());
+        const auto describe = [&](std::ostream& target) {
+            target << "{\"name\":\"" << gles_agent::JsonEscape(field.name) << "\",\"type\":\"" << type
+                   << "\",\"gl_type\":" << field.type << ",\"array_size\":" << field.size << ",\"location\":" << location;
+        };
+        if (i) out << ',';
+        describe(out);
+        out << '}';
+        if (!SamplerType(field.type) && std::strstr(type, "sampler") == nullptr) continue;
+        if (!firstSampler) samplers << ',';
+        firstSampler = false;
+        describe(samplers);
+        if (location >= 0 && field.size <= 4096) {
+            // Drivers can return a complete array even when querying its first location.
+            std::vector<GLint> values(size_t(field.size) + 64);
+            real_GetUniformiv(program, location, values.data());
+            samplers << ",\"texture_unit\":" << values.front();
+        }
+        samplers << '}';
+    }
+    out << "],\"samplers\":[" << samplers.str() << "],\"interface_truncated\":" << (truncated ? "true" : "false");
+    if (!atDraw || !reflect) {
+        const char* why = !atDraw ? "Texture bindings require draw interception" : "Texture inspection requires GLES 3.1 or newer";
+        out << ",\"textures_unavailable\":\"" << why << "\"";
+        if (!sample.textureSampler.empty()) sample.textureError = why;
+    } else {
+        GLint effective = 0, framebuffer = 0;
+        _glGetIntegerv(GL_CURRENT_PROGRAM, &effective);
+        _glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        bool textureLimit = truncated;
+        const auto bindings = BoundTextures(program, uniforms, textureLimit);
+        out << ",\"draw\":{\"original_program\":" << program << ",\"effective_program\":" << effective
+            << ",\"framebuffer\":" << framebuffer << ",\"rule_generation\":" << g_generation.load() << "},\"textures\":";
+        WriteTextures(out, bindings);
+        if (effective && GLuint(effective) != program) {
+            GLint count = 0;
+            real_GetProgramiv(GLuint(effective), GL_ACTIVE_UNIFORMS, &count);
+            textureLimit |= count > kMaxInspectResources;
+            out << ",\"effective_textures\":";
+            WriteTextures(out, BoundTextures(GLuint(effective), ActiveUniforms(GLuint(effective), kMaxInspectResources), textureLimit));
+        }
+        out << ",\"textures_truncated\":" << (textureLimit ? "true" : "false");
+        if (!sample.textureSampler.empty()) {
+            const auto it = std::find_if(bindings.begin(), bindings.end(), [&](const LiveTexture& texture) {
+                return texture.name == sample.textureSampler;
+            });
+            if (it == bindings.end()) sample.textureError = "Sampler was not found in the original program's bound texture inventory";
+            else {
+                const auto start = std::chrono::steady_clock::now();
+                sample.textureError = PreviewTexture(sample, *it);
+                sample.textureMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            }
+        }
+    }
+    out << '}';
+    sample.interface = out.str();
+    return {};
+}
+
+void MaybeInspectProgram(uintptr_t context, GLuint program, bool atDraw) {
+    if (!g_inspectionArmed.load()) return;
+    if (g_drawsIntercepted && !atDraw) return;
+    const auto sample = std::atomic_load(&g_inspection);
+    if (!sample || context != sample->target.identityContext || program != sample->target.identityProgram ||
+        std::chrono::steady_clock::now() >= sample->deadline || sample->started.exchange(true)) return;
+    sample->error = InspectProgram(*sample, program, atDraw);
+    sample->done.store(true);
 }
 
 // Decides `entry` for the current generation. The caller owns the current GL context and
 // build lock, and the rebuilt entry is not published yet.
-void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vector<rules::Rule>& ruleSet) {
+void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vector<rules::Rule>& ruleSet,
+               bool drawTime = false, std::optional<GLuint> framebuffer = {}) {
+    const auto scope = [&](const rules::Rule& rule) {
+        return !rule.drawFbo || rule.drawFbo == framebuffer;
+    };
     const auto candidate = [=](const rules::Rule& rule) {
-        return rule.enabled && (rule.all || !rule.hasIdentity ||
+        return rule.enabled && scope(rule) && (rule.all || !rule.hasIdentity ||
                (rule.identityProgram == program && (!rule.identityContext || rule.identityContext == context)));
     };
     if (!std::any_of(ruleSet.begin(), ruleSet.end(), candidate)) { entry.state.store(kNoMatch); return; }
@@ -697,7 +1635,7 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
     // First enabled rule that selects the program.
     const rules::Rule* selected = nullptr;
     for (const auto& rule : ruleSet) {
-        if (!rule.enabled) continue;
+        if (!rule.enabled || !scope(rule)) continue;
         if (rule.all) { selected = &rule; break; }
         if (!rule.match.empty() && fragmentSource.find(rule.match) == std::string::npos) continue;
         if (rule.hasIdentity) {
@@ -715,6 +1653,7 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
     const auto* version = reinterpret_cast<const char*>(_glGetString(GL_VERSION));
     if (version && sscanf(version, "OpenGL ES %d.%d", &major, &minor) == 2)
         entry.directUniformWrites = major > 3 || (major == 3 && minor >= 1);
+    entry.es3 = major >= 3;
 
     if (g_buildsThisGeneration.load() >= kMaxBuildsPerGeneration || g_live.load() >= kMaxLiveReplacements) {
         ++g_boundHit;
@@ -722,33 +1661,64 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
         return;
     }
 
-    const ViewCode code = FragmentView(fragmentSource, *selected);
-    if (!code.ok) {
-        entry.state.store(kFailed);
-        Fail(entry, program, "view " + selected->view + " cannot be generated: " + code.error);
-        return;
+    ViewCode generated;
+    const std::string* source = nullptr;
+    const bool custom = selected->view == "custom";
+    const bool vertexOverride = custom && selected->vertexSource;
+    if (custom) {
+        if (!entry.directUniformWrites) {
+            entry.state.store(kFailed);
+            Fail(entry, program, "custom stage overrides require OpenGL ES 3.1 or newer");
+            return;
+        }
+        GLint separable = 0, feedback = 0;
+        real_GetProgramiv(program, GL_PROGRAM_SEPARABLE, &separable);
+        real_GetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYINGS, &feedback);
+        if (separable || feedback) {
+            entry.state.store(kFailed);
+            Fail(entry, program, "custom stage overrides require a monolithic program without transform feedback outputs");
+            return;
+        }
+        source = vertexOverride ? selected->vertexSource.get() : selected->fragmentSource.get();
+        if (selected->inheritInputs) {
+            generated = InheritFragmentInputs(fragmentSource, *source);
+            if (!generated.ok) {
+                entry.state.store(kFailed);
+                Fail(entry, program, generated.error);
+                return;
+            }
+            source = &generated.source;
+        }
+    } else {
+        generated = FragmentView(fragmentSource, *selected);
+        if (!generated.ok) {
+            entry.state.store(kFailed);
+            Fail(entry, program, "view " + selected->view + " cannot be generated: " + generated.error);
+            return;
+        }
+        source = &generated.source;
     }
 
     ++g_buildsThisGeneration;
     LIVE_STAGE("build:generate");
     const GLuint replacement = real_CreateProgram();
-    const GLuint modified = real_CreateShader(GL_FRAGMENT_SHADER);
-    const char* text = code.source.c_str();
-    const GLint textLength = GLint(code.source.size());
+    const GLuint modified = real_CreateShader(vertexOverride ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER);
+    const char* text = source->c_str();
+    const GLint textLength = GLint(source->size());
     real_ShaderSource(modified, 1, &text, &textLength);
     real_CompileShader(modified);
     GLint status = 0;
     real_GetShaderiv(modified, GL_COMPILE_STATUS, &status);
     if (status != GL_TRUE) {
         entry.state.store(kFailed);
-        Fail(entry, program, "fragment compile failed for view " + selected->view + ": " + InfoLog(modified, true));
+        Fail(entry, program, std::string(vertexOverride ? "vertex" : "fragment") + " compile failed for view " + selected->view + ": " + InfoLog(modified, true));
         real_DeleteShader(modified);
         real_DeleteProgram(replacement);
         DrainErrors();
         return;
     }
-    real_AttachShader(replacement, vertex);
-    real_AttachShader(replacement, modified);
+    real_AttachShader(replacement, vertexOverride ? modified : vertex);
+    real_AttachShader(replacement, vertexOverride ? fragment : modified);
     CopyAttributeLocations(program, replacement);
     real_LinkProgram(replacement);
     status = 0;
@@ -756,6 +1726,13 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
     if (status != GL_TRUE) {
         entry.state.store(kFailed);
         Fail(entry, program, "link failed for view " + selected->view + ": " + InfoLog(replacement, false));
+        if (custom) {
+            bool retained = false;
+            const auto vertexSource = ReadShaderSource(vertex, retained);
+            entry.varyingMismatches = vertexOverride
+                ? VaryingMismatches(fragmentSource, vertexSource, *source, true)
+                : VaryingMismatches(vertexSource, fragmentSource, *source, false);
+        }
         real_DetachShader(replacement, modified);
         real_DeleteShader(modified);
         real_DeleteProgram(replacement);
@@ -767,7 +1744,17 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
     LIVE_STAGE("build:linked");
 
     // The application sets uniform-block bindings on the original only when its cached value changes.
-    if (major >= 3) CopyBlockBindings(program, replacement);
+    if (entry.es3) CopyBlockBindings(program, replacement, drawTime ? &entry.drawBlocks : nullptr);
+    if (custom) {
+        const auto error = CheckCustomInterface(program, replacement);
+        if (!error.empty()) {
+            entry.state.store(kFailed);
+            Fail(entry, program, "custom shader interface mismatch: " + error);
+            real_DeleteProgram(replacement);
+            DrainErrors();
+            return;
+        }
+    }
 
     // Map every original uniform location to the replacement's location for the same name.
     for (const UniformInfo& info : ActiveUniforms(program)) {
@@ -779,6 +1766,7 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
             entry.locations[size_t(from)] = to;
         }
     }
+    if (drawTime) entry.drawUniforms = UniformCopies(entry, program);
     DrainErrors(); // leave no GL error for the application's own checks
     LIVE_STAGE("build:mapped");
 
@@ -789,11 +1777,108 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
 }
 
 // Sample source on the owning render thread, only when the host asks for an inventory.
+// The caller holds g_mutex. The digest and retained preview outlive the replacement entry.
+void RememberCoverageSource(const Entry& entry) {
+    auto* coverage = entry.coverage.load(std::memory_order_relaxed);
+    if (!coverage || (!entry.sourceRead.load() && !entry.sourceFailed.load())) return;
+    coverage->source = std::make_shared<CoverageSource>(CoverageSource{
+        entry.sourceBytes, entry.sourceDigest, entry.sourceFailed.load(), entry.preview});
+}
+
+void RestoreCoverage(Entry& entry, DrawCoverage& coverage) {
+    entry.coverage.store(&coverage, std::memory_order_relaxed);
+    entry.binds = coverage.binds;
+    entry.draws = coverage.draws;
+    entry.sample = coverage.sample;
+    if (coverage.source) {
+        const auto& source = *coverage.source;
+        entry.sourceBytes = source.bytes;
+        entry.sourceDigest = source.digest;
+        entry.preview = source.preview;
+        entry.sourceFailed.store(source.failed);
+        entry.sourceRead.store(!source.failed);
+    }
+}
+
+DrawCoverage& TrackDraw(Entry& entry) {
+    if (auto* coverage = entry.coverage.load(std::memory_order_relaxed)) return *coverage;
+    std::lock_guard<std::mutex> guard(g_mutex);
+    const Key key{entry.context, entry.program};
+    const auto found = g_boundCoverage.find(key);
+    if (found != g_boundCoverage.end()) {
+        // Usually assigned at bind. A bound entry can also outlive a sweep of its cache slot.
+        entry.coverage.store(found->second, std::memory_order_relaxed);
+        return *found->second;
+    }
+    auto coverage = std::make_unique<DrawCoverage>();
+    coverage->key = key;
+    coverage->binds = entry.binds;
+    coverage->draws = entry.draws;
+    coverage->sample = entry.sample;
+    auto* row = coverage.get();
+    g_drawCoverage.push_back(std::move(coverage));
+    g_boundCoverage.emplace(key, row);
+    entry.coverage.store(row, std::memory_order_relaxed);
+    const auto resident = g_entries.find(key);
+    row->evicted = resident == g_entries.end() || resident->second.get() != &entry;
+    RememberCoverageSource(entry);
+    return *row;
+}
+
+void RetireCoverage(const Key& key) {
+    const auto found = g_boundCoverage.find(key);
+    if (found != g_boundCoverage.end()) {
+        found->second->retired = true;
+        g_boundCoverage.erase(found);
+    }
+}
+
+void WithdrawDrawPrograms(std::map<DrawKey, std::shared_ptr<Entry>>::iterator first,
+                          std::map<DrawKey, std::shared_ptr<Entry>>::iterator last) {
+    for (auto item = first; item != last; ++item) {
+        if (const auto program = item->second->replacement.exchange(0))
+            g_pendingDeletes.emplace_back(item->first.first.first, program);
+    }
+    g_drawEntries.erase(first, last);
+}
+
+void WithdrawProgramDraws(const Key& key) {
+    const auto first = g_drawEntries.lower_bound({key, std::nullopt});
+    auto last = first;
+    while (last != g_drawEntries.end() && last->first.first == key) ++last;
+    WithdrawDrawPrograms(first, last);
+}
+
+static GLuint APIENTRY LiveCreateProgram() {
+    const GLuint program = real_CreateProgram();
+    const auto context = uintptr_t(real_GetCurrentContext());
+    if (!program || !context) return program;
+    const Key key{context, program};
+    std::lock_guard<std::mutex> guard(g_mutex);
+    RetireCoverage(key);
+    WithdrawProgramDraws(key);
+    const auto found = g_entries.find(key);
+    if (found != g_entries.end()) {
+        if (const auto replacement = found->second->replacement.exchange(0)) g_pendingDeletes.emplace_back(context, replacement);
+        g_entries.erase(found);
+    }
+    return program;
+}
+
+static void APIENTRY LiveDeleteProgram(GLuint program) {
+    real_DeleteProgram(program);
+    if (!program || real_IsProgram(program)) return; // a current object may remain usable after delete
+    const auto context = uintptr_t(real_GetCurrentContext());
+    std::lock_guard<std::mutex> guard(g_mutex);
+    RetireCoverage({context, program});
+    WithdrawProgramDraws({context, program});
+}
+
 // Unknown entries stay eligible when the per-interval budget or build lock is busy.
 void ResolveInventorySource(const std::shared_ptr<Entry>& entry) {
     // Live counts are a bounded sample, so give a never-resolved program one attempt
     // per residency rather than re-querying a driver that returns no retained source.
-    if (entry->sourceRead || entry->sourceFailed || g_inventorySourceReads >= kMaxInventorySourceReads) return;
+    if (entry->sourceRead || entry->sourceFailed) return;
     std::unique_lock<std::mutex> build(g_buildMutex, std::try_to_lock);
     if (!build.owns_lock()) return;
     const auto now = std::chrono::steady_clock::now();
@@ -801,13 +1886,7 @@ void ResolveInventorySource(const std::shared_ptr<Entry>& entry) {
         g_sampleBucket = now;
         g_samplesThisPoll = 0;
     }
-    if (g_inventorySourceReads >= kMaxInventorySourceReads || g_samplesThisPoll >= kMaxSourcesPerPoll) return;
-    const Key key{entry->context, entry->program};
-    {
-        std::lock_guard<std::mutex> guard(g_mutex);
-        const auto found = g_entries.find(key);
-        if (found == g_entries.end() || found->second != entry) return;
-    }
+    if (g_samplesThisPoll >= kMaxSourcesPerPoll) return;
     ++g_samplesThisPoll;
     ++g_inventorySourceReads;
     GLuint vertex = 0, fragment = 0;
@@ -819,6 +1898,7 @@ void ResolveInventorySource(const std::shared_ptr<Entry>& entry) {
     }
     std::lock_guard<std::mutex> guard(g_mutex);
     StoreSource(*entry, source, ok);
+    RememberCoverageSource(*entry);
 }
 
 // Deletes replacement programs the application no longer has bound. The context must be current.
@@ -866,6 +1946,8 @@ void Sweep(uintptr_t context) {
             if (found == g_entries.end() || found->second != candidate.second) continue;
             orphan = candidate.second->replacement.exchange(0);
             candidate.second->state.store(kSkipped);
+            RetireCoverage(candidate.first);
+            WithdrawProgramDraws(candidate.first);
             g_entries.erase(found);
             ++g_droppedEntries;
         }
@@ -881,6 +1963,8 @@ void Sweep(uintptr_t context) {
     std::sort(victims.begin(), victims.end());
     for (const auto& victim : victims) {
         if (g_entries.size() <= kMaxInventoryEntries) break;
+        const auto coverage = g_boundCoverage.find(victim.second);
+        if (coverage != g_boundCoverage.end()) coverage->second->evicted = true;
         g_entries.erase(victim.second);
         ++g_droppedEntries;
     }
@@ -893,6 +1977,7 @@ static void APIENTRY LiveUseProgram(GLuint program) {
     const uintptr_t context = (uintptr_t)real_GetCurrentContext();
     if (!context) { real_UseProgram(program); return; }
     Reap(context);
+    if (g_textureWork.load()) ReapTextures(context);
     Sweep(context);
 
     const Key key{context, program};
@@ -905,6 +1990,8 @@ static void APIENTRY LiveUseProgram(GLuint program) {
             entry = std::make_shared<Entry>();
             entry->context = context;
             entry->program = program;
+            const auto coverage = g_boundCoverage.find(key);
+            if (coverage != g_boundCoverage.end()) RestoreCoverage(*entry, *coverage->second);
             g_entries[key] = entry;
             ++g_programsSeen;
         } else {
@@ -915,13 +2002,14 @@ static void APIENTRY LiveUseProgram(GLuint program) {
     }
 
     t_entry = entry;
+    MaybeInspectProgram(context, program, false);
     if (!g_drawsIntercepted) {
         if (const auto epoch = g_sampleEpoch.load()) {
             CountSample(*entry, epoch);
             ResolveInventorySource(entry);
         }
     }
-    if (g_active.load() && entry->generation != g_generation.load()) {
+    if (g_active.load() && !g_drawScoped.load() && entry->generation != g_generation.load()) {
         // Never block another GL thread on a compile: bind the original for this call and retry later.
         std::unique_lock<std::mutex> build(g_buildMutex, std::try_to_lock);
         if (!build.owns_lock()) {
@@ -949,13 +2037,14 @@ static void APIENTRY LiveUseProgram(GLuint program) {
             rebuilt->rule = -1;
             rebuilt->view.clear();
             rebuilt->failure.clear();
+            rebuilt->varyingMismatches.clear();
             rebuilt->locations.clear();
             BuildInto(*rebuilt, program, context, ruleSet);
             GLuint discard = 0;
             {
                 std::lock_guard<std::mutex> guard(g_mutex);
                 const auto found = g_entries.find(key);
-                if (g_generation.load() != generation || !g_active.load()) {
+                if (g_generation.load() != generation || !g_active.load() || g_drawScoped.load()) {
                     discard = rebuilt->replacement.exchange(0);
                 } else if (found != g_entries.end() && found->second->generation == generation) {
                     entry = found->second;
@@ -963,6 +2052,7 @@ static void APIENTRY LiveUseProgram(GLuint program) {
                 } else {
                     g_entries[key] = rebuilt;
                     entry = rebuilt;
+                    RememberCoverageSource(*rebuilt);
                 }
             }
             if (discard) { real_DeleteProgram(discard); ++g_deleted; --g_live; }
@@ -971,7 +2061,7 @@ static void APIENTRY LiveUseProgram(GLuint program) {
 
     t_entry = entry;
     const auto replacement = entry->replacement.load();
-    if (g_active.load() && entry->generation == g_generation.load() && replacement) {
+    if (g_active.load() && !g_drawScoped.load() && entry->generation == g_generation.load() && replacement) {
         t_boundReplacement = replacement;
         ++g_bindsReplacement;
         LIVE_STAGE("bind:replacement");
@@ -1000,17 +2090,150 @@ GLint MapLocation(const Entry& entry, GLint location) {
 void CountDraw() {
     const uintptr_t context = (uintptr_t)real_GetCurrentContext();
     if (!context) return;
+    // An EGL context can migrate between threads with its current program still bound.
+    if (!t_entry || t_entry->context != context) {
+        GLint current = 0;
+        _glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+        if (!current) return; // separable pipelines have no single current program
+        std::lock_guard<std::mutex> guard(g_mutex);
+        const Key key{context, GLuint(current)};
+        const auto original = g_entries.find(key);
+        const auto replacement = std::find_if(g_entries.begin(), g_entries.end(), [&](const auto& item) {
+            return item.first.first == context && item.second->replacement.load() == GLuint(current);
+        });
+        t_boundReplacement = 0;
+        if (original != g_entries.end()) t_entry = original->second;
+        else if (replacement != g_entries.end()) {
+            t_entry = replacement->second;
+            t_boundReplacement = GLuint(current);
+        } else {
+            auto entry = std::make_shared<Entry>();
+            entry->context = context;
+            entry->program = GLuint(current);
+            const auto coverage = g_boundCoverage.find(key);
+            if (coverage != g_boundCoverage.end()) RestoreCoverage(*entry, *coverage->second);
+            entry->lastBind = ++g_sequence;
+            g_entries[key] = entry;
+            t_entry = std::move(entry);
+            ++g_programsSeen;
+        }
+    }
     RestoreWithdrawnProgram(context);
     Reap(context);
     const auto& entry = t_entry;
     if (!entry || entry->context != context) return;
-    ++*entry->draws;
+    auto& coverage = TrackDraw(*entry);
+    ++*coverage.draws;
+    const auto frame = g_presentedFrames.load(std::memory_order_relaxed) + 1;
+    auto previous = coverage.lastDrawFrame.load(std::memory_order_relaxed);
+    while (previous < frame && !coverage.lastDrawFrame.compare_exchange_weak(previous, frame, std::memory_order_relaxed)) {}
     if (t_boundReplacement) ++g_drawsReplacement;
-    if (const auto epoch = g_sampleEpoch.load()) {
-        CountSample(*entry, epoch);
-        ResolveInventorySource(entry);
-    }
+    if (const auto epoch = g_sampleEpoch.load()) CountSample(*entry, epoch);
+    ResolveInventorySource(entry);
 }
+
+std::shared_ptr<Entry> DrawEntry(const Entry& original, GLuint framebuffer) {
+    const Key program{original.context, original.program};
+    std::optional<GLuint> selector;
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        if (!g_drawScoped.load()) return {};
+        if (std::find(g_drawScopes.begin(), g_drawScopes.end(), framebuffer) != g_drawScopes.end())
+            selector = framebuffer;
+        else if (!g_drawFallback) return {};
+        const auto found = g_drawEntries.find({program, selector});
+        if (found != g_drawEntries.end()) return found->second;
+        generation = g_generation.load();
+        if (g_drawEntries.size() >= kMaxRuleSourceReads) return {};
+    }
+
+    std::unique_lock<std::mutex> build(g_buildMutex, std::try_to_lock);
+    if (!build) { ++g_lockSkips; return {}; }
+    const DrawKey key{program, selector};
+    std::vector<rules::Rule> rules;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        if (g_generation.load() != generation) return {};
+        const auto found = g_drawEntries.find(key);
+        if (found != g_drawEntries.end()) return found->second;
+        rules = g_rules;
+    }
+    auto variant = std::make_shared<Entry>();
+    variant->context = original.context;
+    variant->program = original.program;
+    variant->generation = generation;
+    variant->binds = original.binds;
+    variant->draws = original.draws;
+    variant->sample = original.sample;
+    variant->coverage.store(original.coverage.load());
+    BuildInto(*variant, original.program, original.context, rules, true, selector);
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        if (g_generation.load() == generation) {
+            g_drawEntries.emplace(key, variant);
+            RememberCoverageSource(*variant);
+            return variant;
+        }
+    }
+    if (const auto discard = variant->replacement.exchange(0)) {
+        real_DeleteProgram(discard);
+        ++g_deleted;
+        --g_live;
+    }
+    return {};
+}
+
+class ScopedDrawProgram {
+public:
+    ScopedDrawProgram() {
+        if (!g_drawScoped.load() || !t_entry || t_boundReplacement ||
+            t_entry->context != uintptr_t(real_GetCurrentContext())) return;
+        GLint framebuffer = 0;
+        _glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        const auto entry = DrawEntry(*t_entry, GLuint(framebuffer));
+        if (!entry || entry->generation != g_generation.load()) return;
+        const GLuint replacement = entry->replacement.load();
+        if (!replacement) return;
+        if (entry->es3) {
+            GLboolean feedback = GL_FALSE;
+            _glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback);
+            if (feedback) return;
+            for (const auto& block : entry->drawBlocks) {
+                GLint binding = 0;
+                real_GetActiveUniformBlockiv(entry->program, block.first, GL_UNIFORM_BLOCK_BINDING, &binding);
+                real_UniformBlockBinding(replacement, block.second, GLuint(binding));
+            }
+        }
+        original_ = entry->program;
+        real_UseProgram(replacement);
+        SyncUniforms(entry->drawUniforms, original_);
+        t_boundReplacement = replacement; // texture and inspection hooks see the actual executable
+        ++g_bindsReplacement;
+        ++g_drawsReplacement;
+        ++entry->scopedDraws;
+    }
+    ~ScopedDrawProgram() {
+        if (original_) {
+            real_UseProgram(original_);
+            t_boundReplacement = 0;
+        }
+    }
+private:
+    GLuint original_ = 0;
+};
+
+class DrawDiagnostics {
+public:
+    DrawDiagnostics() {
+        if (g_inspectionArmed.load() && t_entry && t_entry->context == uintptr_t(real_GetCurrentContext()))
+            MaybeInspectProgram(t_entry->context, t_entry->program, true);
+        texture_.emplace();
+    }
+private:
+    ScopedDrawProgram shader_;
+    std::optional<ScopedTextureOverride> texture_;
+};
 
 struct DensityFeedback {
     GLint original = 0, oldFeedback = 0, oldBuffer = 0;
@@ -1150,6 +2373,8 @@ std::string CaptureDensity(DensitySample& sample, GLsizei count, bool indexed, c
     if (!_glUnmapBuffer(GL_TRANSFORM_FEEDBACK_BUFFER) ||
         !std::all_of(sample.positions.begin(), sample.positions.end(), [](float value) { return std::isfinite(value); }))
         return "transform feedback returned invalid clip positions";
+    if (std::all_of(sample.positions.begin(), sample.positions.end(), [](float value) { return value == 0.0f; }))
+        return "transform feedback returned only zero clip coordinates";
     sample.indexed = indexed;
     return {};
 }
@@ -1171,17 +2396,63 @@ static void APIENTRY LiveDrawArrays(GLenum mode, GLint first, GLsizei count) {
     CountDraw();
     const auto draw = [&] { real_DrawArrays(mode, first, count); };
     MaybeSampleDensity(mode, count, false, draw);
+    const DrawDiagnostics diagnostics;
     draw();
 }
 static void APIENTRY LiveDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     CountDraw();
     const auto draw = [&] { real_DrawElements(mode, count, type, indices); };
     MaybeSampleDensity(mode, count, true, draw);
+    const DrawDiagnostics diagnostics;
     draw();
 }
-static void APIENTRY LiveDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) { CountDraw(); real_DrawRangeElements(mode, start, end, count, type, indices); }
-static void APIENTRY LiveDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) { CountDraw(); real_DrawArraysInstanced(mode, first, count, instances); }
-static void APIENTRY LiveDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) { CountDraw(); real_DrawElementsInstanced(mode, count, type, indices, instances); }
+static void APIENTRY LiveDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
+    CountDraw();
+    const DrawDiagnostics diagnostics;
+    real_DrawRangeElements(mode, start, end, count, type, indices);
+}
+static void APIENTRY LiveDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+    CountDraw();
+    const DrawDiagnostics diagnostics;
+    real_DrawArraysInstanced(mode, first, count, instances);
+}
+static void APIENTRY LiveDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instances) {
+    CountDraw();
+    const DrawDiagnostics diagnostics;
+    real_DrawElementsInstanced(mode, count, type, indices, instances);
+}
+
+template<typename Signature, Signature& Dispatch>
+struct ObservedDraw;
+
+template<typename... Args, void(APIENTRY *&Dispatch)(Args...)>
+struct ObservedDraw<void(APIENTRY *)(Args...), Dispatch> {
+    static inline void(APIENTRY *real)(Args...) = nullptr;
+    static void APIENTRY Call(Args... args) {
+        CountDraw();
+        const DrawDiagnostics diagnostics;
+        real(args...);
+    }
+    static void Install() {
+        if (Dispatch) {
+            real = Dispatch;
+            Dispatch = Call;
+        }
+    }
+};
+
+static EGLBoolean EGLAPIENTRY LiveSwapBuffers(EGLDisplay display, EGLSurface surface) {
+    const auto result = real_SwapBuffers(display, surface);
+    if (result == EGL_TRUE) g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
+    return result;
+}
+
+template<auto& RealSwap>
+EGLBoolean EGLAPIENTRY LiveSwapWithDamage(EGLDisplay display, EGLSurface surface, const EGLint* rects, EGLint count) {
+    const auto result = RealSwap(display, surface, rects, count);
+    if (result == EGL_TRUE) g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
+    return result;
+}
 
 // --- Status -------------------------------------------------------------------------------------------------
 
@@ -1189,11 +2460,112 @@ std::string Json(const std::string& value) { return gles_agent::JsonEscape(value
 
 struct Row {
     uintptr_t context; GLuint program; uint64_t binds, draws; uint32_t recent; int state; size_t bytes; uint64_t digest;
-    bool sourceRead, sourceFailed, current; std::string view, preview, failure;
+    bool sourceRead, sourceFailed, current; std::string view, preview, failure, varyingMismatches;
+    bool drawVariant = false;
+    std::optional<GLuint> drawFbo;
+    uint64_t scopedDraws = 0;
 };
 
+struct InventoryRow {
+    Key key;
+    uint64_t binds = 0, draws = 0, lastFrame = 0;
+    uint32_t recent = 0;
+    std::shared_ptr<const CoverageSource> source;
+    bool cached = false, evicted = false, retired = false, replaced = false, ordinarilyListed = false;
+    std::string view;
+};
+
+struct InventorySnapshot {
+    std::string id;
+    unsigned limit = 0, frames = 0;
+    bool drawn = false, unlisted = false;
+    uint64_t currentFrame = 0, completedFrames = 0;
+    size_t observed = 0, evicted = 0, outsideCache = 0, retired = 0, unresolved = 0;
+    size_t omitted = 0, sampledOmitted = 0, latestOmitted = 0;
+    std::vector<InventoryRow> rows;
+};
+
+InventorySnapshot g_inventorySnapshot; // control thread only, replaced at the next new query
+
+InventorySnapshot SampleInventory(const PendingStatus& query, uint32_t epoch) {
+    InventorySnapshot snapshot;
+    snapshot.id = query.id;
+    snapshot.limit = query.limit ? query.limit : unsigned(kMaxInventoryEntries);
+    snapshot.frames = query.frames;
+    snapshot.drawn = query.drawn;
+    snapshot.unlisted = query.unlisted;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        snapshot.rows.reserve(g_drawCoverage.size());
+        for (const auto& item : g_drawCoverage) {
+            const auto& coverage = *item;
+            const auto sample = coverage.sample->load(std::memory_order_relaxed);
+            const auto recent = uint32_t(sample >> 32) == epoch ? uint32_t(sample) : 0;
+            const auto found = g_entries.find(coverage.key);
+            const bool cached = found != g_entries.end() && found->second->coverage.load() == &coverage;
+            const bool replaced = cached && found->second->replacement.load() && found->second->generation == g_generation.load();
+            snapshot.rows.push_back({coverage.key, coverage.binds->load(), coverage.draws->load(), coverage.lastDrawFrame.load(),
+                recent, coverage.source, cached, coverage.evicted, coverage.retired, replaced, false,
+                replaced ? found->second->view : std::string{}});
+        }
+        snapshot.completedFrames = g_presentedFrames.load(std::memory_order_relaxed);
+        snapshot.currentFrame = snapshot.completedFrames + 1;
+    }
+    std::stable_sort(snapshot.rows.begin(), snapshot.rows.end(), [](const InventoryRow& a, const InventoryRow& b) {
+        if (a.recent != b.recent) return a.recent > b.recent;
+        if (a.recent == 0 && a.lastFrame != b.lastFrame) return a.lastFrame > b.lastFrame;
+        if (a.draws != b.draws) return a.draws > b.draws;
+        return a.key < b.key;
+    });
+    snapshot.observed = snapshot.rows.size();
+    for (size_t i = 0; i < snapshot.rows.size(); ++i) {
+        auto& row = snapshot.rows[i];
+        row.ordinarilyListed = i < kMaxInventoryEntries && row.recent > 0;
+        snapshot.evicted += row.evicted;
+        snapshot.outsideCache += !row.cached;
+        snapshot.retired += row.retired;
+        snapshot.unresolved += !row.source || row.source->failed;
+        if (!row.ordinarilyListed) {
+            ++snapshot.omitted;
+            snapshot.sampledOmitted += row.recent > 0;
+            snapshot.latestOmitted += row.lastFrame >= snapshot.currentFrame - 1;
+        }
+    }
+    const auto firstFrame = snapshot.completedFrames >= query.frames ? snapshot.completedFrames - query.frames + 1 : 1;
+    snapshot.rows.erase(std::remove_if(snapshot.rows.begin(), snapshot.rows.end(), [&](const InventoryRow& row) {
+        if (query.unlisted && row.ordinarilyListed) return true;
+        if (query.frames && row.lastFrame < firstFrame) return true;
+        return !query.drawn && !query.unlisted && !query.frames && row.recent == 0;
+    }), snapshot.rows.end());
+    return snapshot;
+}
+
+void WriteInventoryRow(std::ostream& out, const InventoryRow& row) {
+    const auto context = Hex16(uint64_t(row.key.first));
+    const auto digest = Hex16(row.source ? row.source->digest : 0);
+    const bool resolved = row.source && !row.source->failed;
+    out << "{\"identity\":\"" << context << ":" << row.key.second << ":" << digest
+        << "\",\"context\":\"" << context << "\",\"program\":" << row.key.second
+        << ",\"binds\":" << row.binds << ",\"draws\":" << row.draws
+        << ",\"sample_count\":" << row.recent << ",\"last_draw_frame\":" << row.lastFrame
+        << ",\"in_entry_cache\":" << (row.cached ? "true" : "false")
+        << ",\"evicted_from_entry_cache\":" << (row.evicted ? "true" : "false")
+        << ",\"retired\":" << (row.retired ? "true" : "false")
+        << ",\"ordinary_first_page\":" << (row.ordinarilyListed ? "true" : "false")
+        << ",\"identity_resolved\":" << (resolved ? "true" : "false")
+        << ",\"replaced\":" << (row.replaced ? "true" : "false")
+        << ",\"state\":\"" << (row.replaced ? "replaced" : "original") << "\",\"view\":\"" << Json(row.view)
+        << "\",\"fragment_bytes\":" << (row.source ? row.source->bytes : 0)
+        << ",\"fragment_digest\":\"" << digest << "\",\"preview\":";
+    if (resolved) out << "\"" << Json(row.source->preview) << "\""; else out << "null";
+    const char* reason = resolved ? "" : row.source ? "fragment source unavailable from driver" :
+        "source not resolved within the draw-time budget";
+    out << ",\"preview_reason\":\"" << reason << "\"}";
+}
+
 void WriteStatus(const std::string& requestId, const std::string& action, const std::string& errorCode, const std::string& error,
-                 uint32_t inventoryEpoch = 0, const DensitySample* density = nullptr) {
+                 uint32_t inventoryEpoch = 0, const DensitySample* density = nullptr, const InspectionSample* inspection = nullptr,
+                 const InventorySnapshot* inventory = nullptr, size_t offset = 0) {
     std::vector<Row> rows;
     std::vector<rules::Rule> active;
     size_t pendingDeletes = 0, live = 0, retained = 0;
@@ -1208,7 +2580,17 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             if (inventoryEpoch && recent == 0) continue;
             rows.push_back({item.first.first, item.first.second, entry.binds->load(), entry.draws->load(), recent,
                             entry.state.load(), entry.sourceBytes, entry.sourceDigest, entry.sourceRead.load(),
-                            entry.sourceFailed.load(), entry.generation == g_generation.load(), entry.view, entry.preview, entry.failure});
+                            entry.sourceFailed.load(), entry.generation == g_generation.load(), entry.view, entry.preview,
+                            entry.failure, entry.varyingMismatches});
+        }
+        for (const auto& item : g_drawEntries) {
+            const auto& entry = *item.second;
+            if (entry.replacement.load()) ++live;
+            if (inventoryEpoch || (entry.failure.empty() && !entry.replacement.load())) continue;
+            rows.push_back({entry.context, entry.program, entry.binds->load(), entry.draws->load(), 0,
+                            entry.state.load(), entry.sourceBytes, entry.sourceDigest, entry.sourceRead.load(),
+                            entry.sourceFailed.load(), entry.generation == g_generation.load(), entry.view, entry.preview,
+                            entry.failure, entry.varyingMismatches, true, item.first.second, entry.scopedDraws.load()});
         }
         retained = g_entries.size();
         active = g_rules;
@@ -1241,25 +2623,88 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
         out << (i ? "," : "") << "{\"enabled\":" << (rule.enabled ? "true" : "false") << ",\"view\":\"" << Json(rule.view) << "\""
             << ",\"all\":" << (rule.all ? "true" : "false")
             << ",\"match\":\"" << Json(rule.match) << "\",\"identity\":\"" << Json(rule.identity) << "\""
-            << ",\"varying\":\"" << Json(rule.varying) << "\",\"scale\":" << rule.scale;
-        if (rule.colorSlot) {
-            char color[8];
-            snprintf(color, sizeof color, "#%06x", unsigned(rules::kProgramIdPalette[rule.colorSlot - 1]));
-            out << ",\"color_slot\":" << rule.colorSlot << ",\"diagnostic_rgb\":\"" << color << "\"";
+            << ",\"varying\":\"" << Json(rule.varying) << "\"";
+        if (rule.autoScale)
+            out << ",\"auto_scale\":true,\"target_cell_pixels\":" << kUvTargetCellPixels << ",\"legacy_scale\":" << rule.scale;
+        else out << ",\"scale\":" << rule.scale;
+        if (rule.inheritInputs) out << ",\"inherit_inputs\":true";
+        if (rule.drawFbo) out << ",\"draw_fbo\":" << *rule.drawFbo;
+        if (rule.colorSlot)
+            out << ",\"color_slot\":" << rule.colorSlot << ",\"diagnostic_rgb\":\"" << rules::FormatColor(rules::kProgramIdPalette[rule.colorSlot - 1]) << "\"";
+        if (rules::ColorView(rule.view)) {
+            const auto color = rules::FormatColor(rule.color);
+            out << ",\"color\":\"" << color << "\",\"diagnostic_rgb\":\"" << color << "\"";
         }
+        if (rule.view == "tint") out << ",\"strength\":" << rule.strength;
+        if (rule.vertexSource) out << ",\"vertex_source_sha256\":\"" << ShaderDigest(*rule.vertexSource) << "\"";
+        if (rule.fragmentSource) out << ",\"fragment_source_sha256\":\"" << ShaderDigest(*rule.fragmentSource) << "\"";
         out << '}';
     }
     out << "],\"inventory_sample\":";
-    if (inventoryEpoch) out << "{\"duration_ms\":" << kInventorySampleTime.count()
+    const size_t pageEnd = inventory ? std::min(inventory->rows.size(), offset + inventory->limit) : 0;
+    if (inventory) out << "{\"duration_ms\":" << kInventorySampleTime.count()
+        << ",\"counted\":\"draws\",\"entries\":" << pageEnd - offset
+        << ",\"truncated\":" << (pageEnd < inventory->rows.size() ? "true" : "false") << "}";
+    else if (inventoryEpoch) out << "{\"duration_ms\":" << kInventorySampleTime.count()
         << ",\"counted\":\"" << (g_drawsIntercepted ? "draws" : "binds") << "\",\"entries\":" << published(rows.size())
         << ",\"truncated\":" << (rows.size() > published(rows.size()) ? "true" : "false") << "}";
     else out << "null";
+    if (inventory) {
+        out << ",\"inventory_page\":{\"snapshot\":\"" << Json(inventory->id)
+            << "\",\"offset\":" << offset << ",\"limit\":" << inventory->limit << ",\"matched\":" << inventory->rows.size()
+            << ",\"next_cursor\":";
+        if (pageEnd < inventory->rows.size()) out << "\"" << Json(inventory->id) << "." << pageEnd << "\"";
+        else out << "null";
+        out << "},\"inventory_coverage\":{\"drawn\":" << inventory->observed
+            << ",\"drawn_evicted\":" << inventory->evicted << ",\"drawn_outside_cache\":" << inventory->outsideCache
+            << ",\"retired\":" << inventory->retired << ",\"identity_unresolved\":" << inventory->unresolved
+            << ",\"drawn_outside_first_page\":" << inventory->omitted
+            << ",\"sampled_outside_first_page\":" << inventory->sampledOmitted
+            << ",\"latest_intervals_outside_first_page\":" << inventory->latestOmitted
+            << ",\"completed_frames\":" << inventory->completedFrames << ",\"current_frame\":" << inventory->currentFrame
+            << ",\"filter_drawn\":" << (inventory->drawn ? "true" : "false") << ",\"filter_last_frames\":" << inventory->frames
+            << ",\"filter_unlisted\":" << (inventory->unlisted ? "true" : "false") << "}";
+    }
+    std::shared_ptr<TextureOverride> texture;
+    {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        texture = g_activeTexture;
+    }
+    out << ",\"texture_override\":";
+    if (texture) {
+        out << "{\"identity\":\"" << Json(texture->target.identity) << "\",\"uniform\":\"" << Json(texture->uniform)
+            << "\",\"original_texture\":" << texture->original << ",\"replacement_texture\":" << texture->replacement
+            << ",\"mip\":" << texture->level << ",\"width\":" << texture->layout.width << ",\"height\":" << texture->layout.height
+            << ",\"internal_format\":" << texture->format << ",\"sha256\":\"" << texture->digest
+            << "\",\"matching_draws\":" << texture->draws.load(std::memory_order_relaxed) << '}';
+    } else out << "null";
     if (density) {
         out << ",\"density_sample\":{\"schema\":\"gles-live-density-sample/1\",\"identity\":\"" << Json(density->target.identity)
             << "\",\"function\":\"" << (density->indexed ? "glDrawElements" : "glDrawArrays")
             << "\",\"vertices\":" << density->positions.size() / 4 << ",\"viewport\":[";
         for (size_t i = 0; i < density->viewport.size(); ++i) out << (i ? "," : "") << density->viewport[i];
         out << "]}";
+    }
+    if (inspection) {
+        out << ",\"program_inspection\":{\"schema\":\"gles-live-program-inspection/1\",\"identity\":\""
+            << Json(inspection->target.identity) << "\",\"interface\":" << inspection->interface
+            << ",\"vertex_bytes\":" << inspection->vertex.size()
+            << ",\"vertex_sha256\":\"" << (inspection->vertex.empty() ? "" : ShaderDigest(inspection->vertex))
+            << "\",\"fragment_bytes\":" << inspection->fragment.size()
+            << ",\"fragment_sha256\":\"" << ShaderDigest(inspection->fragment) << "\"";
+        if (!inspection->textureSampler.empty()) {
+            out << ",\"texture_preview\":{\"uniform\":\"" << Json(inspection->textureSampler) << "\""
+                << ",\"layer\":" << inspection->textureLayer
+                << ",\"face\":" << inspection->textureFace << ",\"capture_ms\":" << inspection->textureMilliseconds;
+            if (inspection->textureMip) out << ",\"mip\":" << *inspection->textureMip;
+            if (inspection->textureFullSize) out << ",\"full_size\":true,\"color_encoding\":\"" <<
+                (inspection->textureSrgb ? "srgb" : "sampled") << "\"";
+            if (inspection->pixels.empty()) out << ",\"unavailable\":\"" << Json(inspection->textureError) << "\"";
+            else out << ",\"width\":" << inspection->textureWidth << ",\"height\":" << inspection->textureHeight
+                     << ",\"encoding\":\"rgba8-sampled\",\"sha256\":\"" << ShaderDigest(inspection->pixels) << "\"";
+            out << '}';
+        }
+        out << '}';
     }
     out << ",\"counters\":{"
         << "\"programs_seen\":" << g_programsSeen.load() << ",\"inventory_entries\":" << retained
@@ -1277,7 +2722,12 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
         << ",\"rule_sources_read\":" << g_ruleSourceReads.load()
         << ",\"inventory_source_attempts\":" << g_inventorySourceReads.load()
         << "},\"last_failure\":\"" << Json(g_lastFailure) << "\",\"programs\":[";
-    for (size_t i = 0; i < published(rows.size()); ++i) {
+    if (inventory) {
+        for (size_t i = offset; i < pageEnd; ++i) {
+            if (i != offset) out << ',';
+            WriteInventoryRow(out, inventory->rows[i]);
+        }
+    } else for (size_t i = 0; i < published(rows.size()); ++i) {
         const Row& row = rows[i];
         const std::string identity = Hex16(uint64_t(row.context)) + ":" + std::to_string(row.program) + ":" + Hex16(row.digest);
         out << (i ? "," : "") << "{\"identity\":\"" << identity << "\",\"context\":\"" << Hex16(uint64_t(row.context)) << "\""
@@ -1290,9 +2740,13 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             << ",\"fragment_bytes\":" << row.bytes << ",\"fragment_digest\":\"" << Hex16(row.digest) << "\""
             << ",\"preview\":";
         if (row.sourceRead) out << "\"" << Json(row.preview) << "\""; else out << "null";
-        const char* reason = row.sourceRead ? "" : row.sourceFailed ? "fragment source unavailable from driver" :
-            g_inventorySourceReads >= kMaxInventorySourceReads ? "session inventory source budget exhausted" : "not resolved in this sample";
+        const char* reason = row.sourceRead ? "" : row.sourceFailed ? "fragment source unavailable from driver" : "not resolved in this sample";
         out << ",\"preview_reason\":\"" << reason << "\"";
+        if (row.drawVariant) {
+            out << ",\"draw_fbo\":";
+            if (row.drawFbo) out << *row.drawFbo; else out << "null";
+            out << ",\"scoped_draws\":" << row.scopedDraws;
+        }
         if (!row.failure.empty() && row.current) out << ",\"failure\":\"" << Json(row.failure) << "\"";
         out << "}";
     }
@@ -1301,7 +2755,11 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
     for (const Row& row : rows) {
         if (row.failure.empty() || !row.current || failures >= kMaxFailuresPublished) continue;
         out << (failures++ ? "," : "") << "{\"identity\":\"" << Hex16(uint64_t(row.context)) << ":" << row.program << ":" << Hex16(row.digest)
-            << "\",\"program\":" << row.program << ",\"view\":\"" << Json(row.view) << "\",\"message\":\"" << Json(row.failure) << "\"}";
+            << "\",\"program\":" << row.program << ",\"view\":\"" << Json(row.view) << "\",\"message\":\"" << Json(row.failure) << "\"";
+        if (!row.varyingMismatches.empty())
+            out << ",\"varying_mismatches_basis\":\"retained_and_submitted_glsl_declarations\",\"varying_mismatches\":" << row.varyingMismatches;
+        if (row.drawVariant && row.drawFbo) out << ",\"draw_fbo\":" << *row.drawFbo;
+        out << '}';
     }
     out << "]}";
     const std::string path = g_directory + "/" + kStatusFile;
@@ -1311,6 +2769,17 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
         if (!file) return;
     }
     rename((path + ".partial").c_str(), path.c_str());
+}
+
+bool PublishDiagnosticFile(const char* name, const void* data, size_t bytes) {
+    const auto path = g_directory + "/" + name;
+    const auto pending = path + ".partial";
+    std::ofstream file(pending, std::ios::binary | std::ios::trunc);
+    file.write(static_cast<const char*>(data), std::streamsize(bytes));
+    file.close();
+    if (file && rename(pending.c_str(), path.c_str()) == 0) return true;
+    unlink(pending.c_str());
+    return false;
 }
 
 void PublishDensity() {
@@ -1328,26 +2797,99 @@ void PublishDensity() {
         WriteStatus(sample->id, "density", "density_unavailable", sample->error);
         return;
     }
-    const auto path = g_directory + "/" + kDensityFile;
-    const auto pending = path + ".partial";
-    std::ofstream file(pending, std::ios::binary | std::ios::trunc);
-    file.write(reinterpret_cast<const char*>(sample->positions.data()), sample->positions.size() * sizeof(float));
-    file.close();
-    if (!file || rename(pending.c_str(), path.c_str()) != 0) {
-        unlink(pending.c_str());
+    if (!PublishDiagnosticFile(kDensityFile, sample->positions.data(), sample->positions.size() * sizeof(float))) {
         WriteStatus(sample->id, "density", "density_unavailable", "Could not publish transform feedback positions");
         return;
     }
     WriteStatus(sample->id, "density", "", "", 0, sample.get());
 }
 
+void PublishInspection() {
+    const auto sample = std::atomic_load(&g_inspection);
+    if (!sample) return;
+    const bool done = sample->done.load();
+    if (!done && std::chrono::steady_clock::now() < sample->deadline) return;
+    g_inspectionArmed.store(false);
+    std::atomic_store(&g_inspection, std::shared_ptr<InspectionSample>{});
+    if (!done) {
+        WriteStatus(sample->id, "inspect", "inspection_unavailable", "The selected program did not draw or rebind within 5 seconds");
+    } else if (!sample->error.empty()) {
+        WriteStatus(sample->id, "inspect", "inspection_unavailable", sample->error);
+    } else if ((!sample->vertex.empty() && !PublishDiagnosticFile(kVertexFile, sample->vertex.data(), sample->vertex.size())) ||
+               !PublishDiagnosticFile(kFragmentFile, sample->fragment.data(), sample->fragment.size()) ||
+               (!sample->pixels.empty() && !PublishDiagnosticFile(kTextureFile, sample->pixels.data(), sample->pixels.size()))) {
+        WriteStatus(sample->id, "inspect", "inspection_unavailable", "Could not publish the program inspection artifacts");
+    } else {
+        WriteStatus(sample->id, "inspect", "", "", 0, nullptr, sample.get());
+    }
+}
+
+void PublishTextureOverride() {
+    std::string id, error;
+    {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        if (!g_pendingTexture || (!g_pendingTexture->done &&
+            std::chrono::steady_clock::now() < g_pendingTexture->deadline)) return;
+        id = g_pendingTexture->id;
+        error = g_pendingTexture->done ? g_pendingTexture->error : "No matching draw bound the selected texture within 5 seconds";
+        g_pendingTexture.reset();
+        UpdateTextureWork();
+    }
+    WriteStatus(id, "texture-apply", error.empty() ? "" : "texture_unavailable", error);
+}
+
+void QueueTextureOverride(const rules::Request& request) {
+    const auto& id = request.requestId;
+    if (!g_drawsIntercepted || !real_DeleteTextures || std::string_view(gles_agent::HookProfileName()) != "full") {
+        WriteStatus(id, "texture-apply", "texture_unavailable", "Texture replacement requires the full hook profile and draw interception");
+        return;
+    }
+    const auto path = g_directory + "/diag-texture-" + id + ".bin";
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto bytes = request.textureLayout.Bytes();
+    std::string pixels;
+    if (input.tellg() == std::streamoff(bytes)) {
+        pixels.resize(bytes);
+        input.seekg(0);
+        input.read(pixels.data(), std::streamsize(bytes));
+        if (!input) pixels.clear();
+    }
+    input.close();
+    unlink(path.c_str());
+    if (pixels.size() != bytes || ShaderDigest(pixels) != request.textureDigest) {
+        WriteStatus(id, "texture-apply", "texture_unavailable", "Texture payload is missing, incomplete, or has the wrong digest");
+        return;
+    }
+    auto replacement = std::make_shared<TextureOverride>();
+    replacement->id = id;
+    replacement->uniform = request.textureSampler;
+    replacement->digest = request.textureDigest;
+    replacement->pixels = std::move(pixels);
+    replacement->target = request.programTarget;
+    replacement->layout = request.textureLayout;
+    replacement->original = request.textureObject;
+    replacement->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::lock_guard<std::mutex> lock(g_textureMutex);
+    g_pendingTexture = std::move(replacement);
+    UpdateTextureWork();
+}
+
 void ApplyRequest(const rules::Request& request) {
     size_t reaped = 0;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
+        WithdrawDrawPrograms(g_drawEntries.begin(), g_drawEntries.end());
+        g_drawScopes.clear();
+        g_drawFallback = false;
+        for (const auto& rule : request.rules) {
+            if (!rule.enabled) continue;
+            if (rule.drawFbo) g_drawScopes.push_back(*rule.drawFbo);
+            else g_drawFallback = true;
+        }
+        const bool drawScoped = !g_drawScopes.empty();
         g_rules = request.rules;
         g_buildsThisGeneration.store(0);
-        if (request.clear) {
+        if (request.clear || drawScoped) {
             // Clearing must leave no replacement program: take every one out of its entry now and
             // delete it on the owning context's next GL call, which also binds originals again.
             for (auto& item : g_entries) {
@@ -1359,6 +2901,7 @@ void ApplyRequest(const rules::Request& request) {
             }
         }
         g_generation.fetch_add(1);
+        g_drawScoped.store(drawScoped);
         g_active.store(!request.clear);
     }
     gles_agent::Note("live diagnostics: " + (request.clear ? std::string("rule set cleared, ")
@@ -1394,6 +2937,10 @@ void Install(const std::string& jobDirectory) {
     LIVE_BIND(DrawArrays, _glDrawArrays); LIVE_BIND(DrawElements, _glDrawElements);
     LIVE_BIND(DrawRangeElements, _glDrawRangeElements); LIVE_BIND(DrawArraysInstanced, _glDrawArraysInstanced);
     LIVE_BIND(DrawElementsInstanced, _glDrawElementsInstanced);
+    LIVE_BIND(DeleteTextures, _glDeleteTextures);
+    LIVE_BIND(SwapBuffers, _eglSwapBuffers);
+    LIVE_BIND(SwapBuffersWithDamageKHR, _eglSwapBuffersWithDamageKHR);
+    LIVE_BIND(SwapBuffersWithDamageEXT, _eglSwapBuffersWithDamageEXT);
 #undef LIVE_BIND
     if (!Ready()) {
         gles_agent::Note("live diagnostics disabled: a required GL entry point is missing");
@@ -1413,6 +2960,7 @@ void Install(const std::string& jobDirectory) {
     LIVE_SWAP(UniformMatrix3x4fv); LIVE_SWAP(UniformMatrix4x2fv); LIVE_SWAP(UniformMatrix4x3fv);
 #undef LIVE_SWAP
     _glUseProgram = LiveUseProgram;
+    if (real_DeleteTextures && std::string_view(gles_agent::HookProfileName()) == "full") _glDeleteTextures = LiveDeleteTextures;
     _glUniformBlockBinding = LiveUniformBlockBinding;
     // Draw counts exist only when the profile hooked the draw entry points in the application.
     const auto& config = gles_agent::CurrentConfig();
@@ -1424,6 +2972,17 @@ void Install(const std::string& jobDirectory) {
         if (real_DrawRangeElements) _glDrawRangeElements = LiveDrawRangeElements;
         if (real_DrawArraysInstanced) _glDrawArraysInstanced = LiveDrawArraysInstanced;
         if (real_DrawElementsInstanced) _glDrawElementsInstanced = LiveDrawElementsInstanced;
+#define GFX_INSTALL_DRAW(name) \
+        if (gles_agent::HookProfileSelects(config, #name)) ObservedDraw<decltype(_##name), _##name>::Install();
+        GFX_GLES_EXTRA_DRAW_SYMBOLS(GFX_INSTALL_DRAW)
+#undef GFX_INSTALL_DRAW
+        if (real_SwapBuffers && gles_agent::HookProfileSelects(config, "eglSwapBuffers")) _eglSwapBuffers = LiveSwapBuffers;
+        if (real_SwapBuffersWithDamageKHR && gles_agent::HookProfileSelects(config, "eglSwapBuffersWithDamageKHR"))
+            _eglSwapBuffersWithDamageKHR = LiveSwapWithDamage<real_SwapBuffersWithDamageKHR>;
+        if (real_SwapBuffersWithDamageEXT && gles_agent::HookProfileSelects(config, "eglSwapBuffersWithDamageEXT"))
+            _eglSwapBuffersWithDamageEXT = LiveSwapWithDamage<real_SwapBuffersWithDamageEXT>;
+        if (gles_agent::HookProfileSelects(config, "glCreateProgram")) _glCreateProgram = LiveCreateProgram;
+        if (gles_agent::HookProfileSelects(config, "glDeleteProgram")) _glDeleteProgram = LiveDeleteProgram;
     }
     g_uniformHooks = installedUniformHooks;
     gles_agent::Note("live diagnostics installed, draw interception " + std::string(g_drawsIntercepted ? "on" : "off") +
@@ -1433,14 +2992,30 @@ void Install(const std::string& jobDirectory) {
 void Poll() {
     if (!g_installed || !Ready()) return;
     PublishDensity();
+    PublishInspection();
+    PublishTextureOverride();
     std::string text;
     {
-        std::ifstream input(g_directory + "/" + kControlFile);
-        if (input) text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        std::ifstream input(g_directory + "/" + kControlFile, std::ios::binary | std::ios::ate);
+        const auto size = std::streamoff(input.tellg());
+        if (size > 0 && size <= std::streamoff(rules::kMaxRequestBytes)) {
+            text.resize(size_t(size));
+            input.seekg(0);
+            input.read(text.data(), std::streamsize(text.size()));
+            if (!input) text.clear();
+        }
     }
     if (!g_pendingStatus.id.empty() && std::chrono::steady_clock::now() >= g_pendingStatus.due) {
         const auto epoch = g_pendingStatus.action == "list" ? g_sampleEpoch.exchange(0) : 0;
-        WriteStatus(g_pendingStatus.id, g_pendingStatus.action, "", "", epoch);
+        if (epoch && g_drawsIntercepted) {
+            g_inventorySnapshot = SampleInventory(g_pendingStatus, epoch);
+            if (g_pendingStatus.frames && !g_inventorySnapshot.completedFrames) {
+                g_inventorySnapshot = {};
+                WriteStatus(g_pendingStatus.id, "list", "inventory_unavailable", "No successful EGL presentations have been observed");
+            } else {
+                WriteStatus(g_pendingStatus.id, "list", "", "", 0, nullptr, nullptr, &g_inventorySnapshot);
+            }
+        } else WriteStatus(g_pendingStatus.id, g_pendingStatus.action, "", "", epoch);
         g_pendingStatus.id.clear();
     }
     if (text.empty()) {
@@ -1451,43 +3026,107 @@ void Poll() {
         }
         return;
     }
-    const auto request = rules::Parse(text, kControlSchema, kProtocolVersion);
     // A request with no usable ID still needs an explicit answer; it is named by its error.
-    const std::string id = request.requestId.empty() ? "-" : request.requestId;
+    std::string id;
+    if (!rules::Field(text, "request_id", id) || id.empty() || id.size() > 64) id = "-";
     if (id == g_handledRequest) return;
     g_handledRequest = id;
+    const auto request = rules::Parse(text, kControlSchema, kProtocolVersion);
     if (g_densityArmed.exchange(false)) std::atomic_store(&g_density, std::shared_ptr<DensitySample>{});
+    if (g_inspectionArmed.exchange(false)) std::atomic_store(&g_inspection, std::shared_ptr<InspectionSample>{});
     if (!request.valid) {
         gles_agent::Note("live diagnostics: rejected request " + id + ": " + request.error);
         WriteStatus(id, "", request.errorCode, request.error);
         return;
     }
     if (request.action == "list") {
+        if (!request.inventoryCursor.empty()) {
+            const auto& cursor = request.inventoryCursor;
+            const auto prefix = g_inventorySnapshot.id + ".";
+            size_t offset = 0;
+            const auto end = cursor.data() + cursor.size();
+            if (g_inventorySnapshot.limit && cursor.size() > prefix.size() && cursor.compare(0, prefix.size(), prefix) == 0) {
+                const auto parsed = std::from_chars(cursor.data() + prefix.size(), end, offset);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && offset && offset < g_inventorySnapshot.rows.size() &&
+                    offset % g_inventorySnapshot.limit == 0) {
+                    WriteStatus(id, "list", "", "", 0, nullptr, nullptr, &g_inventorySnapshot, offset);
+                    return;
+                }
+            }
+            WriteStatus(id, "list", "inventory_cursor_expired", "Start a new live-list query to obtain a current cursor");
+            return;
+        }
+        if (!g_drawsIntercepted && (request.inventoryDrawn || request.inventoryUnlisted || request.inventoryFrames || request.inventoryLimit)) {
+            WriteStatus(id, "list", "inventory_unavailable", "Paged draw coverage requires the full hook profile or --draw-counts");
+            return;
+        }
         if (++g_nextSampleEpoch == 0) ++g_nextSampleEpoch;
         g_sampleEpoch.store(g_nextSampleEpoch);
-        g_pendingStatus = {id, "list", std::chrono::steady_clock::now() + kInventorySampleTime};
+        g_pendingStatus = {id, "list", std::chrono::steady_clock::now() + kInventorySampleTime,
+                           request.inventoryDrawn, request.inventoryUnlisted, request.inventoryFrames, request.inventoryLimit};
         return;
     }
     if (g_pendingStatus.action == "list" && !g_pendingStatus.id.empty()) {
         g_sampleEpoch.store(0);
         g_pendingStatus.id.clear();
     }
+    if (request.action == "texture-apply") {
+        QueueTextureOverride(request);
+        return;
+    }
+    if (request.action == "texture-clear") {
+        {
+            std::lock_guard<std::mutex> lock(g_textureMutex);
+            g_pendingTexture.reset();
+            RetireTexture();
+            UpdateTextureWork();
+        }
+        WriteStatus(id, request.action, "", "");
+        return;
+    }
     if (request.action == "density") {
+        bool textureOverride = false;
+        {
+            std::lock_guard<std::mutex> lock(g_textureMutex);
+            textureOverride = bool(g_activeTexture);
+        }
         if (!g_drawsIntercepted) {
             WriteStatus(id, "density", "density_unavailable", "Triangle density requires a session with draw interception");
+        } else if (textureOverride) {
+            WriteStatus(id, "density", "density_unavailable", "Run live-texture-clear before sampling triangle density");
         } else if (g_active.load()) {
             WriteStatus(id, "density", "density_unavailable", "Clear the live shader rules before sampling triangle density");
         } else {
             auto sample = std::make_shared<DensitySample>();
             sample->id = id;
-            sample->target = request.densityTarget;
+            sample->target = request.programTarget;
             sample->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             std::atomic_store(&g_density, sample);
             g_densityArmed.store(true);
         }
         return;
     }
+    if (request.action == "inspect") {
+        auto sample = std::make_shared<InspectionSample>();
+        sample->id = id;
+        sample->target = request.programTarget;
+        sample->textureSampler = request.textureSampler;
+        sample->textureMip = request.textureMip;
+        sample->textureLayer = request.textureLayer;
+        sample->textureFace = request.textureFace;
+        sample->textureFullSize = request.textureFullSize;
+        sample->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::atomic_store(&g_inspection, sample);
+        g_inspectionArmed.store(true);
+        return;
+    }
     if (request.action == "apply" || request.action == "clear") {
+        if (!g_drawsIntercepted && std::any_of(request.rules.begin(), request.rules.end(), [](const auto& rule) {
+            return rule.enabled && rule.drawFbo.has_value();
+        })) {
+            WriteStatus(id, "apply", "draw_scope_unavailable", "Framebuffer-scoped rules require the full hook profile or --draw-counts");
+            return;
+        }
         ApplyRequest(request);
         // The answer waits for the frames that follow: the next binds build (or withdraw) the
         // replacements, and the status should already show them.
@@ -1503,6 +3142,7 @@ void Shutdown() {
         std::lock_guard<std::mutex> guard(g_mutex);
         g_rules.clear();
         g_active.store(false);
+        g_drawScoped.store(false);
         g_generation.fetch_add(1);
     }
     // Replacement programs die with the application's contexts when it exits; a render thread that
@@ -1513,6 +3153,11 @@ void Shutdown() {
     unlink((g_directory + "/" + kStatusFile + ".partial").c_str());
     unlink((g_directory + "/" + kDensityFile).c_str());
     unlink((g_directory + "/" + kDensityFile + ".partial").c_str());
+    for (const auto* file : {kVertexFile, kFragmentFile}) {
+        const auto path = g_directory + "/" + file;
+        unlink(path.c_str());
+        unlink((path + ".partial").c_str());
+    }
 }
 
 } // namespace gfx::gles_live

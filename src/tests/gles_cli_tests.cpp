@@ -331,7 +331,7 @@ void RunGlesTests(const std::filesystem::path& root) {
         Require(Selects(prefix, "glGetIntegerv") && !Selects(prefix, "glUniform1f") && !Selects(prefix, "glDrawElements"),
             "a diagnostic prefix list overrides the profile selection");
         Require(FirstMissing(full, Requirements(true, false)).empty(), "full coverage satisfies a recording session");
-        Require(FirstMissing(live, Requirements(true, false)) == "eglSwapBuffers", "the live profile cannot record");
+        Require(FirstMissing(live, Requirements(true, false)) == "eglMakeCurrent", "the live profile cannot record");
         Require(FirstMissing(live, Requirements(false, false)).empty(), "the live profile satisfies live diagnostics");
         live.draws = false;
         Require(FirstMissing(live, Requirements(false, true)) == "glDrawArrays", "a missing draw entry point is named");
@@ -340,19 +340,19 @@ void RunGlesTests(const std::filesystem::path& root) {
     }
     {
         using namespace gfx::gles_live::rules;
-        const std::string head = "{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":1,\"request_id\":\"abc-1\",\"action\":\"";
-        const auto apply = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"uv\",\"identity\":\"12ffdf:17:0123456789ABCDEF\",\"varying\":\"in_TEXCOORD0\",\"scale\":4.5}]}", "gles-live-diagnostics/1", 1);
+        const std::string head = "{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":2,\"request_id\":\"abc-1\",\"action\":\"";
+        const auto apply = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"uv\",\"identity\":\"12ffdf:17:0123456789ABCDEF\",\"varying\":\"in_TEXCOORD0\",\"scale\":4.5}]}", kGlesLiveControlSchema, kGlesLiveProtocol);
         Require(apply.valid && apply.rules.size() == 1 && !apply.clear && apply.rules[0].hasIdentity &&
                 apply.rules[0].identityProgram == 17 && apply.rules[0].identityContext == 0x12ffdf &&
                 apply.rules[0].identityDigest == "0123456789abcdef" && apply.rules[0].scaleGiven && apply.rules[0].scale == 4.5,
             "a versioned apply request is parsed with its identity, varying and scale");
         const auto applyHead = head + "apply\",\"rules\":";
         const auto parseRules = [&](const std::string& array) {
-            return Parse(applyHead + array + "}", "gles-live-diagnostics/1", 1);
+            return Parse(applyHead + array + "}", kGlesLiveControlSchema, kGlesLiveProtocol);
         };
         const auto empty = parseRules("[ \t\n]");
         Require(empty.valid && empty.rules.empty() && empty.clear, "an empty rule set clears without adding a rule");
-        Require(Parse(head + "apply\",\"rules\":[{\"enabled\":false,\"view\":\"tint\"}]}", "gles-live-diagnostics/1", 1).clear, "a disabled rule set clears");
+        Require(Parse(head + "apply\",\"rules\":[{\"enabled\":false,\"view\":\"tint\"}]}", kGlesLiveControlSchema, kGlesLiveProtocol).clear, "a disabled rule set clears");
         const auto multiple = parseRules(R"([{"enabled":false,"view":"solid"},{"enabled":true,"view":"tint","match":"middle"},{"enabled":true,"view":"uv","match":"brackets [ ], braces { }, quote \" and slash \\"}])");
         Require(multiple.valid && !multiple.clear && multiple.rules.size() == 3 &&
                 multiple.rules[0].view == "solid" && !multiple.rules[0].enabled &&
@@ -360,23 +360,23 @@ void RunGlesTests(const std::filesystem::path& root) {
                 multiple.rules[2].view == "uv" && multiple.rules[2].match == "brackets [ ], braces { }, quote \" and slash \\",
             "compact apply requests keep every rule in order, including escaped delimiters in the last rule");
         std::string atLimit = "[";
-        for (int i = 0; i < 16; ++i) {
+        for (size_t i = 0; i < kMaxRules; ++i) {
             if (i != 0) atLimit += ',';
             atLimit += "{\"enabled\":true,\"view\":\"solid\",\"match\":\"rule-" + std::to_string(i) + "\"}";
         }
         const auto limit = parseRules(atLimit + "]");
-        Require(limit.valid && limit.rules.size() == 16 && limit.rules.back().match == "rule-15", "the agent accepts exactly 16 rules");
+        Require(limit.valid && limit.rules.size() == kMaxRules && limit.rules.back().match == "rule-" + std::to_string(kMaxRules - 1), "the agent accepts its rule limit");
         const auto overLimit = parseRules(atLimit + R"(,{"enabled":false,"view":"tint"}])");
-        Require(!overLimit.valid && overLimit.errorCode == "invalid_rules" && overLimit.error == "a rule set is limited to 16 rules",
-            "the agent rejects a 17th rule even when disabled");
-        Require(Parse(head + "clear\"}", "gles-live-diagnostics/1", 1).valid && Parse(head + "list\"}", "gles-live-diagnostics/1", 1).valid, "clear and list are accepted");
+        Require(!overLimit.valid && overLimit.errorCode == "invalid_rules" && overLimit.error == "a rule set is limited to " + std::to_string(kMaxRules) + " rules",
+            "the agent rejects a rule beyond the limit even when disabled");
+        Require(Parse(head + "clear\"}", kGlesLiveControlSchema, kGlesLiveProtocol).valid && Parse(head + "list\"}", kGlesLiveControlSchema, kGlesLiveProtocol).valid, "clear and list are accepted");
         const auto reject = [&](const std::string& json, const char* code) {
-            const auto request = Parse(json, "gles-live-diagnostics/1", 1);
+            const auto request = Parse(json, kGlesLiveControlSchema, kGlesLiveProtocol);
             Require(!request.valid && request.errorCode == code, std::string("expected ") + code + ", got " + request.errorCode);
         };
-        reject("{\"schema\":\"gles-live-diagnostics/2\",\"protocol_version\":1,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_schema");
-        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":2,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_protocol_version");
-        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":1,\"action\":\"list\"}", "invalid_request");
+        reject("{\"schema\":\"gles-live-diagnostics/2\",\"protocol_version\":2,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_schema");
+        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":1,\"request_id\":\"x\",\"action\":\"list\"}", "unsupported_protocol_version");
+        reject("{\"schema\":\"gles-live-diagnostics/1\",\"protocol_version\":2,\"action\":\"list\"}", "invalid_request");
         reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"rainbow\",\"match\":\"x\"}]}", "unknown_view");
         reject(head + "apply\",\"rules\":[{\"enabled\":true,\"match\":\"x\"}]}", "invalid_rules");
         reject(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\"}]}", "invalid_rules");
@@ -398,7 +398,7 @@ void RunGlesTests(const std::filesystem::path& root) {
                 !ParseIdentity("4294967296:0123456789abcdef", context, program, digest) &&
                 !ParseIdentity("1a:0123456789abcdef", context, program, digest),
                 "program IDs are decimal GLuints, including when the context is omitted");
-        const auto quoted = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"\\\"source\\\"\"}]}", "gles-live-diagnostics/1", 1);
+        const auto quoted = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"\\\"source\\\"\"}]}", kGlesLiveControlSchema, kGlesLiveProtocol);
         Require(quoted.valid && quoted.rules.size() == 1 && quoted.rules[0].match == "\"source\"", "a key name inside a string value is not a field");
     }
     {

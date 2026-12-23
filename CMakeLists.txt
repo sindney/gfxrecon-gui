@@ -227,6 +227,7 @@ set(CORE_SOURCES
     src/capture/capture.cpp
     src/capture/live_capture.cpp
     src/capture/gles_capture.cpp
+    src/capture/gles_program_inspection.cpp
     src/capture/gles_triangle_density.cpp
     src/capture/save_capture.cpp
     src/shaders/interface.cpp

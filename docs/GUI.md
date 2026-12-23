@@ -399,10 +399,11 @@ end-session behaviour are unchanged.
 
 - **Refresh programs** lists the programs the game has bound, most used first, with a source preview.
   Draw counts are shown when the session intercepts draw calls and shown as unavailable otherwise.
-- Choose a **View** (`solid`, `tint`, `uv`, `uv_density`), tick
+- Choose a **View** (`solid`, `tint`, `uv`, **UV checkerboard**), tick
   programs in the list or type **Match text**, then **Apply view**. The panel shows how many programs
   are replaced, how many uniform writes were translated, and any program that failed to compile with
   its identity and the driver's message.
+- **UV checkerboard** (`uv_density` in the live CLI) displays repeated squares on the selected programs' UVs. GLSL ES 3.x shaders adapt the scale to the local UV gradient by default. GLSL ES 1.00 shaders default to eight cells per UV unit. Selected-draw replay's **UV density** measures texels per pixel.
 - **Clear view** deletes every replacement program and shows the number deleted.
 - **Save screenshot** writes the image and a record of the rule set and counters under the session's
   `live` directory and shows where they were written. The panel states that the image is a device

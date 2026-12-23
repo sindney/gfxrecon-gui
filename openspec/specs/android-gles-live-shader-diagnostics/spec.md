@@ -4,50 +4,78 @@
 TBD - created by archiving change android-gles-live-shader-diagnostics. Update Purpose after archive.
 ## Requirements
 ### Requirement: Live program inventory
-A live diagnostics session SHALL publish an inventory of the GL programs the application has bound through `glUseProgram` since the session started. Each entry SHALL carry a stable identity for the session, the EGL context it was bound on, the number of draw calls issued with it, the fragment shader's byte length and digest, and a bounded fragment source preview. The inventory SHALL be readable while the application is rendering and SHALL NOT require a trace to be recording.
+A session with draw interception SHALL record observed draws by program identity, track draw counts and last observed frames, and retain coverage across eviction from the replacement cache. A bind-only profile SHALL report recent binds. Both profiles SHALL report source digests and bounded previews when available.
 
 #### Scenario: Inventory reflects the running scene
-- **WHEN** the application has rendered several frames with a set of programs bound
-- **THEN** the inventory lists those programs with their draw counts and source previews, ordered so the most used programs are visible first
+- **WHEN** an application draws with several programs during an inventory sample
+- **THEN** the session lists the newly observed work with draw counts and reports the cursor if more rows are available
 
-#### Scenario: Bounded inventory size
-- **WHEN** the application binds more distinct programs than the inventory's configured maximum
-- **THEN** the inventory keeps a bounded number of entries and reports how many programs were seen in total, without growing the on-device status file without limit
+#### Scenario: Inventory history survives eviction
+- **WHEN** a drawn program's replacement-cache entry is evicted
+- **THEN** the history retains its draw count, last draw frame and any resolved digest
 
 #### Scenario: Source preview is unavailable
 - **WHEN** a program's fragment source cannot be read from the driver
-- **THEN** the entry is listed without a preview and with an explicit reason, and the session continues
+- **THEN** the session reports the reason and retains any observed coverage
 
 ### Requirement: Diagnostic view rules
-A live diagnostics session SHALL accept a versioned rule set that assigns a built-in diagnostic view to selected programs. A rule SHALL select programs by a text match on the fragment source or by an explicit program identity, and SHALL name an available built-in view: solid, tint, UV, UV density, or program ID. The rule set SHALL be replaceable while the application is running, and an empty or disabled rule set SHALL restore every replaced program to its original shader.
+A live diagnostics session SHALL accept a versioned ordered rule set that assigns a built-in diagnostic view or an explicit custom stage override to selected programs. Built-in views SHALL support selection by text or identity where applicable. Changing rules SHALL keep the original application shader objects intact. An empty or disabled rule set SHALL restore replaced programs.
 
 #### Scenario: Apply a view to every program
-- **WHEN** a rule set enables one view with a match that applies to every fragment shader
-- **THEN** every program bound afterwards is drawn with that view and the status reports how many programs were replaced
+- **WHEN** an enabled built-in rule selects every program
+- **THEN** matching programs use the view and the status reports replacement coverage
 
 #### Scenario: Apply a view to selected programs
-- **WHEN** a rule set names one program identity, or a source text that only some fragment shaders contain
-- **THEN** only the matching programs are replaced and every other program keeps its original shader
+- **WHEN** a rule selects programs by identity or source match
+- **THEN** only matching programs use the view
 
 #### Scenario: Attribute selected programs by color
-- **WHEN** the user selects individual full program identities with distinct `program_id` color slots
-- **THEN** the agent colors only those selected programs and records the identity-to-color mapping with the screenshot; the composed screenshot is not an exact ID buffer
+- **WHEN** a rule set selects up to 32 full program identities with distinct `program_id` slots
+- **THEN** the agent preserves the first three slot colors and records each slot and its shader-output color beside the screenshot
+
+#### Scenario: Choose solid and tint colors
+- **WHEN** a solid or tint rule supplies a validated RGB value and a tint rule optionally supplies a strength from zero through one
+- **THEN** the agent generates numeric shader literals and reports the effective color and tint strength
+
+#### Scenario: Inspect UV layout in a live program
+- **WHEN** a selected live program has a recognized UV input or the rule names its UV input explicitly
+- **THEN** `uv_density` repeats a grayscale checkerboard in that UV space at the requested cell scale so changes in mapping remain visible
+
+#### Scenario: Adapt the UV checker to low-range mappings
+- **WHEN** a live UV checker rule selects a GLSL ES 3.x fragment stage and the host omits a fixed scale
+- **THEN** the agent adjusts the cells using the local UV gradient and distinctly marks effectively constant UVs
 
 #### Scenario: Replace the rule set
-- **WHEN** a new rule set is written while a previous one is active
-- **THEN** programs that no longer match are restored to their original shader on their next bind, programs deleted by the application are not retained, and programs matching the new rules are rebuilt
+- **WHEN** a new rule set is applied to a running session
+- **THEN** unmatched programs return to the original program on their next bind and matched programs use the new rules
 
 #### Scenario: Clear the rule set
-- **WHEN** the rule set is emptied or disabled
-- **THEN** every replacement program is deleted, the original programs are bound again on their next use, and the status reports zero active replacements
+- **WHEN** the rules are empty or disabled
+- **THEN** the agent removes the replacements and restores original programs
 
 #### Scenario: Unknown view or malformed rule
-- **WHEN** a rule names a view that is not built in, or is missing required fields
-- **THEN** the session rejects the rule set, keeps the previous one, and reports the reason without changing any program
+- **WHEN** a rule names an unknown view or contains invalid values
+- **THEN** the agent rejects the rule set and retains the previous one
 
-#### Scenario: User-supplied shader source is not accepted
-- **WHEN** a rule carries shader source text
-- **THEN** the session rejects it and reports that this version supports built-in views only
+#### Scenario: Built-in rules reject shader source
+- **WHEN** a built-in rule carries shader source text
+- **THEN** the session rejects it
+
+#### Scenario: Apply an explicit custom stage
+- **WHEN** a custom rule selects a full program identity and supplies a single vertex or fragment stage that links with a compatible active interface
+- **THEN** the agent binds a separate program and records the stage digest, preserving the original program and matching application bindings
+
+#### Scenario: Refuse an incompatible custom interface
+- **WHEN** a custom stage introduces an active resource, changes a retained resource's layout or changes a render output binding
+- **THEN** the original program continues drawing and the status records the refusal
+
+#### Scenario: Inherit the original fragment inputs
+- **WHEN** a custom fragment rule requests inheritance for a directly declared input interface
+- **THEN** the agent supplies the original fragment input declarations so the replacement can use those inputs
+
+#### Scenario: Report custom varying differences after a link failure
+- **WHEN** linking a custom stage fails and the GLSL declarations reveal varying differences
+- **THEN** the status includes the driver's log and a list of detected differences with expected types and locations
 
 ### Requirement: Live projected triangle density
 
@@ -58,27 +86,27 @@ An agent with live triangle density SHALL sample assembled triangle positions fr
 - **THEN** the sample counts the triangle in both tiles and the application's original draw proceeds with its original program and bindings
 
 ### Requirement: Parallel-program replacement with uniform translation
-For each program that matches an enabled rule, the session SHALL link the original vertex shader and a modified fragment shader into a replacement program with the original program's attribute locations. On the first bind after a rule change the session SHALL copy the original program's active uniform values and uniform block bindings into the replacement. It SHALL keep the original uniform values current and translate subsequent `glUniform*` writes by uniform name for the replacement. The session SHALL NOT recompile the application's shader objects or relink the original program.
+For each matching program the session SHALL build a separate program with the original program's attribute locations. Built-in views use the original vertex shader and a generated fragment shader. A custom rule replaces its selected stage and reuses the original companion stage. The session SHALL seed compatible uniforms and blocks and translate subsequent `glUniform*` writes by name. It SHALL keep original uniform values current. It SHALL NOT recompile the application's shaders or relink the original program.
 
 #### Scenario: First bind of a matching program
-- **WHEN** a program that matches an enabled rule is bound for the first time since the rule change
-- **THEN** the replacement is compiled, linked, bound in place of the original, seeded with the original's uniform values and block bindings, and counted in the status
+- **WHEN** a program first matches an enabled rule in a generation
+- **THEN** the replacement is linked, seeded and bound only after a successful build and interface checks where applicable
 
 #### Scenario: Later uniform writes
-- **WHEN** the application writes a uniform for the replaced program
-- **THEN** the original receives the write, and the replacement receives it at the location for the same uniform name when that uniform exists
+- **WHEN** the application writes a uniform to a replaced program
+- **THEN** the original receives the write and the replacement receives it only if it has a matching uniform
 
 #### Scenario: Application program is never altered
-- **WHEN** replacements have been built and then removed
-- **THEN** the application's own shader objects and original programs are unchanged and continue to render as before the session
+- **WHEN** replacements are built and removed
+- **THEN** the original application programs continue rendering with their own objects and values
 
 #### Scenario: Replacement build must not stall rendering
-- **WHEN** a replacement cannot be started immediately because another thread holds the session's build lock
-- **THEN** the original program is bound for that call and the replacement is built on a later bind, without blocking the application's render thread
+- **WHEN** the build lock is held by another render thread
+- **THEN** the current thread uses the original and can retry on a later bind
 
 #### Scenario: Application queries about the replaced program
-- **WHEN** the application queries uniform locations, program status, or any property of the original program
-- **THEN** the answer comes from the original program and is unchanged by the replacement
+- **WHEN** the application queries program properties or uniform locations on its original handle
+- **THEN** the queries reflect the original program
 
 ### Requirement: Fail-closed diagnostic compilation
 If a replacement's shader fails to compile or link, the session SHALL keep the original program bound for that program, SHALL leave no GL error for the application, and SHALL record the program identity, the view, and the driver's message in the status. One failing program SHALL NOT stop other programs from being replaced.
@@ -122,12 +150,38 @@ The result of a live diagnostic view SHALL be a screenshot of the device taken b
 - **THEN** the command reports a failure for that screenshot, the session keeps running, and no image is published
 
 ### Requirement: Bounded device footprint
-A live diagnostics session SHALL keep its on-device state inside the session's own job directory and SHALL bound it: the status file, the inventory, any dumped source previews, and the number of replacement programs are all limited. Ending the session SHALL remove all of it and SHALL restore every replaced program.
+A live diagnostics session SHALL keep its files in its job directory. It SHALL bound each published page, retained source preview, readback artifact and the number of active replacement programs. The coverage history SHALL retain compact metadata for observed program lifetimes. Ending the session SHALL remove its owned files and restore device state.
 
 #### Scenario: Session end
 - **WHEN** the session is stopped
-- **THEN** every replacement program is deleted, the rule set and inventory files are removed with the job directory, and owned device state is restored as for a capture session
+- **THEN** the agent's replacements and owned files are released and device settings are restored
 
 #### Scenario: Application exits with replacements active
 - **WHEN** the application exits or is killed while replacements are active
-- **THEN** the session reports that the application is no longer running and the host command fails with the existing `app_not_running` error, without leaving device state behind
+- **THEN** the host reports `app_not_running` and retains the session journal for recovery
+
+### Requirement: Reversible live texture replacement
+The live agent SHALL accept a validated PNG or ASTC base image for an explicit original program identity, sampler name, and texture object. It SHALL check dimensions and format against the original bound image, use a separate texture, and restore the application binding after each matching draw. Applying or clearing an override SHALL preserve live shader rules.
+
+#### Scenario: Replace a selected material texture
+- **WHEN** an intercepted draw uses the selected 2D sampler and still binds the selected original texture
+- **THEN** the agent uses the replacement for that draw and records the override in the live status
+
+#### Scenario: Reject an unsupported replacement
+- **WHEN** an upload has an invalid payload, mismatched dimensions, or incompatible binding
+- **THEN** the agent reports the refusal and preserves the active bindings and override
+
+#### Scenario: Clear the texture override
+- **WHEN** the host clears the texture override
+- **THEN** subsequent draws use the original texture binding with the current shader rules
+
+### Requirement: Scope live shader diagnostics by draw framebuffer
+An enabled live shader rule MAY specify a session-local `draw_fbo` framebuffer name, including zero for the default framebuffer. On intercepted draws the agent SHALL apply the first matching rule for the program and current draw framebuffer and restore the application program afterward. A batch of unscoped rules SHALL retain the existing behavior.
+
+#### Scenario: One program draws to the scene and a separate post-process framebuffer
+- **WHEN** a checkerboard rule scopes the shared program to the scene framebuffer
+- **THEN** only the scene draw uses the checkerboard, and the offscreen post-process and final composite draws use their original shader
+
+#### Scenario: A scoped no-op uses uniform arrays
+- **WHEN** the original draw depends on values in later elements of active uniform arrays and a zero-strength tint applies
+- **THEN** the scoped draw preserves those values and displays the original shading

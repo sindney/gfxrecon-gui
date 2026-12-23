@@ -75,7 +75,7 @@ struct FakeAgent {
     unsigned controls = 0, statusReads = 0, screenshots = 0, pidRequests = 0;
 
     Json Status(const std::string& requestId, const std::string& action) const {
-        Json status{{"schema", "gles-live-diagnostics-status/1"}, {"protocol_version", 1}, {"request_id", requestId},
+        Json status{{"schema", "gles-live-diagnostics-status/1"}, {"protocol_version", kGlesLiveProtocol}, {"request_id", requestId},
             {"action", action}, {"ok", !reject}, {"error_code", reject ? rejectCode : ""}, {"error", reject ? rejectMessage : ""},
             {"generation", 3}, {"hook_profile", "live"}, {"draw_counts_available", false},
             {"draw_counts_reason", "the session's hook profile does not intercept draw calls"},
@@ -171,7 +171,7 @@ struct Fixture {
             {"agent_identity", {{"schema", kGlesAgentSchema}, {"backend", kGlesBackend}, {"api", kGlesApi},
                 {"serializer_version", kGlesSerializerVersion}, {"abi", "arm64-v8a"}, {"trace_version", kGlesTraceVersion},
                 {"agent_version", "1"}, {"binary_sha256", std::string(64, 'a')},
-                {"live_shader_diagnostics_protocol", agent.protocol ? 1 : 0}}}});
+                {"live_shader_diagnostics_protocol", agent.protocol ? kGlesLiveProtocol : 0}}}});
     }
     GlesLiveDiagnosticsOptions Options() const {
         GlesLiveDiagnosticsOptions options;
@@ -200,7 +200,7 @@ void RunListApplyClear(Fixture& f) {
     Require(applied.status.at("action") == "apply" && applied.status.at("counters").at("replacements_live") == 4,
         "apply returns the resulting status");
     const auto control = Json::parse(f.agent.lastControl);
-    Require(control.at("schema") == "gles-live-diagnostics/1" && control.at("protocol_version") == 1 &&
+    Require(control.at("schema") == "gles-live-diagnostics/1" && control.at("protocol_version") == kGlesLiveProtocol &&
             control.at("action") == "apply" && control.at("rules").size() == 1 && control.at("rules")[0].at("view") == "solid" &&
             control.at("rules")[0].at("match") == "out_Target0" && !control.at("rules")[0].contains("source"),
         "the host sends a versioned rule set with no shader text");
