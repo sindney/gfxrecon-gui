@@ -141,7 +141,7 @@ def build(ndk: Path, source: Path, work: Path, output: Path, lz4_source: Path | 
         "live_shader_diagnostics_protocol": 2, "live_triangle_density_protocol": 1,
         "live_program_inspection_protocol": 1,
         "live_texture_inspection_protocol": 1,
-        "live_texture_replacement_protocol": 1,
+        "live_texture_replacement_protocol": 2,
         "live_texture_full_size": True,
         "live_inventory_coverage_protocol": 1,
         "live_draw_fbo": True,

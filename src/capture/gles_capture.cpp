@@ -579,6 +579,19 @@ LiveTextureFile ReadLiveTexture(const std::filesystem::path& path) {
     }
     return {layout, std::move(pixels)};
 }
+
+Json TextureBatch(const GlesLiveDiagnosticsOptions& options) {
+    if (options.textureBatch.empty()) {
+        return Json::array({{{"identity", options.identity}, {"sampler", options.textureSampler},
+                            {"texture_object", options.textureObject}, {"file", U8(options.textureFile)}}});
+    }
+    std::ifstream file(options.textureBatch, std::ios::binary | std::ios::ate);
+    const auto bytes = file.tellg();
+    Require(bytes > 0 && bytes <= 64 * 1024, "usage", "Texture batch is unreadable or exceeds 64 KiB");
+    file.seekg(0);
+    try { return Json::parse(file); }
+    catch (const Json::exception&) { throw std::runtime_error("usage: Texture batch is not valid JSON"); }
+}
 } // namespace
 std::vector<GlesLiveRule> ParseGlesLiveRules(const std::string& text) {
     Json document;
@@ -730,7 +743,7 @@ int GlesLiveAgentProtocol(const Json& capability) {
 GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
                                               const std::string& action) {
     Require(action == "list" || action == "apply" || action == "clear" || action == "status" || action == "screenshot" ||
-            action == "density" || action == "inspect" || action == "texture-apply" || action == "texture-clear",
+            action == "density" || action == "inspect" || action == "texture-apply" || action == "texture-clear" || action == "texture-list",
             "usage", "Unknown live diagnostics action '" + action + "'");
     const auto journalPath = ResolveJournal(options.session);
     Require(std::filesystem::is_regular_file(journalPath), "no_session", "No GLES session journal at " + U8(journalPath));
@@ -752,7 +765,7 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
     Require(journal.value("live_diagnostics", false) && agentProtocol == kGlesLiveProtocol,
             "missing_capability", "The session reports live diagnostics protocol " + std::to_string(agentProtocol) +
             "; this host requires " + std::to_string(kGlesLiveProtocol) + ". Start with a matching GLES agent and --live-diagnostics.");
-    if (action == "density" || action == "inspect" || action == "texture-apply") {
+    if (action == "density" || action == "inspect") {
         uint64_t context = 0, program = 0;
         std::string digest;
         Require(gles_live::rules::ParseIdentity(options.identity, context, program, digest) && context && digest != "0000000000000000",
@@ -775,19 +788,13 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
             Require(journal.at("agent_identity").value("live_texture_full_size", false), "missing_capability",
                     "The session's agent cannot export full-size live textures. Start with an updated agent.");
     }
-    if (action == "texture-apply" || action == "texture-clear")
+    if (action == "texture-apply" || action == "texture-clear" || action == "texture-list")
         Require(journal.at("agent_identity").value("live_texture_replacement_protocol", 0) == gles_live::kTextureReplacementProtocolVersion,
                 "missing_capability", "The session's agent cannot replace live textures. Start with an updated agent.");
     if (action == "list" && (options.inventoryDrawn || options.inventoryUnlisted || options.inventoryFrames ||
                              options.inventoryLimit || !options.inventoryCursor.empty()))
         Require(journal.at("agent_identity").value("live_inventory_coverage_protocol", 0) == gles_live::kInventoryCoverageProtocolVersion,
                 "missing_capability", "The session's agent does not support paged draw inventories. Start with an updated agent.");
-    std::optional<LiveTextureFile> textureFile;
-    if (action == "texture-apply") {
-        Require(!options.textureSampler.empty() && options.textureSampler.size() <= 1023 && options.textureObject && !options.textureFile.empty(),
-                "usage", "Texture replacement needs a sampler name, original texture object and image file");
-        textureFile = ReadLiveTexture(options.textureFile);
-    }
     const auto id = options.requestId.empty() ? RandomId(jobId + action) : options.requestId;
     Require(id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }),
             "usage", "A request ID may only contain letters, digits, '-' and '_'");
@@ -805,6 +812,39 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
         Require(journal.at("agent_identity").value("live_inherit_fragment_inputs", false),
                 "missing_capability", "The session's agent cannot inherit fragment inputs. Start with an updated agent.");
     auto request = GlesLiveRequestJson(id, action, rules);
+    std::vector<LiveTextureFile> textureFiles;
+    if (action == "texture-apply") {
+        using namespace gles_live::rules;
+        const auto batch = TextureBatch(options);
+        Require(batch.is_array() && !batch.empty() && batch.size() <= kMaxTextureOverrides, "usage",
+                "Texture batch must be an array with between one and eight entries");
+        request["textures"] = Json::array();
+        size_t total = 0;
+        const auto parent = std::filesystem::absolute(options.textureBatch.empty() ? std::filesystem::current_path()
+                                                                                : options.textureBatch).parent_path();
+        for (const auto& item : batch) {
+            Require(item.is_object() && item.size() == 4 && item.contains("identity") && item["identity"].is_string() &&
+                    item.contains("sampler") && item["sampler"].is_string() && item.contains("texture_object") &&
+                    item["texture_object"].is_number_integer() && item.contains("file") && item["file"].is_string() &&
+                    !item["file"].get_ref<const std::string&>().empty(), "usage",
+                    "Each texture entry needs identity, sampler, texture_object and file");
+            auto path = std::filesystem::u8path(item["file"].get<std::string>());
+            if (!options.textureBatch.empty() && path.is_relative()) path = parent / path;
+            auto file = ReadLiveTexture(path);
+            total += file.pixels.size();
+            Require(total <= kMaxTextureOverrideBytes, "usage", "Texture batch exceeds 128 MiB of upload data");
+            request["textures"].push_back({{"identity", item["identity"]}, {"texture_sampler", item["sampler"]},
+                {"texture_object", item["texture_object"]}, {"texture_width", file.layout.width},
+                {"texture_height", file.layout.height}, {"texture_astc", file.layout.astc}, {"texture_sha256", Sha256Text(file.pixels)}});
+            textureFiles.push_back(std::move(file));
+        }
+        const auto checked = Parse(request.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(checked.valid, "usage", checked.error);
+    }
+    if (action == "texture-clear" && !options.textureOverrideId.empty()) {
+        Require(gles_live::rules::TextureDigest(options.textureOverrideId), "usage", "Invalid texture override ID");
+        request["texture_override_id"] = options.textureOverrideId;
+    }
     if (action == "list") {
         if (options.inventoryDrawn) request["inventory_drawn"] = true;
         if (options.inventoryUnlisted) request["inventory_unlisted"] = true;
@@ -864,7 +904,7 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
             if (code == "unsupported_schema" || code == "unsupported_protocol_version" || code == "draw_scope_unavailable")
                 throw std::runtime_error("missing_capability: " + message);
             if (code == "density_unavailable" || code == "inspection_unavailable" || code == "texture_unavailable" ||
-                code == "inventory_unavailable" || code == "inventory_cursor_expired")
+                code == "inventory_unavailable" || code == "inventory_cursor_expired" || code == "texture_conflict")
                 throw std::runtime_error(code + ": " + message);
             throw std::runtime_error("invalid_request: " + message);
         }
@@ -890,37 +930,36 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
         return status;
     };
 
-    if (textureFile) {
-        auto control = request;
-        control["identity"] = options.identity;
-        control["texture_sampler"] = options.textureSampler;
-        control["texture_object"] = options.textureObject;
-        control["texture_width"] = textureFile->layout.width;
-        control["texture_height"] = textureFile->layout.height;
-        control["texture_astc"] = textureFile->layout.astc;
-        control["texture_sha256"] = Sha256Text(textureFile->pixels);
-        const auto local = job / (".live-texture-" + id + ".bin");
-        const auto remote = remoteDir + "/diag-texture-" + id + ".bin";
+    if (!textureFiles.empty()) {
+        std::vector<std::filesystem::path> locals;
+        std::vector<std::string> remoteCleanup{"run-as", package, "rm", "-f"};
         const auto clean = [&] {
             std::error_code ignored;
-            std::filesystem::remove(local, ignored);
-            adb.TryShell({"run-as", package, "rm", "-f", remote}, true);
+            for (const auto& path : locals) std::filesystem::remove(path, ignored);
+            if (remoteCleanup.size() > 4) adb.TryShell(remoteCleanup, true);
         };
         GlesLiveDiagnosticsResult result;
         result.requestId = id;
         result.action = action;
         try {
-            std::ofstream file(local, std::ios::binary | std::ios::trunc);
-            file.write(textureFile->pixels.data(), textureFile->pixels.size());
-            file.close();
-            Require(bool(file), "transfer_interrupted", "Could not stage the replacement texture");
-            adb.Put(package, local, remote);
-            result.status = await(id, control);
-            const auto applied = result.status.value("texture_override", Json());
-            Require(applied.is_object() && applied.value("identity", "") == options.identity &&
-                    applied.value("uniform", "") == options.textureSampler && applied.value("original_texture", 0u) == options.textureObject &&
-                    applied.value("sha256", "") == control["texture_sha256"],
-                    "rule_ack_mismatch", "The agent acknowledged a different texture. Run live-texture-clear before retrying.");
+            for (size_t i = 0; i < textureFiles.size(); ++i) {
+                const auto name = gles_live::rules::TextureUploadFile(id, i);
+                const auto& local = locals.emplace_back(job / ("." + name));
+                const auto& remote = remoteCleanup.emplace_back(remoteDir + "/" + name);
+                std::ofstream file(local, std::ios::binary | std::ios::trunc);
+                file.write(textureFiles[i].pixels.data(), textureFiles[i].pixels.size());
+                file.close();
+                Require(bool(file), "transfer_interrupted", "Could not stage the replacement texture");
+                adb.Put(package, local, remote);
+            }
+            result.status = await(id, request);
+            const auto applied = result.status.value("texture_overrides", Json::array());
+            for (const auto& sent : request.at("textures")) {
+                Require(std::any_of(applied.begin(), applied.end(), [&](const Json& row) {
+                    return row.value("identity", "") == sent["identity"] && row.value("uniform", "") == sent["texture_sampler"] &&
+                           row.value("original_texture", 0u) == sent["texture_object"] && row.value("sha256", "") == sent["texture_sha256"];
+                }), "rule_ack_mismatch", "The agent did not acknowledge the entire texture batch");
+            }
         } catch (...) {
             try { clean(); } catch (...) {}
             throw;
@@ -1040,7 +1079,8 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
             {"image", U8(image)}, {"captured_utc", std::chrono::system_clock::now().time_since_epoch().count()},
             {"note", "A screenshot of the device taken while the game was running; this is not a replayed frame."},
             {"rule_set", status.value("rules", Json::array())}, {"generation", status.value("generation", 0)},
-            {"counters", status.value("counters", Json::object())}, {"texture_override", status.value("texture_override", Json())}};
+            {"counters", status.value("counters", Json::object())}, {"texture_override", status.value("texture_override", Json())},
+            {"texture_overrides", status.value("texture_overrides", Json::array())}};
         try { AtomicJson(recordPath, record); }
         catch (...) {
             std::filesystem::remove(image, ignored);

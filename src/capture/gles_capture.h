@@ -107,6 +107,8 @@ struct GlesLiveDiagnosticsOptions {
     std::string identity;            // density and program inspection
     std::string textureSampler;      // program inspection preview
     std::filesystem::path textureFile; // texture replacement
+    std::filesystem::path textureBatch;
+    std::string textureOverrideId;
     unsigned textureObject = 0;
     std::optional<unsigned> textureMip;
     bool textureFullSize = false;

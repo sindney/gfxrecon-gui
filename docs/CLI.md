@@ -1250,15 +1250,37 @@ an image exported as PNG vertically before encoding it with `astcenc` for this
 workflow. The full-size PNG uses the original texture's swizzle. An unusual
 channel swizzle can require remapping before replacement.
 
-The agent temporarily binds the texture on matching draws and restores the
-application's binding afterward. One override is active per session. A valid
-new upload supersedes the previous override. `live-texture-clear` clears the
-texture override independently of live shader rules. A custom shader can still
-use the replacement when it retains the selected sampler. The status and
-screenshot record contain the original and replacement object IDs, payload
-digest, and the count of draws that used the replacement. The original sampler
-may share a texture unit with other sampler uniforms in the same draw. Those
-uniforms see the same replacement binding.
+The agent temporarily binds replacements on matching draws and restores the
+application's bindings afterward. A single upload updates the selected
+program, sampler and original object. Other overrides stay active. A custom
+shader can use a replacement when it retains the selected sampler.
+
+Use `--texture-batch FILE` to apply several uploads together. The file contains
+an array of entries, and relative image paths resolve from the batch file's
+directory.
+
+```json
+[
+  {"identity":"12ffdf:17:0123456789abcdef","sampler":"u_albedo","texture_object":21,"file":"material-a.png"},
+  {"identity":"12ffdf:18:0123456789abcdee","sampler":"u_albedo","texture_object":25,"file":"material-b.astc"}
+]
+```
+
+```powershell
+.\gfxrecon-cli.exe capture android-gles live-texture-apply --session $session --texture-batch textures.json
+$textures = .\gfxrecon-cli.exe capture android-gles live-texture-list --session $session | ConvertFrom-Json
+.\gfxrecon-cli.exe capture android-gles live-texture-clear --session $session --override $textures.result.status.texture_overrides[0].id
+```
+
+Up to eight overrides and 128 MiB of upload payloads can be active. The batch
+commits when all uploads validate on matching draws. A failed upload or an
+observed conflict leaves the previous set active. If a sampler reassignment
+later sends two overrides to the same unit, that draw uses the original binding
+on the conflicting unit and records the conflict. Separate draws can use the
+same unit independently. Omit `--override` to clear all texture overrides.
+The current set and per-override draw and conflict counts are available in
+`texture_overrides` on status and screenshot records. Texture clearing
+preserves live shader rules.
 
 Pass a complete stage file and the same full identity. For example, if the original program
 has a single `vec4 color` output at location zero, a red fragment stage can write

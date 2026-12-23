@@ -42,6 +42,7 @@ CliError GlesError(int exitCode, const std::string& code, const std::string& mes
         {"density_unavailable", {kFailed, "density_unavailable"}},
         {"inspection_unavailable", {kFailed, "inspection_unavailable"}},
         {"texture_unavailable", {kFailed, "texture_unavailable"}},
+        {"texture_conflict", {kFailed, "texture_conflict"}},
         {"inventory_unavailable", {kFailed, "inventory_unavailable"}},
         {"inventory_cursor_expired", {kFailed, "inventory_cursor_expired"}},
     };
@@ -359,10 +360,12 @@ Json LiveGles(Context& context, const Args& args, const std::string& action) {
     if (args.Has("tile-size") && action != "density") throw Usage("--tile-size is only supported by live-density");
     if (args.Has("texture") && action != "inspect" && action != "texture-apply")
         throw Usage("--texture is only supported by live-inspect and live-texture-apply");
-    for (const char* option : {"texture-object", "texture-file"}) {
+    for (const char* option : {"texture-object", "texture-file", "texture-batch"}) {
         if (args.Has(option) && action != "texture-apply")
             throw Usage(std::string("--") + option + " is only supported by live-texture-apply");
     }
+    if (args.Has("override") && action != "texture-clear")
+        throw Usage("--override is only supported by live-texture-clear");
     for (const char* option : {"texture-mip", "texture-layer", "texture-face", "texture-full-size"}) {
         if (!args.Has(option)) continue;
         if (action != "inspect") throw Usage(std::string("--") + option + " is only supported by live-inspect");
@@ -406,7 +409,17 @@ Json LiveGles(Context& context, const Args& args, const std::string& action) {
         options.textureFullSize = args.Has("texture-full-size");
     }
     if (context.timeout.count()) options.timeout = context.timeout;
-    if (action == "texture-apply") {
+    if (args.Has("override")) {
+        options.textureOverrideId = args.Get("override");
+        if (!gles_live::rules::TextureDigest(options.textureOverrideId)) throw Usage("--override expects the ID from live-texture-list");
+    }
+    const bool textureBatch = action == "texture-apply" && args.Has("texture-batch");
+    if (textureBatch) {
+        if (args.Get("texture-batch").empty() || args.Has("identity") || args.Has("texture") ||
+            args.Has("texture-object") || args.Has("texture-file"))
+            throw Usage("--texture-batch FILE supplies all texture selectors and files");
+        options.textureBatch = std::filesystem::u8path(args.Get("texture-batch"));
+    } else if (action == "texture-apply") {
         const auto object = args.Number("texture-object", 0);
         const auto file = args.Get("texture-file");
         if (!object || object > UINT_MAX || file.empty() || options.textureSampler.empty())
@@ -414,7 +427,7 @@ Json LiveGles(Context& context, const Args& args, const std::string& action) {
         options.textureObject = unsigned(object);
         options.textureFile = std::filesystem::u8path(file);
     }
-    if (action == "density" || action == "inspect" || action == "texture-apply") {
+    if (action == "density" || action == "inspect" || (action == "texture-apply" && !textureBatch)) {
         options.identity = args.Get("identity");
         if (options.identity.empty()) throw Usage("live-" + action + " requires --identity CONTEXT:PROGRAM:DIGEST");
     }
@@ -531,7 +544,7 @@ Json AndroidGlesCommand(Context& context, const Args& args) {
     if (action == "stop") return StopGles(context, args);
     if (action == "live-list" || action == "live-apply" || action == "live-clear" || action == "live-status" ||
         action == "live-screenshot" || action == "live-density" || action == "live-inspect" ||
-        action == "live-texture-apply" || action == "live-texture-clear")
+        action == "live-texture-apply" || action == "live-texture-list" || action == "live-texture-clear")
         return LiveGles(context, args, action.substr(5));
     throw Usage("Unknown action '" + action + "'; expected start, trigger, stop or a live diagnostics action (run --help)");
 }
@@ -730,7 +743,7 @@ void RegisterGlesCommands() {
         }});
     Register({"capture", "restore-gles", "Android: release state owned by an interrupted GLES capture job (debug-app, forward, staged files) from its device-journal.json", {},
         {{"session", "DIR", "GLES job directory or its device-journal.json", false, true}}, RestoreGles});
-    Register({"capture", "android-gles", "Android GLES capture and diagnostics. 'start': open a session; 'trigger': capture N frames; 'stop': release the session; 'live-list|live-apply|live-clear|live-status|live-screenshot|live-density|live-inspect|live-texture-apply|live-texture-clear': live diagnostics", {"[ACTION]"},
+    Register({"capture", "android-gles", "Android GLES capture and diagnostics. 'start': open a session; 'trigger': capture N frames; 'stop': release the session; 'live-list|live-apply|live-clear|live-status|live-screenshot|live-density|live-inspect|live-texture-apply|live-texture-list|live-texture-clear': live diagnostics", {"[ACTION]"},
         {{"package", "PKG", "Debuggable ARM64 Android package (launch-time capture, start)"},
          {"session", "DIR", "Session directory printed by 'start' (trigger, stop, live actions)"},
          {"full-history", "", "Experimental start-only complete-history baseline; higher overhead, one trigger per session"},
@@ -746,6 +759,8 @@ void RegisterGlesCommands() {
          {"texture", "NAME", "live-inspect or live-texture-apply: select an original sampler by name"},
          {"texture-object", "ID", "live-texture-apply: original texture object from live-inspect"},
          {"texture-file", "FILE", "live-texture-apply: PNG or LDR ASTC matching the original 2D base image dimensions"},
+         {"texture-batch", "FILE", "live-texture-apply: apply a JSON batch of texture replacements atomically"},
+         {"override", "ID", "live-texture-clear: clear the selected override ID (omit to clear all texture overrides)"},
          {"texture-mip", "N", "live-inspect: absolute texture mip level (default: texture's base level)"},
          {"texture-layer", "N", "live-inspect: texture array layer or 3D slice (default 0)"},
          {"texture-face", "N", "live-inspect: cube face index, +X, -X, +Y, -Y, +Z, -Z (default 0)"},

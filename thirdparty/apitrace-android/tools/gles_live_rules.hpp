@@ -1,6 +1,7 @@
 #pragma once
 // Pure request parsing and validation for live shader diagnostics. Header-only so the agent and the
 // device-free host tests compile the same code. Only explicit custom rules carry shader source.
+#include <algorithm>
 #include <bitset>
 #include <charconv>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "gles_texture_payload.hpp"
 
@@ -94,6 +96,26 @@ struct Rule {
     std::string identityDigest;
 };
 
+inline constexpr size_t kMaxTextureOverrides = 8;
+inline constexpr size_t kMaxTextureOverrideBytes = 128 * 1024 * 1024;
+
+struct TextureUpload {
+    Rule target;
+    std::string sampler, digest;
+    unsigned object = 0;
+    texture_payload::Layout layout;
+
+    auto Key() const { return std::tie(target.identityContext, target.identityProgram, target.identityDigest, sampler, object); }
+};
+
+inline std::string TextureUploadFile(const std::string& requestId, size_t index) {
+    return "diag-texture-" + requestId + "-" + std::to_string(index) + ".bin";
+}
+
+inline bool TextureDigest(const std::string& value) {
+    return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
 struct Request {
     bool valid = false;
     std::string error;        // explicit rejection reason
@@ -105,9 +127,8 @@ struct Request {
     std::optional<unsigned> textureMip;
     bool textureFullSize = false;
     unsigned textureLayer = 0, textureFace = 0;
-    unsigned textureObject = 0;
-    texture_payload::Layout textureLayout;
-    std::string textureDigest;
+    std::vector<TextureUpload> textures;
+    std::string textureOverrideId;
     bool inventoryDrawn = false, inventoryUnlisted = false;
     unsigned inventoryFrames = 0, inventoryLimit = 0;
     std::string inventoryCursor;
@@ -317,7 +338,69 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             return request;
         }
     if (request.action == "clear") { request.clear = true; request.valid = true; return request; }
-    if (request.action == "texture-clear") { request.valid = true; return request; }
+    if (request.action == "texture-list" || request.action == "texture-clear") {
+        if (ValueAt(text, "texture_override_id") != std::string::npos) {
+            bool quoted = false;
+            if (request.action != "texture-clear" || !Field(text, "texture_override_id", request.textureOverrideId, &quoted) ||
+                !quoted || !TextureDigest(request.textureOverrideId)) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid texture override ID";
+                return request;
+            }
+        }
+        request.valid = true;
+        return request;
+    }
+    if (request.action == "texture-apply") {
+        std::string array;
+        std::vector<std::string> items;
+        request.errorCode = "invalid_request";
+        if (!Container(text, "textures", array) || array.front() != '[' || !Elements(array, items) || items.empty() ||
+            items.size() > kMaxTextureOverrides) {
+            request.error = "Texture apply needs between one and eight entries";
+            return request;
+        }
+        size_t total = 0;
+        for (const auto& item : items) {
+            TextureUpload upload;
+            const auto number = [&](const char* key, unsigned& value) {
+                std::string digits;
+                bool quoted = false;
+                if (!Field(item, key, digits, &quoted) || quoted || digits.empty()) return false;
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, value);
+                return parsed.ec == std::errc{} && parsed.ptr == end;
+            };
+            bool quoted = false;
+            auto& target = upload.target;
+            if (!Field(item, "identity", target.identity, &quoted) || !quoted ||
+                !ParseIdentity(target.identity, target.identityContext, target.identityProgram, target.identityDigest) ||
+                !target.identityContext || target.identityDigest == "0000000000000000" ||
+                !Field(item, "texture_sampler", upload.sampler, &quoted) || !quoted ||
+                upload.sampler.empty() || !SafeText(upload.sampler, 1023) ||
+                !number("texture_object", upload.object) || !upload.object ||
+                !number("texture_width", upload.layout.width) || !number("texture_height", upload.layout.height) ||
+                !number("texture_astc", upload.layout.astc) || !upload.layout.Bytes() ||
+                !Field(item, "texture_sha256", upload.digest, &quoted) || !quoted || !TextureDigest(upload.digest)) {
+                request.error = "Invalid texture replacement selector or payload";
+                return request;
+            }
+            if (std::any_of(request.textures.begin(), request.textures.end(),
+                            [&](const auto& previous) { return previous.Key() == upload.Key(); })) {
+                request.error = "Duplicate texture override key in batch";
+                return request;
+            }
+            total += upload.layout.Bytes();
+            if (total > kMaxTextureOverrideBytes) {
+                request.error = "Texture batch exceeds the payload budget";
+                return request;
+            }
+            request.textures.push_back(std::move(upload));
+        }
+        request.errorCode.clear();
+        request.valid = true;
+        return request;
+    }
     if (request.action == "list") {
         const auto flag = [&](const char* key, bool& target) {
             if (ValueAt(text, key) == std::string::npos) return true;
@@ -348,7 +431,7 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             return request;
         }
     }
-    if (request.action == "density" || request.action == "inspect" || request.action == "texture-apply") {
+    if (request.action == "density" || request.action == "inspect") {
         auto& target = request.programTarget;
         if (!Field(text, "identity", target.identity) || CarriesShaderSource(text) ||
             !ParseIdentity(target.identity, target.identityContext, target.identityProgram, target.identityDigest) ||
@@ -387,28 +470,6 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
                     return request;
                 }
                 request.textureFullSize = true;
-            }
-        }
-        if (request.action == "texture-apply") {
-            const auto field = [&](const char* name, unsigned& value) {
-                std::string digits;
-                bool quoted = false;
-                if (!Field(text, name, digits, &quoted) || quoted || digits.empty()) return false;
-                const auto end = digits.data() + digits.size();
-                const auto parsed = std::from_chars(digits.data(), end, value);
-                return parsed.ec == std::errc{} && parsed.ptr == end;
-            };
-            bool quoted = false;
-            if (!Field(text, "texture_sampler", request.textureSampler, &quoted) || !quoted ||
-                request.textureSampler.empty() || request.textureSampler.size() > 1023 ||
-                !field("texture_object", request.textureObject) || !request.textureObject ||
-                !field("texture_width", request.textureLayout.width) || !field("texture_height", request.textureLayout.height) ||
-                !field("texture_astc", request.textureLayout.astc) || !request.textureLayout.Bytes() ||
-                !Field(text, "texture_sha256", request.textureDigest, &quoted) || !quoted || request.textureDigest.size() != 64 ||
-                request.textureDigest.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                request.errorCode = "invalid_request";
-                request.error = "Invalid texture replacement selector or payload";
-                return request;
             }
         }
         request.valid = true;

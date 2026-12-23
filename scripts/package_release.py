@@ -346,7 +346,7 @@ def verify_cli(package, settings_dir):
             live.get("inherit_fragment_inputs") is not True or \
             live.get("program_inspection_protocol") != 1 or \
             live.get("texture_inspection_protocol") != 1 or \
-            live.get("texture_replacement_protocol") != 1 or \
+            live.get("texture_replacement_protocol") != 2 or \
             live.get("texture_full_size") is not True or \
             live.get("inventory_coverage_protocol") != 1 or \
             live.get("draw_fbo") is not True or \

@@ -188,7 +188,7 @@ std::atomic<bool> g_densityArmed{false};
 std::shared_ptr<InspectionSample> g_inspection;
 std::atomic<bool> g_inspectionArmed{false};
 struct TextureOverride {
-    std::string id, uniform, digest, pixels, error;
+    std::string id, uniform, digest, pixels;
     rules::Rule target;
     texture_payload::Layout layout;
     unsigned original = 0;
@@ -196,12 +196,20 @@ struct TextureOverride {
     GLint originalLocation = -1, unitLimit = 0;
     GLint level = 0;
     GLenum format = 0;
+    std::atomic<uint64_t> draws{0}, conflicts{0};
+    bool ready = false;
+};
+using TextureSet = std::vector<std::shared_ptr<TextureOverride>>;
+struct TextureBatch {
+    std::string id, errorCode, error;
+    TextureSet uploads, proposed;
     std::chrono::steady_clock::time_point deadline;
-    std::atomic<uint64_t> draws{0};
     bool done = false;
 };
 std::mutex g_textureMutex;
-std::shared_ptr<TextureOverride> g_pendingTexture, g_activeTexture;
+std::mutex g_texturePrepareMutex; // try-locked on draw, so validation and commit cannot cross contexts mid-draw
+std::shared_ptr<TextureBatch> g_pendingTextures;
+std::shared_ptr<const TextureSet> g_activeTextures;
 std::vector<std::pair<uintptr_t, GLuint>> g_textureDeletes;
 std::atomic<bool> g_textureWork{false};
 bool g_installed = false;
@@ -1124,13 +1132,21 @@ void WriteTextures(std::ostream& out, const std::vector<LiveTexture>& rows) {
 
 // The mutex protects pointer publication and retirement. No GL operation runs while it is held.
 void UpdateTextureWork() {
-    g_textureWork.store(g_pendingTexture || g_activeTexture || !g_textureDeletes.empty());
+    g_textureWork.store(g_pendingTextures || g_activeTextures || !g_textureDeletes.empty());
 }
 
-void RetireTexture() {
-    if (!g_activeTexture) return;
-    g_textureDeletes.emplace_back(uintptr_t(g_activeTexture->target.identityContext), g_activeTexture->replacement);
-    g_activeTexture.reset();
+// Called under g_textureMutex. A prepared image can only be deleted on its owning context.
+void RetireTexture(const TextureOverride& texture) {
+    g_textureDeletes.emplace_back(uintptr_t(texture.target.identityContext), texture.replacement);
+}
+
+void RejectTextureBatch(TextureBatch& batch, const char* code, const std::string& error) {
+    if (batch.done) return;
+    for (const auto& upload : batch.uploads)
+        if (upload->ready) RetireTexture(*upload);
+    batch.done = true;
+    batch.errorCode = code;
+    batch.error = error;
 }
 
 void ReapTextures(uintptr_t context) {
@@ -1156,10 +1172,19 @@ static void APIENTRY LiveDeleteTextures(GLsizei count, const GLuint* textures) {
             return std::find(textures, textures + count, object) != textures + count;
         };
         // GL names can be shared by EGL contexts. Revoke conservatively when the selected name is deleted.
-        if (g_activeTexture && deletes(g_activeTexture->original)) RetireTexture();
-        if (g_pendingTexture && !g_pendingTexture->done && deletes(g_pendingTexture->original)) {
-            g_pendingTexture->error = "The application deleted the selected texture object";
-            g_pendingTexture->done = true;
+        if (g_pendingTextures && !g_pendingTextures->done &&
+            std::any_of(g_pendingTextures->proposed.begin(), g_pendingTextures->proposed.end(),
+                        [&](const auto& texture) { return deletes(texture->original); })) {
+            RejectTextureBatch(*g_pendingTextures, "texture_unavailable", "The application deleted a texture in the requested set");
+        }
+        if (g_activeTextures && std::any_of(g_activeTextures->begin(), g_activeTextures->end(),
+                                           [&](const auto& texture) { return deletes(texture->original); })) {
+            TextureSet remaining;
+            for (const auto& texture : *g_activeTextures) {
+                if (deletes(texture->original)) RetireTexture(*texture);
+                else remaining.push_back(texture);
+            }
+            g_activeTextures = remaining.empty() ? nullptr : std::make_shared<TextureSet>(std::move(remaining));
         }
         UpdateTextureWork();
     }
@@ -1249,16 +1274,10 @@ bool MatchesTextureProgram(const TextureOverride& texture, const Entry& entry) {
     return texture.target.identityContext == uint64_t(entry.context) && texture.target.identityProgram == entry.program;
 }
 
-// Called on the owning context. A prior override stays in effect until the new upload succeeds.
-void TryInstallTexture(const std::shared_ptr<TextureOverride>& pending, const Entry& entry) {
-    if (!pending || !MatchesTextureProgram(*pending, entry) ||
-        std::chrono::steady_clock::now() >= pending->deadline) return;
-    {
-        std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
-        if (!lock || g_pendingTexture != pending || pending->done) return;
-    }
+// An empty optional means this draw did not bind the requested original texture.
+std::optional<std::string> PrepareTexture(TextureOverride& pending, const Entry& entry) {
     std::string error;
-    if (pending->originalLocation < 0) {
+    if (pending.originalLocation < 0) {
         GLint major = 0, minor = 0;
         const auto* version = reinterpret_cast<const char*>(_glGetString(GL_VERSION));
         if (!version || sscanf(version, "OpenGL ES %d.%d", &major, &minor) != 2 || major < 3 || (major == 3 && minor < 1)) {
@@ -1266,50 +1285,139 @@ void TryInstallTexture(const std::shared_ptr<TextureOverride>& pending, const En
         } else {
             const auto uniforms = ActiveUniforms(entry.program, kMaxInspectResources);
             const auto found = std::find_if(uniforms.begin(), uniforms.end(), [&](const UniformInfo& uniform) {
-                return uniform.name == pending->uniform;
+                return uniform.name == pending.uniform;
             });
             if (found != uniforms.end() && found->type == GL_SAMPLER_2D && found->size == 1)
-                pending->originalLocation = real_GetUniformLocation(entry.program, pending->uniform.c_str());
-            if (pending->originalLocation < 0) error = "Texture replacement requires an active scalar sampler2D in the original program";
-            _glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &pending->unitLimit);
+                pending.originalLocation = real_GetUniformLocation(entry.program, pending.uniform.c_str());
+            if (pending.originalLocation < 0) error = "Texture replacement requires an active scalar sampler2D in the original program";
+            _glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &pending.unitLimit);
         }
     }
     if (error.empty()) {
         LiveTexture original;
         original.target = GL_TEXTURE_2D;
-        real_GetUniformiv(entry.program, pending->originalLocation, &original.unit);
-        if (original.unit < 0 || original.unit >= pending->unitLimit) return;
+        real_GetUniformiv(entry.program, pending.originalLocation, &original.unit);
+        if (original.unit < 0 || original.unit >= pending.unitLimit) return std::nullopt;
         TextureUnit unit(original.unit);
-        if (unit.Object() != pending->original) return;
+        if (unit.Object() != pending.original) return std::nullopt;
         GLuint vertex = 0, fragment = 0;
         bool sourceOk = false;
         if (!ShaderStages(entry.program, vertex, fragment) ||
-            Hex16(Digest(ReadShaderSource(fragment, sourceOk))) != pending->target.identityDigest || !sourceOk) {
+            Hex16(Digest(ReadShaderSource(fragment, sourceOk))) != pending.target.identityDigest || !sourceOk) {
             error = "The program source changed. Refresh the live program inventory.";
         } else {
             _glGetTexParameteriv(original.target, GL_TEXTURE_BASE_LEVEL, &original.base);
             DescribeTexture(original, original.base, 0);
-            error = UploadTexture(*pending, original);
+            error = UploadTexture(pending, original);
         }
     }
-    std::string().swap(pending->pixels);
-    bool installed = false;
+    return error;
+}
+
+struct TextureMatch {
+    TextureOverride* texture = nullptr;
+    GLint unit = -1;
+};
+
+struct TextureBindings {
+    std::array<TextureMatch, rules::kMaxTextureOverrides> rows{};
+    size_t size = 0;
+
+    bool Conflicts(size_t row) const {
+        for (size_t other = 0; other < size; ++other)
+            if (other != row && rows[other].unit == rows[row].unit) return true;
+        return false;
+    }
+};
+
+TextureBindings MatchTextureBindings(const TextureSet& textures, const Entry& entry) {
+    TextureBindings matches;
+    const auto program = t_boundReplacement ? t_boundReplacement : entry.program;
+    const bool resolved = entry.sourceRead.load() && !entry.sourceFailed.load();
+    std::optional<std::string> digest;
+    for (const auto& texture : textures) {
+        if (!texture->ready || !MatchesTextureProgram(*texture, entry)) continue;
+        if (resolved) {
+            if (!digest) digest = Hex16(entry.sourceDigest);
+            if (*digest != texture->target.identityDigest) continue;
+        }
+        const auto location = t_boundReplacement ? real_GetUniformLocation(program, texture->uniform.c_str()) : texture->originalLocation;
+        if (location < 0) continue;
+        GLint unit = -1;
+        real_GetUniformiv(program, location, &unit);
+        if (unit < 0 || unit >= texture->unitLimit) continue;
+        TextureUnit binding(unit);
+        if (binding.Object() == texture->original) matches.rows[matches.size++] = {texture.get(), unit};
+    }
+    return matches;
+}
+
+void ServiceTextureBatch(const Entry& entry) {
+    std::shared_ptr<TextureBatch> batch;
     {
-        std::lock_guard<std::mutex> lock(g_textureMutex);
-        if (g_pendingTexture == pending && !pending->done) {
-            if (std::chrono::steady_clock::now() >= pending->deadline && error.empty())
-                error = "The texture upload exceeded its deadline";
-            pending->error = std::move(error);
-            pending->done = true;
-            if (pending->error.empty()) {
-                RetireTexture();
-                g_activeTexture = pending;
-                installed = true;
-            }
-        }
-        UpdateTextureWork();
+        std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
+        if (!lock || !g_pendingTextures || g_pendingTextures->done) return;
+        batch = g_pendingTextures;
     }
-    if (!installed && pending->replacement) real_DeleteTextures(1, &pending->replacement);
+    if (std::none_of(batch->uploads.begin(), batch->uploads.end(), [&](const auto& upload) {
+        return MatchesTextureProgram(*upload, entry);
+    })) return;
+    std::unique_lock<std::mutex> prepare(g_texturePrepareMutex, std::try_to_lock);
+    if (!prepare) return;
+    for (const auto& upload : batch->uploads) {
+        if (!MatchesTextureProgram(*upload, entry)) continue;
+        {
+            std::lock_guard<std::mutex> lock(g_textureMutex);
+            if (g_pendingTextures != batch || batch->done || std::chrono::steady_clock::now() >= batch->deadline) return;
+            if (upload->ready) continue;
+        }
+        auto result = PrepareTexture(*upload, entry);
+        if (!result) continue;
+        std::string().swap(upload->pixels);
+        bool staged = false;
+        {
+            std::lock_guard<std::mutex> lock(g_textureMutex);
+            if (g_pendingTextures == batch && !batch->done) {
+                if (std::chrono::steady_clock::now() >= batch->deadline && result->empty())
+                    *result = "The texture upload exceeded its deadline";
+                if (result->empty()) {
+                    upload->ready = true;
+                    staged = true;
+                } else {
+                    RejectTextureBatch(*batch, "texture_unavailable", *result);
+                }
+            }
+            UpdateTextureWork();
+        }
+        if (!staged) {
+            if (upload->replacement) real_DeleteTextures(1, &upload->replacement);
+            return;
+        }
+    }
+
+    // Read every matching unit before changing any bindings. A later draw can
+    // introduce a new alias, so the active set also checks on every draw.
+    const auto bindings = MatchTextureBindings(batch->proposed, entry);
+    std::lock_guard<std::mutex> lock(g_textureMutex);
+    if (g_pendingTextures != batch || batch->done) return;
+    for (size_t i = 0; i < bindings.size; ++i) {
+        if (!bindings.Conflicts(i)) continue;
+        const auto& match = bindings.rows[i];
+        RejectTextureBatch(*batch, "texture_conflict", "Multiple texture overrides target unit " +
+                           std::to_string(match.unit) + " for program " + match.texture->target.identity);
+        UpdateTextureWork();
+        return;
+    }
+    if (std::chrono::steady_clock::now() >= batch->deadline ||
+        !std::all_of(batch->uploads.begin(), batch->uploads.end(), [](const auto& upload) { return upload->ready; })) return;
+    if (g_activeTextures) {
+        for (const auto& old : *g_activeTextures) {
+            if (std::find(batch->proposed.begin(), batch->proposed.end(), old) == batch->proposed.end()) RetireTexture(*old);
+        }
+    }
+    g_activeTextures = std::make_shared<TextureSet>(batch->proposed);
+    batch->done = true;
+    UpdateTextureWork();
 }
 
 class ScopedTextureOverride {
@@ -1319,36 +1427,29 @@ public:
         const auto& entry = *t_entry;
         if ((uintptr_t)real_GetCurrentContext() != entry.context) return;
         ReapTextures(entry.context);
-        std::shared_ptr<TextureOverride> pending, active;
+        ServiceTextureBatch(entry);
+        std::shared_ptr<const TextureSet> active;
         {
             std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
             if (!lock) return;
-            pending = g_pendingTexture;
-            active = g_activeTexture;
+            active = g_activeTextures;
         }
-        if (pending && pending != active && MatchesTextureProgram(*pending, entry)) {
-            TryInstallTexture(pending, entry);
-            std::unique_lock<std::mutex> lock(g_textureMutex, std::try_to_lock);
-            if (!lock) return;
-            active = g_activeTexture;
+        if (!active) return;
+        const auto matches = MatchTextureBindings(*active, entry);
+        for (size_t i = 0; i < matches.size; ++i) {
+            auto& texture = *matches.rows[i].texture;
+            if (matches.Conflicts(i)) {
+                texture.conflicts.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            auto& binding = bindings_[i].emplace(matches.rows[i].unit);
+            binding.Bind(texture.replacement);
+            binding.RestoreSelector();
+            texture.draws.fetch_add(1, std::memory_order_relaxed);
         }
-        if (!active || !MatchesTextureProgram(*active, entry)) return;
-        if (entry.sourceRead.load() && !entry.sourceFailed.load() && Hex16(entry.sourceDigest) != active->target.identityDigest)
-            return;
-        const auto program = t_boundReplacement ? t_boundReplacement : entry.program;
-        const auto location = t_boundReplacement ? real_GetUniformLocation(program, active->uniform.c_str()) : active->originalLocation;
-        if (location < 0) return;
-        GLint unit = -1;
-        real_GetUniformiv(program, location, &unit);
-        if (unit < 0 || unit >= active->unitLimit) return;
-        binding_.emplace(unit);
-        if (binding_->Object() != active->original) { binding_.reset(); return; }
-        binding_->Bind(active->replacement);
-        binding_->RestoreSelector();
-        active->draws.fetch_add(1, std::memory_order_relaxed);
     }
 private:
-    std::optional<TextureUnit> binding_;
+    std::array<std::optional<TextureUnit>, rules::kMaxTextureOverrides> bindings_;
 };
 
 // A compute shader avoids touching framebuffer, raster, viewport and vertex state. Use a free
@@ -2665,19 +2766,31 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             << ",\"filter_drawn\":" << (inventory->drawn ? "true" : "false") << ",\"filter_last_frames\":" << inventory->frames
             << ",\"filter_unlisted\":" << (inventory->unlisted ? "true" : "false") << "}";
     }
-    std::shared_ptr<TextureOverride> texture;
+    std::shared_ptr<const TextureSet> textures;
     {
         std::lock_guard<std::mutex> lock(g_textureMutex);
-        texture = g_activeTexture;
+        textures = g_activeTextures;
     }
+    const auto writeTexture = [&](const TextureOverride& texture) {
+        out << "{\"id\":\"" << texture.id << "\",\"identity\":\"" << Json(texture.target.identity)
+            << "\",\"uniform\":\"" << Json(texture.uniform) << "\""
+            << ",\"original_texture\":" << texture.original << ",\"replacement_texture\":" << texture.replacement
+            << ",\"mip\":" << texture.level << ",\"width\":" << texture.layout.width << ",\"height\":" << texture.layout.height
+            << ",\"internal_format\":" << texture.format << ",\"sha256\":\"" << texture.digest
+            << "\",\"matching_draws\":" << texture.draws.load(std::memory_order_relaxed)
+            << ",\"conflicting_draws\":" << texture.conflicts.load(std::memory_order_relaxed) << '}';
+    };
     out << ",\"texture_override\":";
-    if (texture) {
-        out << "{\"identity\":\"" << Json(texture->target.identity) << "\",\"uniform\":\"" << Json(texture->uniform)
-            << "\",\"original_texture\":" << texture->original << ",\"replacement_texture\":" << texture->replacement
-            << ",\"mip\":" << texture->level << ",\"width\":" << texture->layout.width << ",\"height\":" << texture->layout.height
-            << ",\"internal_format\":" << texture->format << ",\"sha256\":\"" << texture->digest
-            << "\",\"matching_draws\":" << texture->draws.load(std::memory_order_relaxed) << '}';
-    } else out << "null";
+    if (textures && textures->size() == 1) writeTexture(*textures->front());
+    else out << "null";
+    out << ",\"texture_overrides\":[";
+    if (textures) {
+        for (size_t i = 0; i < textures->size(); ++i) {
+            if (i) out << ',';
+            writeTexture(*(*textures)[i]);
+        }
+    }
+    out << ']';
     if (density) {
         out << ",\"density_sample\":{\"schema\":\"gles-live-density-sample/1\",\"identity\":\"" << Json(density->target.identity)
             << "\",\"function\":\"" << (density->indexed ? "glDrawElements" : "glDrawArrays")
@@ -2825,17 +2938,17 @@ void PublishInspection() {
 }
 
 void PublishTextureOverride() {
-    std::string id, error;
+    std::shared_ptr<TextureBatch> batch;
     {
         std::lock_guard<std::mutex> lock(g_textureMutex);
-        if (!g_pendingTexture || (!g_pendingTexture->done &&
-            std::chrono::steady_clock::now() < g_pendingTexture->deadline)) return;
-        id = g_pendingTexture->id;
-        error = g_pendingTexture->done ? g_pendingTexture->error : "No matching draw bound the selected texture within 5 seconds";
-        g_pendingTexture.reset();
+        if (!g_pendingTextures || (!g_pendingTextures->done &&
+            std::chrono::steady_clock::now() < g_pendingTextures->deadline)) return;
+        if (!g_pendingTextures->done)
+            RejectTextureBatch(*g_pendingTextures, "texture_unavailable", "Not every requested texture was observed and uploaded within 5 seconds");
+        batch = std::move(g_pendingTextures);
         UpdateTextureWork();
     }
-    WriteStatus(id, "texture-apply", error.empty() ? "" : "texture_unavailable", error);
+    WriteStatus(batch->id, "texture-apply", batch->errorCode, batch->error);
 }
 
 void QueueTextureOverride(const rules::Request& request) {
@@ -2844,34 +2957,83 @@ void QueueTextureOverride(const rules::Request& request) {
         WriteStatus(id, "texture-apply", "texture_unavailable", "Texture replacement requires the full hook profile and draw interception");
         return;
     }
-    const auto path = g_directory + "/diag-texture-" + id + ".bin";
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    const auto bytes = request.textureLayout.Bytes();
-    std::string pixels;
-    if (input.tellg() == std::streamoff(bytes)) {
-        pixels.resize(bytes);
-        input.seekg(0);
-        input.read(pixels.data(), std::streamsize(bytes));
-        if (!input) pixels.clear();
+    auto batch = std::make_shared<TextureBatch>();
+    batch->id = id;
+    for (size_t i = 0; i < request.textures.size(); ++i) {
+        const auto& upload = request.textures[i];
+        const auto path = g_directory + "/" + rules::TextureUploadFile(id, i);
+        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        std::string pixels;
+        if (input.tellg() == std::streamoff(upload.layout.Bytes())) {
+            pixels.resize(upload.layout.Bytes());
+            input.seekg(0);
+            input.read(pixels.data(), std::streamsize(pixels.size()));
+            if (!input) pixels.clear();
+        }
+        input.close();
+        unlink(path.c_str());
+        if (pixels.size() != upload.layout.Bytes() || ShaderDigest(pixels) != upload.digest) {
+            WriteStatus(id, "texture-apply", "texture_unavailable", "Texture payload is missing, incomplete, or has the wrong digest");
+            return;
+        }
+        auto texture = std::make_shared<TextureOverride>();
+        texture->target = upload.target;
+        texture->uniform = upload.sampler;
+        texture->original = upload.object;
+        texture->layout = upload.layout;
+        texture->digest = upload.digest;
+        texture->pixels = std::move(pixels);
+        texture->id = ShaderDigest(Hex16(upload.target.identityContext) + ":" + std::to_string(upload.target.identityProgram) +
+                                 ":" + upload.target.identityDigest + "\n" + upload.sampler + "\n" + std::to_string(upload.object));
+        batch->uploads.push_back(std::move(texture));
     }
-    input.close();
-    unlink(path.c_str());
-    if (pixels.size() != bytes || ShaderDigest(pixels) != request.textureDigest) {
-        WriteStatus(id, "texture-apply", "texture_unavailable", "Texture payload is missing, incomplete, or has the wrong digest");
-        return;
+    batch->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::string error;
+    {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        if (g_pendingTextures) error = "A texture batch is already pending";
+        else {
+            if (g_activeTextures) batch->proposed = *g_activeTextures;
+            for (const auto& upload : batch->uploads) {
+                const auto existing = std::find_if(batch->proposed.begin(), batch->proposed.end(),
+                                                   [&](const auto& texture) { return texture->id == upload->id; });
+                if (existing == batch->proposed.end()) batch->proposed.push_back(upload);
+                else *existing = upload;
+            }
+            size_t bytes = 0;
+            for (const auto& texture : batch->proposed) bytes += texture->layout.Bytes();
+            if (batch->proposed.size() > rules::kMaxTextureOverrides || bytes > rules::kMaxTextureOverrideBytes)
+                error = "The resulting texture set exceeds eight overrides or 128 MiB of payloads";
+            else {
+                g_pendingTextures = std::move(batch);
+                UpdateTextureWork();
+            }
+        }
     }
-    auto replacement = std::make_shared<TextureOverride>();
-    replacement->id = id;
-    replacement->uniform = request.textureSampler;
-    replacement->digest = request.textureDigest;
-    replacement->pixels = std::move(pixels);
-    replacement->target = request.programTarget;
-    replacement->layout = request.textureLayout;
-    replacement->original = request.textureObject;
-    replacement->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    std::lock_guard<std::mutex> lock(g_textureMutex);
-    g_pendingTexture = std::move(replacement);
-    UpdateTextureWork();
+    if (!error.empty()) WriteStatus(id, "texture-apply", "texture_unavailable", error);
+}
+
+void ClearTextureOverrides(const rules::Request& request) {
+    bool found = request.textureOverrideId.empty();
+    {
+        std::lock_guard<std::mutex> lock(g_textureMutex);
+        TextureSet remaining;
+        if (g_activeTextures) {
+            for (const auto& texture : *g_activeTextures) {
+                if (request.textureOverrideId.empty() || texture->id == request.textureOverrideId) {
+                    RetireTexture(*texture);
+                    found = true;
+                } else remaining.push_back(texture);
+            }
+        }
+        if (found) {
+            if (g_pendingTextures) RejectTextureBatch(*g_pendingTextures, "texture_unavailable", "The pending batch was cleared");
+            g_activeTextures = remaining.empty() ? nullptr : std::make_shared<TextureSet>(std::move(remaining));
+            UpdateTextureWork();
+        }
+    }
+    WriteStatus(request.requestId, "texture-clear", found ? "" : "texture_unavailable",
+                found ? "" : "The selected texture override is no longer active");
 }
 
 void ApplyRequest(const rules::Request& request) {
@@ -3075,20 +3237,14 @@ void Poll() {
         return;
     }
     if (request.action == "texture-clear") {
-        {
-            std::lock_guard<std::mutex> lock(g_textureMutex);
-            g_pendingTexture.reset();
-            RetireTexture();
-            UpdateTextureWork();
-        }
-        WriteStatus(id, request.action, "", "");
+        ClearTextureOverrides(request);
         return;
     }
     if (request.action == "density") {
         bool textureOverride = false;
         {
             std::lock_guard<std::mutex> lock(g_textureMutex);
-            textureOverride = bool(g_activeTexture);
+            textureOverride = bool(g_activeTextures);
         }
         if (!g_drawsIntercepted) {
             WriteStatus(id, "density", "density_unavailable", "Triangle density requires a session with draw interception");
