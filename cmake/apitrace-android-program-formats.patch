@@ -1,0 +1,61 @@
+diff --git a/wrappers/egltrace.py b/wrappers/egltrace.py
+--- a/wrappers/egltrace.py
++++ b/wrappers/egltrace.py
+@@ -33,7 +33,7 @@
+
+
+ from gltrace import GlTracer
+-from specs.stdapi import Module, API
++from specs.stdapi import Module, API, Array
+ from specs.glapi import glapi
+ from specs.eglapi import eglapi
+
+@@ -54,6 +54,11 @@ class EglTracer(GlTracer):
+         "eglGetProcAddress",
+     ]
+
++    # Only state queries use the driver-sized format list. Do not change the
++    # shared _gl_param_size used by unrelated texture/program parameters.
++    stateQueries = ('glGetIntegerv', 'glGetInteger64v', 'glGetInteger64vAPPLE',
++                    'glGetBooleanv', 'glGetFloatv', 'glGetDoublev', 'glGetFixedv')
++
+     # Android engines (e.g. UE4's LRU shader cache) treat a failed glProgramBinary
+     # or an empty glGetProgramBinary as a fatal error. Pass program-binary entry
+     # points through to the real driver instead of apitrace's desktop-GL overrides.
+@@ -64,11 +69,36 @@ class EglTracer(GlTracer):
+         GlTracer.invokeFunction(self, function)
+
+     def doInvokeFunction(self, function):
++        if gfxrecon_agent and function.name in self.stateQueries:
++            # glcaps unconditionally hides binary formats on desktop. For these
++            # two pnames only, the Android agent owns the application-visible view.
++            print('    if (pname == GL_NUM_PROGRAM_BINARY_FORMATS || pname == GL_PROGRAM_BINARY_FORMATS) {')
++            print('        if (!gfx::gles_agent::RetainShaderSources()) {')
++            super(GlTracer, self).doInvokeFunction(function)
++            print('        } else if (pname == GL_NUM_PROGRAM_BINARY_FORMATS && params) {')
++            print('            *params = 0;')
++            print('        }')  # No output elements for the hidden list (params may be NULL).
++            print('    } else {')
++            GlTracer.doInvokeFunction(self, function)
++            print('    }')
++            return
+         if gfxrecon_agent and function.name in ('glGetProgramBinary', 'glGetProgramBinaryOES', 'glGetProgramiv'):
+             super(GlTracer, self).doInvokeFunction(function)
+             return
+         GlTracer.doInvokeFunction(self, function)
+
++    def serializeArgValue(self, function, arg):
++        if gfxrecon_agent and function.name in self.stateQueries and arg.name == 'params':
++            print('    if (pname == GL_PROGRAM_BINARY_FORMATS) {')
++            print('        const GLint count = params && _call != ~0u && !gfx::gles_agent::RetainShaderSources()')
++            print('            ? _glGetInteger(GL_NUM_PROGRAM_BINARY_FORMATS) : 0;')
++            self.serializeValue(Array(arg.type.type, 'count'), arg.name)
++            print('    } else {')
++            GlTracer.serializeArgValue(self, function, arg)
++            print('    }')
++            return
++        GlTracer.serializeArgValue(self, function, arg)
++
+     def traceFunctionImplBody(self, function):
+         GlTracer.traceFunctionImplBody(self, function)
+         if gfxrecon_agent:

@@ -1377,6 +1377,8 @@ The sample is measured before culling, scissor, depth and rasterization. It incl
 
 Android GLES capture defaults to a source-retaining capability profile. It advertises program-binary caching as unavailable before engine startup so cooperating applications submit GLSL. Existing application caches remain intact and binary entry points still work. Use `capture android-gles --allow-program-binaries` (also supported on `start`) to opt out for compatibility. Initial shader compilation may take longer; the capture manifest's `shader_sources` records requested/supported/applied policy, not a guarantee of source for every program.
 
+With `--allow-program-binaries`, the agent leaves the driver's program-binary extensions, format count and format list visible. This does not recover GLSL from cached binaries: live shader replacement (including `solid`, `tint` and `program_id`) needs readable fragment source and attached shader stages. If the application offers a debug launch option to skip bulk pipeline prewarming, that can reduce startup time **without** opting out of source retention; the option is application-specific.
+
 For replayable on-demand capture, retain the existing `start --full-history` option so startup shader calls and initial state are included. Window-only slices may omit earlier source calls and remain non-replayable without complete initial state.
 
 The profile advertises the no-cache capability while keeping existing program-binary calls usable. For a binary-only trace, import a trace-bound source companion to associate existing GLSL with the recorded program. Sources persist in `<trace>.sources/<trace-sha256>/program-sources.json`, load on reopening and travel through Save As. Unmatched binaries remain opaque.

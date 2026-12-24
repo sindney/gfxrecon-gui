@@ -75,6 +75,10 @@ def prepare_source(source: Path, work: Path, capture: bool = True):
     run(["git", "-C", str(staged), "init", "-q"])
     if not capture:
         return staged
+    # The desktop tracer deliberately hides all program-binary formats. Only the
+    # Android capture wrapper must honor our runtime source-retention policy.
+    patch = (ROOT / "cmake/apitrace-android-program-formats.patch").read_bytes().replace(b"\r\n", b"\n")
+    run(["git", "apply", "-"], cwd=staged, input=patch)
     generated = work / "generated"
     generated.mkdir(exist_ok=True)
     run([sys.executable, str(GENERATOR), "--source", str(staged), "--generated", str(generated)])
