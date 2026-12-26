@@ -193,7 +193,8 @@ struct Fixture {
 };
 
 struct FakePhone {
-    enum class Failure { None, PortConflict, CancelWhilePaused, NativeInit, DeviceLostWhileRecording };
+    enum class Failure { None, PortConflict, CancelWhilePaused, NativeInit, DeviceLostWhileRecording,
+                         DelayedPid, MissingPid, CancelDuringPid, PidOffline, PidError, PidTimeout, InvalidPid };
     const Fixture* fixture = nullptr;
     std::string jobId;
     Failure failure = Failure::None;
@@ -485,6 +486,18 @@ struct FakePhone {
             if (words.size() == 3 && words[1] == "-s") {
                 ++pidRequests;
                 Require(words[2] == kPackage && appRunning && appPaused, "PID was queried before the paused app launched");
+                if (failure == Failure::DelayedPid && pidRequests <= 2)
+                    return pidRequests == 1 ? Fail("") : Ok("\r\n");
+                if (failure == Failure::MissingPid) {
+                    Require(pidRequests <= 31 && request.timeout.count() > 0 && request.timeout <= std::chrono::seconds(3),
+                            "Launch PID queries exceeded their shared deadline");
+                    return Fail("");
+                }
+                if (failure == Failure::CancelDuringPid) { cancel->store(true); return Fail(""); }
+                if (failure == Failure::PidOffline) return Fail("error: device offline\n");
+                if (failure == Failure::PidError) return ProcessResult{2, ""};
+                if (failure == Failure::PidTimeout) return ProcessResult{1, "", false, true};
+                if (failure == Failure::InvalidPid) return Ok("4242 4243\n");
                 return Ok(std::string(kPid) + "\n");
             }
             ++runningPolls;
@@ -677,6 +690,37 @@ void RunCancellation(const Fixture& fixture) {
     scenario.CheckRecovery(fixture);
 }
 
+void RunLaunchPidChecks(const Fixture& fixture) {
+    using Failure = FakePhone::Failure;
+    std::atomic_bool cancel{false};
+    Scenario delayed(fixture, "delayed-pid", Failure::DelayedPid, &cancel);
+    const auto session = StartAndroidGles(delayed.adb, delayed.options);
+    Require(session.pid == kPid && delayed.phone.pidRequests == 3 && delayed.phone.launches == 1 &&
+            delayed.phone.forwards == 1 && delayed.phone.injections == 1,
+            "Late PID must only retry the query, not the launch or attachment");
+    Require(StopAndroidGles(delayed.adb, session.journal).value("restored", false), "Delayed launch did not restore");
+
+    auto checkFailure = [&](const std::string& job, Failure failure, const std::string& code, const std::string& detail) {
+        std::atomic_bool cancelled{false};
+        Scenario scenario(fixture, job, failure, &cancelled);
+        const auto message = ExpectFailure([&] { StartAndroidGles(scenario.adb, scenario.options); }, code);
+        Require(message.find(detail) != std::string::npos, "Missing PID query diagnostic: " + message);
+        const auto& phone = scenario.phone;
+        Require(failure == Failure::MissingPid ? phone.pidRequests > 1 : phone.pidRequests == 1,
+                "Only an empty PID query should be repeated");
+        Require(phone.launches == 1 && phone.forwards == 0 && phone.injections == 0,
+                "Failed PID lookup repeated the launch or allocated a port");
+        scenario.CheckNoPublishedTrace(fixture);
+        scenario.CheckRecovery(fixture);
+    };
+    checkFailure("cancel-pid", Failure::CancelDuringPid, "cancelled", "cancelled");
+    checkFailure("offline-pid", Failure::PidOffline, "device_disconnected", "device offline");
+    checkFailure("error-pid", Failure::PidError, "jdwp_unavailable", "exit 2");
+    checkFailure("timeout-pid", Failure::PidTimeout, "timeout", "pidof");
+    checkFailure("invalid-pid", Failure::InvalidPid, "jdwp_unavailable", "pidof");
+    checkFailure("missing-pid", Failure::MissingPid, "jdwp_unavailable", "pidof");
+}
+
 void RunStaleCompletion(const Fixture& fixture) {
     const std::string jobId = "stale-completion";
     std::atomic_bool cancel{false};
@@ -775,6 +819,7 @@ void RunGlesFakeDeviceTests(const std::filesystem::path& root) {
         RunSuccessfulCapture(fixture);
         RunPortConflict(fixture);
         RunCancellation(fixture);
+        RunLaunchPidChecks(fixture);
         RunStaleCompletion(fixture);
         RunNativeInitializationFailure(fixture);
         RunDeviceLossWhileRecording(fixture);
