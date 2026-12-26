@@ -10,6 +10,7 @@
 #include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
 #include "../../thirdparty/apitrace-android/tools/gles_live_diagnostics.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -280,6 +281,45 @@ Prepared Prepare(const AdbConnection& adb, const GlesCaptureOptions& o, Json& jo
     AtomicJson(p.journalPath, journal); // durable before any device mutation
     return p;
 }
+// am start can return before the app process is visible. Wait only for pidof's
+// empty "not running yet" response, without repeating the launch or any writes.
+std::string WaitForLaunchPid(const AdbConnection& adb, const std::string& package, const std::filesystem::path& diagnostics) {
+    const auto command = AndroidCommand({"pidof", "-s", package});
+    const auto start = Clock::now();
+    constexpr auto budget = std::chrono::seconds(3);
+    const auto deadline = start + budget;
+    std::ofstream log(diagnostics, std::ios::app);
+    for (unsigned attempt = 1; ; ++attempt) {
+        Cancelled(adb);
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+        Require(remaining.count() > 0, "jdwp_unavailable",
+                "pidof found no process for " + package + " within " + std::to_string(budget.count()) + "s of launch");
+        const auto result = adb.Run({"shell", command}, {}, {}, false, remaining);
+        const auto pid = Trim(result.output);
+        log << "launch pidof attempt=" << attempt << " elapsed_ms="
+            << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()
+            << " exit=" << result.exitCode << " empty=" << pid.empty()
+            << " timeout=" << result.timedOut << " cancelled=" << result.cancelled << "\n";
+        Cancelled(adb);
+        Require(!result.cancelled, "cancelled", "Launch pidof cancelled");
+        Require(!result.timedOut, "timeout", "ADB pidof timed out after launching " + package);
+        if (pid.empty() && (result.exitCode == 0 || result.exitCode == 1) &&
+            !result.outputTruncated && !result.fileLimitExceeded) {
+            std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(100)));
+            continue;
+        }
+        if (!result.Success()) {
+            const bool offline = pid.find("device offline") != std::string::npos || pid.find("no devices") != std::string::npos;
+            throw std::runtime_error(std::string(offline ? "device_disconnected" : "jdwp_unavailable") +
+                ": ADB pidof failed after launch (exit " + std::to_string(result.exitCode) + "): " + pid);
+        }
+        int value = 0;
+        const auto parsed = std::from_chars(pid.data(), pid.data() + pid.size(), value);
+        Require(!result.outputTruncated && parsed.ec == std::errc{} && parsed.ptr == pid.data() + pid.size() && value > 0,
+                "jdwp_unavailable", "Unexpected pidof output after launching " + package);
+        return pid;
+    }
+}
 // Stage the agent and its config, launch the app waiting for a debugger, inject over JDWP and release the forward.
 // On return the app is running with the agent loaded (recording at once for "oneshot", idle for "idle").
 void LaunchAndInject(const AdbConnection& adb, const GlesCaptureOptions& o, Prepared& p, Json& journal, LaunchState& st) {
@@ -315,8 +355,7 @@ void LaunchAndInject(const AdbConnection& adb, const GlesCaptureOptions& o, Prep
     adb.Shell(launch); st.launched = true; st.paused = true;
     Cancelled(adb);
     journal["launch"] = AndroidCommand(launch); journal["cleanup_state"] = "launched"; AtomicJson(p.journalPath, journal);
-    st.pid = Trim(adb.Shell({"pidof", "-s", o.package}));
-    Require(!st.pid.empty(), "jdwp_unavailable", "Launched app did not expose a JDWP PID");
+    st.pid = WaitForLaunchPid(adb, o.package, p.diagnostics);
     // Bounded port ownership: the journal is updated before each forward.
     for (uint16_t candidate = 39000; candidate < 39100; ++candidate) {
         const auto result = adb.TryShell({"true"}); // selected-device/authorization check before allocating
