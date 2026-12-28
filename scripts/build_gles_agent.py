@@ -148,7 +148,15 @@ def build(ndk: Path, source: Path, work: Path, output: Path, lz4_source: Path | 
         "live_texture_replacement_protocol": 2,
         "live_texture_full_size": True,
         "live_inventory_coverage_protocol": 1,
+        "live_conditional_rules": True, "live_highlight": True,
         "live_draw_fbo": True,
+        "live_program_id_overlay": True, "live_program_id_flash": True,
+        "live_replacement_evidence_protocol": 1,
+        # Per-identity observed draw-target evidence and a verified per-assignment render-side
+        # Program ID scope. Both require full draw interception.
+        "live_draw_target_evidence_protocol": 1,
+        "live_program_id_scope_protocol": 1,
+        "live_program_id_lease_max_ms": 300000,
         "hook_profiles": ["full", "live", "none"],
         "live_views": ["solid", "tint", "uv", "uv_density", "program_id"],
         "live_rule_limit": 32, "live_program_id_slots": 32, "live_color_views": ["solid", "tint"],

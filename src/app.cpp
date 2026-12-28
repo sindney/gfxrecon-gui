@@ -62,6 +62,8 @@ bool App::Draw() {
     // Add your tool's commands here and handle them in ExecuteCommand().
     static const std::vector<CommandPaletteEntry> commands = {
         {static_cast<int>(Command::OpenFile), "Open File..."},
+        {static_cast<int>(Command::OpenLiveSession), "Live injection..."},
+        {static_cast<int>(Command::DetachLiveSession), "Detach Live Session"},
         {static_cast<int>(Command::Capture), "Capture application..."},
         {static_cast<int>(Command::SaveCapture), "Save capture"},
         {static_cast<int>(Command::SaveCaptureAs), "Save capture as..."},
@@ -89,14 +91,15 @@ bool App::Draw() {
         console_.Draw(&showConsole_);
 
     workspace_.Draw();
-    if(activateFrames_){
+    if(activateFrames_ && !workspace_.LiveInspectionOpen()){
         if(auto* frames=ImGui::FindWindowByName("Frames");frames&&frames->Active){
             ImGui::SetWindowFocus("Frames");activateFrames_=false;
         }
     }
     workspace_.DrawPanelStatuses();
     const auto& capture = workspace_.CurrentCapture();
-    const auto title = capture ? capture->source.filename().u8string() + " - GFXReconstruct Inspector" : "GFXReconstruct Inspector";
+    const auto title = workspace_.LiveInspectionOpen() ? std::string("Live Inspection - GFXReconstruct Inspector") :
+        capture ? capture->source.filename().u8string() + " - GFXReconstruct Inspector" : "GFXReconstruct Inspector";
     if (title != windowTitle_) { windowTitle_ = title; os::SetWindowTitle(title); }
 
     DrawSettings();
@@ -114,6 +117,9 @@ void App::DrawMenuBar() {
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("Open...", PLATFORM_MACOS ? "Cmd+O" : "Ctrl+O"))
             pendingCommand_ = Command::OpenFile;
+        // One entry into live mode. It is greyed out while a session is attached or running, and
+        // comes back when the connection is lost or the session is detached.
+        if (ImGui::MenuItem("Live injection...", nullptr, false, !workspace_.LiveInjectionBusy())) pendingCommand_ = Command::OpenLiveSession;
         if (ImGui::MenuItem("Capture application...")) pendingCommand_ = Command::Capture;
         if (ImGui::MenuItem("Save capture",nullptr,false,workspace_.CanSaveCapture())) pendingCommand_=Command::SaveCapture;
         if (ImGui::MenuItem("Save capture as...",nullptr,false,workspace_.CanSaveCapture())) pendingCommand_=Command::SaveCaptureAs;
@@ -171,6 +177,11 @@ void App::ExecuteCommand(Command command) {
             LOGI("app") << "Open picked: " << *path;
         }
         break;
+    case Command::OpenLiveSession:
+        // Guarded here too: the palette and any other caller must not open a second session.
+        if (!workspace_.LiveInjectionBusy()) workspace_.RequestOpenLiveSession();
+        break;
+    case Command::DetachLiveSession: workspace_.RequestDetachLiveInspection(); break;
     case Command::Settings: showSettings_ = true; settingsTabRequest_ = 0; break;
     case Command::Capture: workspace_.RequestCapture(); break;
     case Command::SaveCapture: workspace_.SaveCapture(false); break;

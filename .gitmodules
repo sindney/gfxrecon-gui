@@ -32,3 +32,6 @@
 	path = thirdparty/apitrace
 	url = https://github.com/sindney/apitrace.git
 	branch = gfxrecon-android-14.0
+[submodule "thirdparty/scrcpy"]
+	path = thirdparty/scrcpy
+	url = https://github.com/sindney/scrcpy.git

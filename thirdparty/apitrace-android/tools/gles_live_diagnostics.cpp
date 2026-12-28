@@ -60,6 +60,14 @@ constexpr const char* kTextureFile = "diag-texture.rgba";
 constexpr uint64_t kMaxRuleSourceReads = 4096;
 constexpr auto kInventorySampleTime = std::chrono::milliseconds(1500);
 constexpr int kUvTargetCellPixels = 16;
+// Render-side evidence bounds. A program that draws into more framebuffers than this keeps its
+// per-target rows bounded and reports the remainder as overflow rather than growing without limit.
+constexpr size_t kMaxDrawTargetsPerProgram = 8;
+// Draw-time state queries are far more expensive than a bind or a draw counter, so each target
+// probes them only for a bounded prefix of its draws in one sample interval. The counts are
+// therefore evidence over that prefix, and the probed denominator is published beside them so a
+// reader never mistakes a bounded sample for a whole-frame census.
+constexpr uint32_t kMaxTargetStateProbes = 64;
 
 using Key = std::pair<uintptr_t, GLuint>;
 
@@ -77,6 +85,45 @@ struct DrawCoverage {
     std::atomic<uint64_t> lastDrawFrame{0};
     std::shared_ptr<const CoverageSource> source; // guarded by g_mutex
     bool evicted = false, retired = false;
+};
+
+// Render-side evidence: the draw framebuffers one program actually drew into. It is collected only
+// while an inventory sample interval is open, so idle draws pay no query, and it is bounded per
+// program. It records what was observed; it never decides which target is the scene.
+struct DrawTarget {
+    GLuint fbo = 0;
+    std::shared_ptr<std::atomic<uint64_t>> draws = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> sample = std::make_shared<std::atomic<uint64_t>>(0);
+    std::atomic<uint64_t> lastDrawFrame{0};
+    // Draw-time state observed on this target, used only to describe what was seen. GLES cannot
+    // tell scene geometry from HUD by program identity or framebuffer number alone, so these are
+    // reported as evidence for a human to verify, never as an automatic scene decision.
+    std::shared_ptr<std::atomic<uint64_t>> colorDraws = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> depthTestDraws = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> depthWriteDraws = std::make_shared<std::atomic<uint64_t>>(0);
+    // Draws with color writes enabled, depth test enabled and depth writes enabled: the state a
+    // depth-tested, depth-writing color geometry pass uses. Still not a scene proof.
+    std::shared_ptr<std::atomic<uint64_t>> geometryDraws = std::make_shared<std::atomic<uint64_t>>(0);
+    // Draws whose state was actually probed, so the bounded state counts above can be read as a
+    // fraction of a known denominator rather than as a whole-frame census.
+    std::shared_ptr<std::atomic<uint64_t>> probedDraws = std::make_shared<std::atomic<uint64_t>>(0);
+    // The last viewport observed on this target, in framebuffer pixels. Narrow or atlas viewports
+    // are reported so a reader can tell them apart from a full-frame pass.
+    std::array<GLint, 4> viewport{0, 0, 0, 0};
+    std::atomic<bool> viewportSeen{false};
+};
+struct DrawTargetSet {
+    std::vector<std::shared_ptr<DrawTarget>> targets; // bounded by kMaxDrawTargetsPerProgram
+    uint64_t overflow = 0;                            // draws on framebuffers beyond the bound
+};
+// A plain snapshot copy of one observed target, safe to keep in an inventory page.
+struct DrawTargetEvidence {
+    GLuint fbo = 0;
+    uint64_t draws = 0, lastDrawFrame = 0;
+    uint32_t sampleCount = 0;
+    uint64_t colorDraws = 0, depthTestDraws = 0, depthWriteDraws = 0, geometryDraws = 0, probedDraws = 0;
+    bool viewportSeen = false;
+    std::array<GLint, 4> viewport{0, 0, 0, 0};
 };
 
 struct UniformCopy {
@@ -108,6 +155,13 @@ struct Entry {
     std::vector<UniformCopy> drawUniforms;
     std::vector<std::pair<GLuint, GLuint>> drawBlocks;
     std::atomic<uint64_t> scopedDraws{0};
+    // Matching draws that actually ran under this entry's replacement program. A build that never
+    // drew stays distinguishable from one that did.
+    std::atomic<uint64_t> replacementDraws{0};
+    // Matching draws where a temporary pulse or palette was composed over this persistent
+    // replacement, so the persistent view itself was not the visible executable.
+    std::atomic<uint64_t> maskedDraws{0};
+    bool temporary = false;
     bool es3 = false;
     bool directUniformWrites = false;  // glProgramUniform* is core in GLES 3.1+
 };
@@ -149,9 +203,117 @@ bool g_drawFallback = false;
 std::atomic<bool> g_drawScoped{false};
 std::map<Key, DrawCoverage*> g_boundCoverage;
 std::vector<std::unique_ptr<DrawCoverage>> g_drawCoverage;
+// Render-side targets per program, guarded by g_mutex. Only sampled during a list interval.
+std::map<Key, DrawTargetSet> g_drawTargets;
 std::atomic<uint64_t> g_presentedFrames{0};
 std::vector<rules::Rule> g_rules;
-std::vector<std::pair<uintptr_t, GLuint>> g_pendingDeletes;
+std::optional<uint64_t> g_ownedRuleGeneration;
+using LiveClock = std::chrono::steady_clock;
+
+// A temporary Program ID palette. It composes at draw time and never becomes a persistent rule, so
+// enabling, renewing or releasing it leaves the rule generation, the rule set and texture overrides
+// untouched. `leaseId` is a local ownership token: it is compared on requests and never published.
+struct OverlayAssignment {
+    rules::PaletteAssignment target;
+    uint64_t replacementDraws = 0;
+    std::string failure;
+    const char* state = "pending"; // pending | active | failed
+    // Draws of this identity that were deliberately left uncolored because the bound draw
+    // framebuffer did not match the assignment's verified render-side scope. It is evidence that
+    // the scope excluded work, not a failure and not a claim about the excluded pass.
+    uint64_t outOfScopeDraws = 0;
+};
+struct Overlay {
+    std::string leaseId;
+    uint64_t epoch = 0; // bumps only when the assignment set is actually replaced
+    LiveClock::time_point deadline;
+    // Terminal marker once the overlay stops being used: expired | released | cancelled.
+    const char* restState = "expired";
+    bool released = false;
+    std::vector<OverlayAssignment> assignments;
+    // Built palette programs, keyed by their original program. Retired to g_pendingOverlayDeletes.
+    std::map<Key, std::shared_ptr<Entry>> entries;
+    std::string lastLeaseId; // retained after expiry so a status reader sees why it lapsed
+};
+std::shared_ptr<Overlay> g_overlay;
+std::atomic<bool> g_overlayArmed{false};
+uint64_t g_overlayEpoch = 0; // guarded by g_mutex
+std::vector<std::pair<uintptr_t, GLuint>> g_pendingOverlayDeletes;
+// Why the retained overlay record is no longer active. Empty while the lease holds.
+std::string g_overlayReason;
+
+struct Highlight {
+    std::string id;
+    rules::Rule target;
+    const char* state = "pending";
+    const char* mode = "continuous"; // continuous: the existing Locate highlight; flash: bounded alternation
+    bool flashes = false;
+    // Set when the pulse runs inside an active overlay: only the selected identity bypasses its palette.
+    bool insideOverlay = false;
+    std::string reason;
+    LiveClock::time_point armingDeadline, started{}, deadline{};
+    uint64_t draws = 0;
+    uint64_t phaseDraws = 0;
+    bool highlightPhase = false;
+    std::shared_ptr<Entry> entry;
+};
+// Pulse lifecycle shares the rule commit lock. No GL operations hold it.
+std::shared_ptr<Highlight> g_highlight;
+std::atomic<bool> g_highlightArmed{false};
+std::vector<std::pair<uintptr_t, GLuint>> g_pendingDeletes, g_pendingHighlightDeletes;
+
+void FinishHighlight(const char* state, std::string reason) {
+    if (!g_highlightArmed.load()) return;
+    auto& pulse = *g_highlight;
+    pulse.state = state;
+    pulse.reason = std::move(reason);
+    if (pulse.entry) {
+        if (const auto replacement = pulse.entry->replacement.exchange(0))
+            g_pendingHighlightDeletes.emplace_back(pulse.entry->context, replacement);
+        pulse.entry.reset();
+    }
+    g_highlightArmed.store(false);
+}
+void ExpireHighlight(LiveClock::time_point now) {
+    if (!g_highlightArmed.load()) return;
+    const auto& pulse = *g_highlight;
+    if (pulse.started != LiveClock::time_point{} && now >= pulse.deadline)
+        FinishHighlight("expired", pulse.flashes && pulse.insideOverlay
+            ? "Restored the assigned palette color"
+            : "Restored the current persistent view");
+    else if (pulse.started == LiveClock::time_point{} && now >= pulse.armingDeadline)
+        FinishHighlight("failed", "No eligible matching draw within five seconds");
+}
+
+// Retires every program the overlay built. The names go to their owning context's reap list; no GL
+// call is made here, and no persistent rule, generation or texture override is touched.
+void WithdrawOverlay(const char* state) {
+    if (!g_overlay) return;
+    auto& overlay = *g_overlay;
+    for (const auto& item : overlay.entries) {
+        if (const auto program = item.second->replacement.exchange(0)) g_pendingOverlayDeletes.emplace_back(item.first.first, program);
+        item.second->state.store(kNoMatch);
+    }
+    overlay.entries.clear();
+    for (auto& assignment : overlay.assignments) {
+        if (std::strcmp(assignment.state, "active") == 0 || std::strcmp(assignment.state, "pending") == 0) assignment.state = state;
+        assignment.replacementDraws = 0;
+        assignment.outOfScopeDraws = 0;
+    }
+    g_overlayArmed.store(false);
+}
+
+// Lease expiry needs no host action: the palette simply stops being used.
+void ExpireOverlay(LiveClock::time_point now) {
+    if (!g_overlay || !g_overlayArmed.load() || now < g_overlay->deadline) return;
+    g_overlay->lastLeaseId = g_overlay->leaseId;
+    g_overlay->released = true;
+    g_overlay->restState = "expired";
+    WithdrawOverlay("expired");
+    g_overlayReason = "The Program ID overlay lease expired";
+    if (g_highlightArmed.load() && g_highlight->insideOverlay)
+        FinishHighlight("cancelled", "The Program ID overlay lease expired");
+}
 std::string g_directory;
 std::string g_handledRequest;
 std::string g_lastFailure;
@@ -232,6 +394,12 @@ unsigned g_samplesThisPoll = 0; // guarded by g_buildMutex
 std::atomic<uint64_t> g_inventorySourceReads{0};
 thread_local std::shared_ptr<Entry> t_entry;
 thread_local GLuint t_boundReplacement = 0;
+// Set for one draw while the selected identity pulses, so the temporary palette is bypassed for
+// that identity only and every other assignment keeps its color.
+thread_local bool t_paletteBypass = false;
+// How many temporary views (a pulse or a palette) are currently bound over the persistent
+// replacement. While non-zero the persistent view is masked and must not claim draw evidence.
+thread_local bool t_temporaryDrew = false;
 
 void CountSample(Entry& entry, uint32_t epoch) {
     auto previous = entry.sample->load(std::memory_order_relaxed);
@@ -242,6 +410,60 @@ void CountSample(Entry& entry, uint32_t epoch) {
         if (count == UINT32_MAX) return;
         const auto next = (uint64_t(epoch) << 32) | (uint64_t(count) + 1);
         if (entry.sample->compare_exchange_weak(previous, next, std::memory_order_relaxed)) return;
+    }
+}
+
+// Records which draw framebuffer this draw used, with the draw-time state observed on it. Only
+// called while a list sample interval is open, so an ordinary draw pays no framebuffer query and no
+// allocation. Framebuffer names are context-local, so the entry's own context is the key and the
+// binding is read, never assumed. The state describes the pass; it never selects the scene.
+void CountDrawTarget(const Entry& entry, GLuint framebuffer, uint64_t frame, uint32_t epoch) {
+    std::shared_ptr<DrawTarget> target;
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        auto& set = g_drawTargets[{entry.context, entry.program}];
+        for (const auto& candidate : set.targets)
+            if (candidate->fbo == framebuffer) { target = candidate; break; }
+        if (!target) {
+            if (set.targets.size() >= kMaxDrawTargetsPerProgram) { ++set.overflow; return; }
+            target = std::make_shared<DrawTarget>();
+            target->fbo = framebuffer;
+            set.targets.push_back(target);
+        }
+    }
+    target->draws->fetch_add(1, std::memory_order_relaxed);
+    auto previous = target->lastDrawFrame.load(std::memory_order_relaxed);
+    while (previous < frame && !target->lastDrawFrame.compare_exchange_weak(previous, frame, std::memory_order_relaxed)) {}
+    // Draw-time state, read only inside a sample interval and only for a bounded prefix of this
+    // target's draws. Each of these queries is much more expensive than the counters above, so an
+    // unbounded probe would cost more than the evidence is worth on a live frame. The probed
+    // denominator is published beside the counts. Sampling continues after the probe budget is
+    // spent, so a busy target never disappears from the evidence.
+    if (target->probedDraws->load(std::memory_order_relaxed) < kMaxTargetStateProbes) {
+        target->probedDraws->fetch_add(1, std::memory_order_relaxed);
+        GLboolean colorMask[4] = {GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE};
+        _glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+        GLboolean depthTest = GL_FALSE, depthMask = GL_FALSE;
+        _glGetBooleanv(GL_DEPTH_TEST, &depthTest);
+        _glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+        const bool colorWrites = colorMask[0] || colorMask[1] || colorMask[2] || colorMask[3];
+        if (colorWrites) target->colorDraws->fetch_add(1, std::memory_order_relaxed);
+        if (depthTest) target->depthTestDraws->fetch_add(1, std::memory_order_relaxed);
+        if (depthMask) target->depthWriteDraws->fetch_add(1, std::memory_order_relaxed);
+        if (colorWrites && depthTest && depthMask) target->geometryDraws->fetch_add(1, std::memory_order_relaxed);
+        GLint viewport[4] = {0, 0, 0, 0};
+        _glGetIntegerv(GL_VIEWPORT, viewport);
+        for (size_t i = 0; i < 4; ++i) target->viewport[i] = viewport[i];
+        target->viewportSeen.store(true, std::memory_order_relaxed);
+    }
+    auto sampled = target->sample->load(std::memory_order_relaxed);
+    for (;;) {
+        const auto recorded = uint32_t(sampled >> 32);
+        if (recorded > epoch) return;
+        const uint32_t count = recorded == epoch ? uint32_t(sampled) : 0;
+        if (count == UINT32_MAX) return;
+        const auto next = (uint64_t(epoch) << 32) | (uint64_t(count) + 1);
+        if (target->sample->compare_exchange_weak(sampled, next, std::memory_order_relaxed)) return;
     }
 }
 
@@ -257,11 +479,12 @@ LIVE_REAL(AttachShader, _glAttachShader); LIVE_REAL(DetachShader, _glDetachShade
 LIVE_REAL(DeleteShader, _glDeleteShader); LIVE_REAL(DeleteProgram, _glDeleteProgram);
 LIVE_REAL(BindAttribLocation, _glBindAttribLocation); LIVE_REAL(GetActiveAttrib, _glGetActiveAttrib);
 LIVE_REAL(GetAttribLocation, _glGetAttribLocation); LIVE_REAL(LinkProgram, _glLinkProgram);
+LIVE_REAL(ProgramBinary, _glProgramBinary); LIVE_REAL(ProgramBinaryOES, _glProgramBinaryOES);
 LIVE_REAL(GetProgramInfoLog, _glGetProgramInfoLog); LIVE_REAL(GetActiveUniform, _glGetActiveUniform);
 LIVE_REAL(GetUniformLocation, _glGetUniformLocation); LIVE_REAL(GetUniformfv, _glGetUniformfv);
 LIVE_REAL(GetUniformiv, _glGetUniformiv); LIVE_REAL(GetUniformuiv, _glGetUniformuiv);
 LIVE_REAL(GetError, _glGetError); LIVE_REAL(IsProgram, _glIsProgram);
-LIVE_REAL(GetCurrentContext, _eglGetCurrentContext);
+LIVE_REAL(GetCurrentContext, _eglGetCurrentContext); LIVE_REAL(DestroyContext, _eglDestroyContext);
 LIVE_REAL(GetActiveUniformBlockiv, _glGetActiveUniformBlockiv);
 LIVE_REAL(GetActiveUniformBlockName, _glGetActiveUniformBlockName);
 LIVE_REAL(GetUniformBlockIndex, _glGetUniformBlockIndex);
@@ -361,6 +584,7 @@ std::string InfoLog(GLuint object, bool shader) {
 }
 void Fail(Entry& entry, GLuint program, const std::string& message) {
     entry.failure = message;
+    if (entry.temporary) return; // Locate has its own failure record, not a persistent-rule error.
     ++g_failures;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
@@ -1721,10 +1945,10 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
                (rule.identityProgram == program && (!rule.identityContext || rule.identityContext == context)));
     };
     if (!std::any_of(ruleSet.begin(), ruleSet.end(), candidate)) { entry.state.store(kNoMatch); return; }
-    if (g_ruleSourceReads.load() >= kMaxRuleSourceReads) { entry.state.store(kSkipped); ++g_boundHit; return; }
+    if (!entry.temporary && g_ruleSourceReads.load() >= kMaxRuleSourceReads) { entry.state.store(kSkipped); ++g_boundHit; return; }
 
     GLuint vertex = 0, fragment = 0;
-    ++g_ruleSourceReads;
+    if (!entry.temporary) ++g_ruleSourceReads;
     if (!ShaderStages(program, vertex, fragment)) { entry.state.store(kSkipped); return; }
     bool sourceOk = false;
     const std::string fragmentSource = ReadShaderSource(fragment, sourceOk);
@@ -1756,7 +1980,7 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
         entry.directUniformWrites = major > 3 || (major == 3 && minor >= 1);
     entry.es3 = major >= 3;
 
-    if (g_buildsThisGeneration.load() >= kMaxBuildsPerGeneration || g_live.load() >= kMaxLiveReplacements) {
+    if (!entry.temporary && (g_buildsThisGeneration.load() >= kMaxBuildsPerGeneration || g_live.load() >= kMaxLiveReplacements)) {
         ++g_boundHit;
         entry.state.store(kSkipped);
         return;
@@ -1800,7 +2024,7 @@ void BuildInto(Entry& entry, GLuint program, uintptr_t context, const std::vecto
         source = &generated.source;
     }
 
-    ++g_buildsThisGeneration;
+    if (!entry.temporary) ++g_buildsThisGeneration;
     LIVE_STAGE("build:generate");
     const GLuint replacement = real_CreateProgram();
     const GLuint modified = real_CreateShader(vertexOverride ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER);
@@ -1934,6 +2158,10 @@ void RetireCoverage(const Key& key) {
     }
 }
 
+// Observed draw targets belong to one program object in one context. A relinked, deleted or
+// recreated program name must not inherit the previous object's render-side evidence.
+void RetireDrawTargets(const Key& key) { g_drawTargets.erase(key); }
+
 void WithdrawDrawPrograms(std::map<DrawKey, std::shared_ptr<Entry>>::iterator first,
                           std::map<DrawKey, std::shared_ptr<Entry>>::iterator last) {
     for (auto item = first; item != last; ++item) {
@@ -1950,13 +2178,53 @@ void WithdrawProgramDraws(const Key& key) {
     WithdrawDrawPrograms(first, last);
 }
 
+// The application relinking or replacing a program invalidates any temporary view built from it.
+// Called with g_mutex held.
+void InvalidateTemporaryTargets(uintptr_t context, GLuint program) {
+    if (g_highlightArmed.load() && g_highlight->target.identityContext == context &&
+        g_highlight->target.identityProgram == program)
+        FinishHighlight("cancelled", "The application relinked the selected program");
+    if (g_overlayArmed.load() && g_overlay) {
+        const auto found = g_overlay->entries.find({context, program});
+        if (found != g_overlay->entries.end()) {
+            if (const auto replacement = found->second->replacement.exchange(0))
+                g_pendingOverlayDeletes.emplace_back(context, replacement);
+            g_overlay->entries.erase(found);
+        }
+        // The built program is gone, so the slot must stop claiming a live palette color. The next
+        // matching draw rebuilds it against the relinked program and reports a mismatch as failed.
+        for (auto& assignment : g_overlay->assignments)
+            if (assignment.target.identityContext == context && assignment.target.identityProgram == program &&
+                std::strcmp(assignment.state, "failed") != 0) {
+                assignment.state = "pending";
+                assignment.replacementDraws = 0;
+            }
+    }
+}
+void InvalidateHighlightTarget(uintptr_t context, GLuint program) {
+    if (!g_highlightArmed.load() && !g_overlayArmed.load()) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    InvalidateTemporaryTargets(context, program);
+}
+static void APIENTRY LiveLinkProgram(GLuint program) {
+    InvalidateHighlightTarget(uintptr_t(real_GetCurrentContext()), program);
+    real_LinkProgram(program);
+}
+template<auto& Real>
+void APIENTRY LiveProgramBinary(GLuint program, GLenum format, const void* binary, GLsizei length) {
+    InvalidateHighlightTarget(uintptr_t(real_GetCurrentContext()), program);
+    Real(program, format, binary, length);
+}
+
 static GLuint APIENTRY LiveCreateProgram() {
     const GLuint program = real_CreateProgram();
     const auto context = uintptr_t(real_GetCurrentContext());
     if (!program || !context) return program;
+    InvalidateHighlightTarget(context, program);
     const Key key{context, program};
     std::lock_guard<std::mutex> guard(g_mutex);
     RetireCoverage(key);
+    RetireDrawTargets(key);
     WithdrawProgramDraws(key);
     const auto found = g_entries.find(key);
     if (found != g_entries.end()) {
@@ -1968,11 +2236,24 @@ static GLuint APIENTRY LiveCreateProgram() {
 
 static void APIENTRY LiveDeleteProgram(GLuint program) {
     real_DeleteProgram(program);
-    if (!program || real_IsProgram(program)) return; // a current object may remain usable after delete
+    if (!program) return;
     const auto context = uintptr_t(real_GetCurrentContext());
+    InvalidateHighlightTarget(context, program);
+    if (real_IsProgram(program)) return; // a current object may remain usable after delete
     std::lock_guard<std::mutex> guard(g_mutex);
     RetireCoverage({context, program});
+    RetireDrawTargets({context, program});
     WithdrawProgramDraws({context, program});
+    if (g_overlay) {
+        const auto found = g_overlay->entries.find({context, program});
+        if (found != g_overlay->entries.end()) g_overlay->entries.erase(found);
+        for (auto& assignment : g_overlay->assignments)
+            if (assignment.target.identityContext == context && assignment.target.identityProgram == program &&
+                std::strcmp(assignment.state, "failed") != 0) {
+                assignment.state = "cancelled";
+                assignment.replacementDraws = 0;
+            }
+    }
 }
 
 // Unknown entries stay eligible when the per-interval budget or build lock is busy.
@@ -2007,13 +2288,17 @@ void Reap(uintptr_t context) {
     std::vector<GLuint> ids;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
-        if (g_pendingDeletes.empty()) return;
-        auto keep = g_pendingDeletes.begin();
-        for (auto it = g_pendingDeletes.begin(); it != g_pendingDeletes.end(); ++it) {
-            if (it->first == context) ids.push_back(it->second);
-            else *keep++ = *it;
-        }
-        g_pendingDeletes.erase(keep, g_pendingDeletes.end());
+        const auto collect = [&](auto& pending) {
+            const auto end = std::remove_if(pending.begin(), pending.end(), [&](const auto& item) {
+                if (item.first != context) return false;
+                ids.push_back(item.second);
+                return true;
+            });
+            pending.erase(end, pending.end());
+        };
+        collect(g_pendingDeletes);
+        collect(g_pendingHighlightDeletes);
+        collect(g_pendingOverlayDeletes);
     }
     for (const GLuint id : ids) {
         real_DeleteProgram(id);
@@ -2048,6 +2333,7 @@ void Sweep(uintptr_t context) {
             orphan = candidate.second->replacement.exchange(0);
             candidate.second->state.store(kSkipped);
             RetireCoverage(candidate.first);
+            RetireDrawTargets(candidate.first);
             WithdrawProgramDraws(candidate.first);
             g_entries.erase(found);
             ++g_droppedEntries;
@@ -2228,8 +2514,14 @@ void CountDraw() {
     const auto frame = g_presentedFrames.load(std::memory_order_relaxed) + 1;
     auto previous = coverage.lastDrawFrame.load(std::memory_order_relaxed);
     while (previous < frame && !coverage.lastDrawFrame.compare_exchange_weak(previous, frame, std::memory_order_relaxed)) {}
-    if (t_boundReplacement) ++g_drawsReplacement;
-    if (const auto epoch = g_sampleEpoch.load()) CountSample(*entry, epoch);
+    if (const auto epoch = g_sampleEpoch.load()) {
+        CountSample(*entry, epoch);
+        // Render-side evidence costs one query per draw, so it is gathered only while a list
+        // sample interval is open. It records the bound target; it never selects the scene.
+        GLint framebuffer = 0;
+        _glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+        CountDrawTarget(*entry, GLuint(framebuffer), frame, epoch);
+    }
     ResolveInventorySource(entry);
 }
 
@@ -2285,6 +2577,30 @@ std::shared_ptr<Entry> DrawEntry(const Entry& original, GLuint framebuffer) {
     return {};
 }
 
+// The uniform-block bindings the application set on the original, mirrored onto a draw-time
+// replacement. Called with the original program as `from`, so the application's current bindings
+// are honored even when it only sets them on a cached-value change.
+void MirrorBlockBindings(const Entry& entry, GLuint replacement) {
+    for (const auto& block : entry.drawBlocks) {
+        GLint binding = 0;
+        real_GetActiveUniformBlockiv(entry.program, block.first, GL_UNIFORM_BLOCK_BINDING, &binding);
+        real_UniformBlockBinding(replacement, block.second, GLuint(binding));
+    }
+}
+
+// Binds a draw-time replacement and verifies the driver accepted it. A failed bind is rolled back
+// and reported, so evidence is never counted for a replacement that did not actually draw.
+bool BindDrawReplacement(const Entry& entry, GLuint replacement, GLuint original) {
+    DrainErrors();
+    real_UseProgram(replacement);
+    if (entry.es3) MirrorBlockBindings(entry, replacement);
+    SyncUniforms(entry.drawUniforms, original);
+    if (real_GetError() == GL_NO_ERROR) return true;
+    real_UseProgram(original);
+    DrainErrors();
+    return false;
+}
+
 class ScopedDrawProgram {
 public:
     ScopedDrawProgram() {
@@ -2300,39 +2616,336 @@ public:
             GLboolean feedback = GL_FALSE;
             _glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback);
             if (feedback) return;
-            for (const auto& block : entry->drawBlocks) {
-                GLint binding = 0;
-                real_GetActiveUniformBlockiv(entry->program, block.first, GL_UNIFORM_BLOCK_BINDING, &binding);
-                real_UniformBlockBinding(replacement, block.second, GLuint(binding));
-            }
         }
-        original_ = entry->program;
-        real_UseProgram(replacement);
-        SyncUniforms(entry->drawUniforms, original_);
+        const auto original = entry->program;
+        if (!BindDrawReplacement(*entry, replacement, original)) {
+            // The persistent view could not be bound, so this draw must not count as a replacement
+            // draw and no later temporary view may be composed on top of it.
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (entry->failure.empty()) entry->failure = "The driver refused to bind or initialize the replacement program";
+            entry->state.store(kFailed);
+            return;
+        }
+        original_ = original;
+        previous_ = t_boundReplacement;
+        entry_ = entry;
         t_boundReplacement = replacement; // texture and inspection hooks see the actual executable
         ++g_bindsReplacement;
-        ++g_drawsReplacement;
-        ++entry->scopedDraws;
     }
     ~ScopedDrawProgram() {
-        if (original_) {
-            real_UseProgram(original_);
-            t_boundReplacement = 0;
+        if (!original_) return;
+        real_UseProgram(original_);
+        t_boundReplacement = previous_;
+    }
+    const std::shared_ptr<Entry>& EntryForDraw() const { return entry_; }
+private:
+    GLuint original_ = 0, previous_ = 0;
+    std::shared_ptr<Entry> entry_;
+};
+
+// A temporary pulse for one exact identity. `continuous` keeps the original Locate behavior: the
+// highlight program is bound for every matching draw of the window. `flash` alternates the normal
+// view with the highlight on the agent's own clock, at most one cycle per second, and bypasses any
+// temporary palette for the selected identity only.
+class ScopedProgramIdPulse {
+public:
+    ScopedProgramIdPulse() {
+        if (!g_highlightArmed.load() || !t_entry) return;
+        std::shared_ptr<Highlight> pulse;
+        std::shared_ptr<Entry> entry;
+        bool highlightPhase = true;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto now = LiveClock::now();
+            ExpireHighlight(now);
+            if (!g_highlightArmed.load()) return;
+            pulse = g_highlight;
+            if (pulse->target.identityContext != t_entry->context || pulse->target.identityProgram != t_entry->program) return;
+            entry = pulse->entry;
+            if (pulse->flashes && pulse->started != LiveClock::time_point{}) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - pulse->started).count();
+                highlightPhase = (elapsed / std::chrono::milliseconds(rules::kFlashPhaseMs).count()) % 2 == 0;
+                pulse->highlightPhase = highlightPhase;
+            }
+        }
+        if (t_entry->context != uintptr_t(real_GetCurrentContext())) return;
+        // Draw FBO names are context-local. Verify the current binding, not a
+        // name from another context or an unobserved/default guess.
+        if (pulse->target.drawFbo) {
+            GLint framebuffer = 0;
+            _glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+            if (GLuint(framebuffer) != *pulse->target.drawFbo) return;
+        }
+        // Only now does this draw belong to the pulse. The palette is bypassed for this identity from
+        // here on, so a draw the pulse does not govern keeps its assigned palette color.
+        t_paletteBypass = true;
+        if (!highlightPhase) {
+            // The normal phase draws the persistent or original view. The pulse has already been
+            // admitted, so this phase only counts; nothing is bound here.
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_highlightArmed.load() && g_highlight == pulse) ++pulse->phaseDraws;
+            return;
+        }
+        bool built = false;
+        if (!entry) {
+            std::unique_lock<std::mutex> build(g_buildMutex, std::try_to_lock);
+            if (!build) return;
+            entry = std::make_shared<Entry>();
+            entry->context = t_entry->context;
+            entry->program = t_entry->program;
+            entry->temporary = true;
+            BuildInto(*entry, entry->program, entry->context, {pulse->target}, true, pulse->target.drawFbo);
+            if (!entry->replacement.load()) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (g_highlightArmed.load() && g_highlight == pulse)
+                    FinishHighlight("failed", entry->failure.empty()
+                        ? "The original program identity or retained shader is no longer available" : entry->failure);
+                return; // nothing published and nothing bound
+            }
+            built = true;
+        }
+        if (!entry->replacement.load()) return;
+        if (entry->es3) {
+            GLboolean feedback = GL_FALSE;
+            _glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback);
+            if (feedback) return;
+        }
+        // Commit admission only after a successful bind and uniform copy. The
+        // control thread can withdraw the program but cannot delete it on this context.
+        const GLuint replacement = entry->replacement.load();
+        if (!replacement) return;
+        GLint before = 0;
+        _glGetIntegerv(GL_CURRENT_PROGRAM, &before);
+        if (!before) return;
+        const bool valid = BindDrawReplacement(*entry, replacement, GLuint(before));
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto now = LiveClock::now();
+            ExpireHighlight(now);
+            if (g_highlightArmed.load() && g_highlight == pulse) {
+                if (!valid) FinishHighlight("failed", "The driver refused to bind or initialize the highlight program");
+                else {
+                    if (pulse->started == LiveClock::time_point{}) {
+                        pulse->started = now;
+                        pulse->deadline = now + std::chrono::milliseconds(rules::kHighlightPulseMs);
+                        pulse->state = "active";
+                        pulse->highlightPhase = true;
+                    }
+                    ++pulse->draws;
+                    ++pulse->phaseDraws;
+                    restore_ = GLuint(before);
+                    if (built) pulse->entry = entry; // published only now that a draw actually used it
+                }
+            }
+        }
+        if (!restore_) {
+            // BindDrawReplacement already restored `before` on failure. A program built by this call
+            // was never published, so retire it here instead of leaking it into the pulse record.
+            if (built) {
+                if (const auto discard = entry->replacement.exchange(0)) { real_DeleteProgram(discard); ++g_deleted; --g_live; }
+            }
+            return;
+        }
+        previous_ = t_boundReplacement;
+        t_boundReplacement = replacement; // texture hooks see the executable that actually draws
+        t_temporaryDrew = true;
+    }
+    ~ScopedProgramIdPulse() {
+        if (restore_) {
+            real_UseProgram(restore_);
+            t_boundReplacement = previous_;
+        }
+        t_paletteBypass = false;
+    }
+private:
+    GLuint restore_ = 0, previous_ = 0;
+};
+
+// The temporary Program ID palette, composed at draw time over whatever the persistent rules bound.
+// It never rewrites the rule set, never changes the generation and never clears texture overrides.
+class ScopedProgramIdOverlay {
+public:
+    ScopedProgramIdOverlay() {
+        if (!g_overlayArmed.load() || t_paletteBypass || !t_entry) return;
+        std::shared_ptr<Overlay> overlay;
+        std::shared_ptr<Entry> entry;
+        rules::PaletteAssignment target;
+        size_t index = SIZE_MAX;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            ExpireOverlay(LiveClock::now());
+            if (!g_overlayArmed.load() || !g_overlay) return;
+            overlay = g_overlay;
+            const Key key{t_entry->context, t_entry->program};
+            for (size_t i = 0; i < overlay->assignments.size(); ++i) {
+                const auto& candidate = overlay->assignments[i].target;
+                if (candidate.identityContext == key.first && candidate.identityProgram == key.second) { index = i; break; }
+            }
+            if (index == SIZE_MAX) return;
+            if (std::strcmp(overlay->assignments[index].state, "failed") == 0) return;
+            target = overlay->assignments[index].target; // copied under the lock
+            const auto found = overlay->entries.find(key);
+            if (found != overlay->entries.end()) entry = found->second;
+        }
+        if (t_entry->context != uintptr_t(real_GetCurrentContext())) return;
+        // A render-side scope is verified against the bound draw framebuffer on every draw.
+        // Framebuffer names are context-local: the assignment was matched on this entry's own
+        // context above and the current EGL context is confirmed here, so a name from another
+        // context or a stale assumption can never color a pass it does not match. An out-of-scope
+        // draw is counted and left exactly as the persistent rules left it.
+        if (target.drawFbo) {
+            GLint framebuffer = 0;
+            _glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+            if (GLuint(framebuffer) != *target.drawFbo) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (g_overlayArmed.load() && g_overlay == overlay && index < overlay->assignments.size())
+                    ++overlay->assignments[index].outOfScopeDraws;
+                return;
+            }
+        }
+        // True when this call built the entry and still has to publish it. A published entry is
+        // only ever bound after a validated bind, so a slot never reports `active` without drawing.
+        bool built = false;
+        if (!entry) {
+            std::unique_lock<std::mutex> build(g_buildMutex, std::try_to_lock);
+            if (!build) return;
+            rules::Rule rule;
+            rule.enabled = true;
+            rule.view = "program_id";
+            rule.hasIdentity = true;
+            rule.identityContext = target.identityContext;
+            rule.identityProgram = target.identityProgram;
+            rule.identityDigest = target.identityDigest;
+            rule.colorSlot = target.colorSlot;
+            entry = std::make_shared<Entry>();
+            entry->context = t_entry->context;
+            entry->program = t_entry->program;
+            entry->temporary = true; // excluded from the persistent build and source budgets
+            BuildInto(*entry, entry->program, entry->context, {rule}, true, {});
+            built = true;
+            if (!entry->replacement.load()) {
+                const auto state = entry->state.load();
+                std::lock_guard<std::mutex> lock(g_mutex);
+                if (g_overlayArmed.load() && g_overlay == overlay && index < overlay->assignments.size()) {
+                    auto& assignment = overlay->assignments[index];
+                    // A skipped build has no decision yet and may succeed later; a mismatch or a
+                    // driver failure is reported instead of silently drawing the original.
+                    if (state == kSkipped) assignment.state = "pending";
+                    else {
+                        assignment.state = "failed";
+                        assignment.failure = entry->failure.empty()
+                            ? "The program identity or retained shader no longer matches this assignment"
+                            : entry->failure;
+                    }
+                }
+                return; // nothing was published and no program is bound
+            }
+        }
+        const GLuint replacement = entry->replacement.load();
+        if (!replacement) return;
+        if (entry->es3) {
+            GLboolean feedback = GL_FALSE;
+            _glGetBooleanv(GL_TRANSFORM_FEEDBACK_ACTIVE, &feedback);
+            if (feedback) return;
+        }
+        GLint before = 0;
+        _glGetIntegerv(GL_CURRENT_PROGRAM, &before);
+        if (!before) return;
+        if (!BindDrawReplacement(*entry, replacement, GLuint(before))) {
+            // A palette program the driver refuses must not claim a slot or a draw. Retire it so the
+            // next matching draw rebuilds and reports the failure instead of looping silently.
+            GLuint discard = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                discard = entry->replacement.exchange(0);
+                if (g_overlayArmed.load() && g_overlay == overlay && index < overlay->assignments.size()) {
+                    auto& assignment = overlay->assignments[index];
+                    assignment.state = "failed";
+                    assignment.failure = "The driver refused to bind or initialize the palette program";
+                }
+                if (g_overlayArmed.load() && g_overlay == overlay) g_overlay->entries.erase(Key{t_entry->context, t_entry->program});
+            }
+            if (discard) { real_DeleteProgram(discard); ++g_deleted; --g_live; }
+            return;
+        }
+        if (built) {
+            GLuint discard = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                ExpireOverlay(LiveClock::now());
+                const Key key{t_entry->context, t_entry->program};
+                if (!g_overlayArmed.load() || g_overlay != overlay || index >= overlay->assignments.size() ||
+                    overlay->entries.size() >= rules::kProgramIdColors) {
+                    // The overlay moved on while this program was being built.
+                    discard = entry->replacement.exchange(0);
+                } else if (overlay->entries.find(key) == overlay->entries.end()) {
+                    overlay->entries.emplace(key, entry);
+                    overlay->assignments[index].state = "active";
+                    overlay->assignments[index].failure.clear();
+                } else {
+                    // Another thread published this identity first; keep that one.
+                    discard = entry->replacement.exchange(0);
+                }
+            }
+            if (discard) {
+                real_UseProgram(GLuint(before));
+                DrainErrors();
+                real_DeleteProgram(discard);
+                ++g_deleted;
+                --g_live;
+                return;
+            }
+        }
+        restore_ = GLuint(before);
+        previous_ = t_boundReplacement;
+        t_boundReplacement = replacement; // texture overrides follow the executable that draws
+        ++g_bindsReplacement;
+        t_temporaryDrew = true;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (g_overlayArmed.load() && g_overlay == overlay && index < overlay->assignments.size())
+                ++overlay->assignments[index].replacementDraws;
+        }
+    }
+    ~ScopedProgramIdOverlay() {
+        if (restore_) {
+            real_UseProgram(restore_);
+            t_boundReplacement = previous_;
         }
     }
 private:
-    GLuint original_ = 0;
+    GLuint restore_ = 0, previous_ = 0;
 };
 
 class DrawDiagnostics {
 public:
     DrawDiagnostics() {
+        t_temporaryDrew = false;
         if (g_inspectionArmed.load() && t_entry && t_entry->context == uintptr_t(real_GetCurrentContext()))
             MaybeInspectProgram(t_entry->context, t_entry->program, true);
+        // The pulse decides whether this identity bypasses its palette, so it runs before the overlay.
+        pulse_.emplace();
+        overlay_.emplace();
+        // Texture override matching must see the final executable, not the underlying shader.
         texture_.emplace();
+    }
+    ~DrawDiagnostics() {
+        if (!t_boundReplacement) return;
+        ++g_drawsReplacement;
+        auto entry = shader_.EntryForDraw();
+        const bool scoped = bool(entry);
+        if (!entry && t_entry && t_entry->replacement.load() == t_boundReplacement) entry = t_entry;
+        if (!entry || entry->generation != g_generation.load()) return;
+        if (t_temporaryDrew) ++entry->maskedDraws;
+        else {
+            ++entry->replacementDraws;
+            if (scoped) ++entry->scopedDraws;
+        }
     }
 private:
     ScopedDrawProgram shader_;
+    std::optional<ScopedProgramIdPulse> pulse_;
+    std::optional<ScopedProgramIdOverlay> overlay_;
     std::optional<ScopedTextureOverride> texture_;
 };
 
@@ -2542,6 +3155,40 @@ struct ObservedDraw<void(APIENTRY *)(Args...), Dispatch> {
     }
 };
 
+static EGLBoolean EGLAPIENTRY LiveDestroyContext(EGLDisplay display, EGLContext destroyed) {
+    const auto context = uintptr_t(destroyed);
+    const auto result = real_DestroyContext(display, destroyed);
+    if (result != EGL_TRUE) return result;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_highlightArmed.load() && g_highlight->target.identityContext == context)
+        FinishHighlight("cancelled", "The selected EGL context was destroyed");
+    if (g_overlay) {
+        // Palette programs on a dead context die with it; their names must not be reaped later,
+        // because an EGL handle can be recycled for a different context.
+        for (auto it = g_overlay->entries.begin(); it != g_overlay->entries.end();) {
+            if (it->first.first != context) { ++it; continue; }
+            if (const auto replacement = it->second->replacement.exchange(0)) { ++g_deleted; --g_live; (void)replacement; }
+            it = g_overlay->entries.erase(it);
+        }
+        for (auto& assignment : g_overlay->assignments)
+            if (assignment.target.identityContext == context && std::strcmp(assignment.state, "failed") != 0) assignment.state = "cancelled";
+    }
+    // Dead contexts must not leave names in the reap list: an EGL handle can
+    // be recycled for a different context. Their GL objects die with them.
+    const auto drop = [&](auto& pending) {
+        const auto end = std::remove_if(pending.begin(), pending.end(), [&](const auto& item) {
+            if (item.first != context) return false;
+            ++g_deleted;
+            --g_live;
+            return true;
+        });
+        pending.erase(end, pending.end());
+    };
+    drop(g_pendingHighlightDeletes);
+    drop(g_pendingOverlayDeletes);
+    return result;
+}
+
 static EGLBoolean EGLAPIENTRY LiveSwapBuffers(EGLDisplay display, EGLSurface surface) {
     const auto result = real_SwapBuffers(display, surface);
     if (result == EGL_TRUE) g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -2565,7 +3212,45 @@ struct Row {
     bool drawVariant = false;
     std::optional<GLuint> drawFbo;
     uint64_t scopedDraws = 0;
+    uint64_t replacementDraws = 0;
+    bool drawCounts = false;
 };
+
+// Per-identity replacement evidence for the current generation. It never reports an earlier
+// generation's draws as current, and it separates a temporary palette from a persistent rule.
+struct Evidence {
+    const char* state = "original";
+    uint64_t replacementDraws = 0;
+    // Matching draws where a temporary pulse or palette was composed over this replacement, so the
+    // persistent view was not the visible executable.
+    uint64_t maskedDraws = 0;
+    std::string view, failure;
+    bool temporaryPalette = false;
+    std::optional<GLuint> drawFbo;
+};
+
+const char* EvidenceState(const Entry& entry, uint64_t currentGeneration, bool resolved) {
+    if (!resolved) return "unresolved";
+    if (entry.generation != currentGeneration) return entry.replacementDraws.load() ? "stale" : "original";
+    switch (entry.state.load()) {
+    case kReplaced: return entry.replacementDraws.load() ? "replaced" : "accepted";
+    case kFailed: return "failed";
+    case kSkipped: return "skipped";
+    case kNoMatch: return "original";
+    default: return entry.replacementDraws.load() ? "replaced" : "queued";
+    }
+}
+
+void WriteEvidence(std::ostream& out, const Evidence& evidence, uint64_t generation) {
+    out << "{\"state\":\"" << evidence.state << "\",\"generation\":" << generation
+        << ",\"replacement_draws\":" << evidence.replacementDraws
+        << ",\"masked_draws\":" << evidence.maskedDraws
+        << ",\"view\":\"" << Json(evidence.view) << "\""
+        << ",\"temporary_palette\":" << (evidence.temporaryPalette ? "true" : "false")
+        << ",\"draw_fbo\":";
+    if (evidence.drawFbo) out << *evidence.drawFbo; else out << "null";
+    out << ",\"failure\":\"" << Json(evidence.failure) << "\"}";
+}
 
 struct InventoryRow {
     Key key;
@@ -2574,6 +3259,15 @@ struct InventoryRow {
     std::shared_ptr<const CoverageSource> source;
     bool cached = false, evicted = false, retired = false, replaced = false, ordinarilyListed = false;
     std::string view;
+    // Row-local replacement evidence captured with the snapshot, so every page of the inventory
+    // carries the same per-identity column instead of only the bounded top-level set.
+    Evidence evidence;
+    uint64_t evidenceGeneration = 0;
+    // Render-side evidence: the draw framebuffers this program was observed drawing into during
+    // the sample interval, with the draws and last frame seen on each. It reports what was
+    // observed; it never decides which target is the scene.
+    std::vector<DrawTargetEvidence> targets;
+    uint64_t targetOverflow = 0;
 };
 
 struct InventorySnapshot {
@@ -2597,6 +3291,14 @@ InventorySnapshot SampleInventory(const PendingStatus& query, uint32_t epoch) {
     snapshot.unlisted = query.unlisted;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
+        const auto generation = g_generation.load();
+        // A framebuffer-scoped rule lives in g_drawEntries, not in the original program cache.
+        // Index these variants once so each coverage row can report the best observed evidence.
+        std::multimap<Key, std::pair<std::optional<GLuint>, const Entry*>> variants;
+        for (const auto& [key, entry] : g_drawEntries) {
+            if (entry->generation == generation && entry->coverage.load() && (entry->replacement.load() || !entry->failure.empty()))
+                variants.emplace(key.first, std::make_pair(key.second, entry.get()));
+        }
         snapshot.rows.reserve(g_drawCoverage.size());
         for (const auto& item : g_drawCoverage) {
             const auto& coverage = *item;
@@ -2604,10 +3306,77 @@ InventorySnapshot SampleInventory(const PendingStatus& query, uint32_t epoch) {
             const auto recent = uint32_t(sample >> 32) == epoch ? uint32_t(sample) : 0;
             const auto found = g_entries.find(coverage.key);
             const bool cached = found != g_entries.end() && found->second->coverage.load() == &coverage;
-            const bool replaced = cached && found->second->replacement.load() && found->second->generation == g_generation.load();
-            snapshot.rows.push_back({coverage.key, coverage.binds->load(), coverage.draws->load(), coverage.lastDrawFrame.load(),
+            const bool replaced = cached && found->second->replacement.load() && found->second->generation == generation;
+            InventoryRow row{coverage.key, coverage.binds->load(), coverage.draws->load(), coverage.lastDrawFrame.load(),
                 recent, coverage.source, cached, coverage.evicted, coverage.retired, replaced, false,
-                replaced ? found->second->view : std::string{}});
+                replaced ? found->second->view : std::string{}, Evidence{}, generation};
+            const bool resolved = row.source && !row.source->failed;
+            if (coverage.retired) {
+                row.evidence.state = "retired";
+            } else if (cached) {
+                const auto& entry = *found->second;
+                row.evidence.state = EvidenceState(entry, generation, resolved && entry.sourceRead.load());
+                row.evidence.replacementDraws = entry.replacementDraws.load();
+                row.evidence.maskedDraws = entry.maskedDraws.load();
+                row.evidence.view = entry.view;
+                row.evidence.failure = entry.failure;
+            } else {
+                // Outside the entry cache the replacement itself is gone, so no current-generation
+                // draw evidence can be claimed for it.
+                row.evidence.state = resolved ? "unsupported" : "unresolved";
+                row.evidence.replacementDraws = 0;
+            }
+            const auto evidenceRank = [](const char* state) {
+                const std::string_view text(state);
+                if (text == "replaced") return 4;
+                if (text == "failed" || text == "skipped") return 3;
+                if (text == "accepted") return 2;
+                if (text == "queued") return 1;
+                return 0;
+            };
+            const auto [first, last] = variants.equal_range(coverage.key);
+            for (auto variant = first; variant != last; ++variant) {
+                const auto& [fbo, entry] = variant->second;
+                if (entry->coverage.load() != &coverage || !resolved || coverage.retired) continue;
+                const auto draws = entry->replacementDraws.load();
+                const auto state = EvidenceState(*entry, generation, true);
+                const auto rank = evidenceRank(state), current = evidenceRank(row.evidence.state);
+                if (rank > current || (rank == current && draws > row.evidence.replacementDraws)) {
+                    row.evidence.state = state;
+                    row.evidence.replacementDraws = draws;
+                    row.evidence.maskedDraws = entry->maskedDraws.load();
+                    row.evidence.drawFbo = fbo;
+                    row.evidence.view = entry->view;
+                    row.evidence.failure = entry->failure;
+                }
+            }
+            // Render-side evidence for this identity. Only targets actually observed drawing in
+            // this sample interval are reported; a stale target from an earlier interval is
+            // excluded so a reader never sees a target the program no longer draws into.
+            if (const auto targets = g_drawTargets.find(coverage.key); targets != g_drawTargets.end()) {
+                row.targetOverflow = targets->second.overflow;
+                for (const auto& target : targets->second.targets) {
+                    const auto sampled = target->sample->load(std::memory_order_relaxed);
+                    const auto seen = uint32_t(sampled >> 32) == epoch ? uint32_t(sampled) : 0;
+                    if (!seen) continue;
+                    row.targets.push_back(DrawTargetEvidence{target->fbo, target->draws->load(std::memory_order_relaxed),
+                                                              target->lastDrawFrame.load(std::memory_order_relaxed), seen,
+                                                              target->colorDraws->load(std::memory_order_relaxed),
+                                                              target->depthTestDraws->load(std::memory_order_relaxed),
+                                                              target->depthWriteDraws->load(std::memory_order_relaxed),
+                                                              target->geometryDraws->load(std::memory_order_relaxed),
+                                                              target->probedDraws->load(std::memory_order_relaxed),
+                                                              target->viewportSeen.load(std::memory_order_relaxed),
+                                                              target->viewport});
+                }
+                // Stable order: busiest target first, then framebuffer name, so a refresh with
+                // unchanged evidence cannot reshuffle the rows.
+                std::stable_sort(row.targets.begin(), row.targets.end(), [](const DrawTargetEvidence& a, const DrawTargetEvidence& b) {
+                    if (a.draws != b.draws) return a.draws > b.draws;
+                    return a.fbo < b.fbo;
+                });
+            }
+            snapshot.rows.push_back(std::move(row));
         }
         snapshot.completedFrames = g_presentedFrames.load(std::memory_order_relaxed);
         snapshot.currentFrame = snapshot.completedFrames + 1;
@@ -2641,7 +3410,7 @@ InventorySnapshot SampleInventory(const PendingStatus& query, uint32_t epoch) {
     return snapshot;
 }
 
-void WriteInventoryRow(std::ostream& out, const InventoryRow& row) {
+void WriteInventoryRow(std::ostream& out, const InventoryRow& row, uint64_t currentGeneration) {
     const auto context = Hex16(uint64_t(row.key.first));
     const auto digest = Hex16(row.source ? row.source->digest : 0);
     const bool resolved = row.source && !row.source->failed;
@@ -2661,18 +3430,70 @@ void WriteInventoryRow(std::ostream& out, const InventoryRow& row) {
     if (resolved) out << "\"" << Json(row.source->preview) << "\""; else out << "null";
     const char* reason = resolved ? "" : row.source ? "fragment source unavailable from driver" :
         "source not resolved within the draw-time budget";
-    out << ",\"preview_reason\":\"" << reason << "\"}";
+    out << ",\"preview_reason\":\"" << reason << "\"";
+    // A page read from a retained snapshot after a generation change must never claim that a
+    // replacement drew under the new generation.
+    Evidence item = row.evidence;
+    if (row.evidenceGeneration != currentGeneration && item.replacementDraws) item.state = "stale";
+    out << ",\"replacement\":";
+    WriteEvidence(out, item, row.evidenceGeneration);
+    // Observed render-side targets for this identity. An empty array means no draw target was
+    // observed in this sample interval, which is different from drawing only into framebuffer 0.
+    // `context` is published because framebuffer names are context-local: a name alone cannot
+    // identify a target across contexts or across sessions.
+    out << ",\"draw_targets\":[";
+    for (size_t i = 0; i < row.targets.size(); ++i) {
+        const auto& target = row.targets[i];
+        if (i) out << ',';
+        out << "{\"context\":\"" << context << "\",\"framebuffer\":" << target.fbo
+            << ",\"draws\":" << target.draws
+            << ",\"sample_count\":" << target.sampleCount
+            << ",\"last_draw_frame\":" << target.lastDrawFrame
+            << ",\"color_draws\":" << target.colorDraws
+            << ",\"depth_test_draws\":" << target.depthTestDraws
+            << ",\"depth_write_draws\":" << target.depthWriteDraws
+            << ",\"geometry_draws\":" << target.geometryDraws
+            << ",\"probed_draws\":" << target.probedDraws
+            << ",\"viewport\":";
+        if (target.viewportSeen)
+            out << '[' << target.viewport[0] << ',' << target.viewport[1] << ','
+                << target.viewport[2] << ',' << target.viewport[3] << ']';
+        else out << "null";
+        out << '}';
+    }
+    out << "],\"draw_targets_omitted\":" << row.targetOverflow;
+    out << "}";
 }
 
 void WriteStatus(const std::string& requestId, const std::string& action, const std::string& errorCode, const std::string& error,
                  uint32_t inventoryEpoch = 0, const DensitySample* density = nullptr, const InspectionSample* inspection = nullptr,
-                 const InventorySnapshot* inventory = nullptr, size_t offset = 0) {
+                 const InventorySnapshot* inventory = nullptr, size_t offset = 0, const std::string& provingLease = {}) {
     std::vector<Row> rows;
     std::vector<rules::Rule> active;
+    std::ostringstream extra;
+    uint64_t generation = 0;
     size_t pendingDeletes = 0, live = 0, retained = 0;
+    // Evidence for every published identity, keyed by identity and scoped variant, so each row can
+    // carry its own replacement column on every page.
+    std::map<std::pair<Key, std::optional<GLuint>>, Evidence> evidence;
     const auto published = [&](size_t count) { return std::min(count, inventoryEpoch ? kMaxInventoryEntries : kMaxPublishedEntries); };
     {
         std::lock_guard<std::mutex> guard(g_mutex);
+        const auto now = LiveClock::now();
+        generation = g_generation.load();
+        const auto record = [&](const Entry& entry, const std::optional<GLuint>& drawFbo) {
+            const bool resolved = entry.sourceRead.load() && !entry.sourceFailed.load();
+            Evidence item;
+            item.state = EvidenceState(entry, generation, resolved);
+            item.replacementDraws = entry.replacementDraws.load();
+            item.maskedDraws = entry.maskedDraws.load();
+            item.view = entry.view;
+            item.failure = entry.failure;
+            item.drawFbo = drawFbo;
+            auto& slot = evidence[{Key{entry.context, entry.program}, drawFbo}];
+            // Prefer the variant that actually drew a replacement over one that did not.
+            if (slot.replacementDraws == 0 || item.replacementDraws > 0) slot = item;
+        };
         for (const auto& item : g_entries) {
             const auto& entry = *item.second;
             if (entry.replacement.load()) ++live;
@@ -2681,8 +3502,10 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             if (inventoryEpoch && recent == 0) continue;
             rows.push_back({item.first.first, item.first.second, entry.binds->load(), entry.draws->load(), recent,
                             entry.state.load(), entry.sourceBytes, entry.sourceDigest, entry.sourceRead.load(),
-                            entry.sourceFailed.load(), entry.generation == g_generation.load(), entry.view, entry.preview,
-                            entry.failure, entry.varyingMismatches});
+                            entry.sourceFailed.load(), entry.generation == generation, entry.view, entry.preview,
+                            entry.failure, entry.varyingMismatches, false, {}, entry.scopedDraws.load(),
+                            entry.replacementDraws.load()});
+            record(entry, {});
         }
         for (const auto& item : g_drawEntries) {
             const auto& entry = *item.second;
@@ -2690,12 +3513,74 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             if (inventoryEpoch || (entry.failure.empty() && !entry.replacement.load())) continue;
             rows.push_back({entry.context, entry.program, entry.binds->load(), entry.draws->load(), 0,
                             entry.state.load(), entry.sourceBytes, entry.sourceDigest, entry.sourceRead.load(),
-                            entry.sourceFailed.load(), entry.generation == g_generation.load(), entry.view, entry.preview,
-                            entry.failure, entry.varyingMismatches, true, item.first.second, entry.scopedDraws.load()});
+                            entry.sourceFailed.load(), entry.generation == generation, entry.view, entry.preview,
+                            entry.failure, entry.varyingMismatches, true, item.first.second, entry.scopedDraws.load(),
+                            entry.replacementDraws.load()});
+            record(entry, item.first.second);
         }
         retained = g_entries.size();
         active = g_rules;
-        pendingDeletes = g_pendingDeletes.size();
+        ExpireHighlight(now);
+        ExpireOverlay(now);
+        pendingDeletes = g_pendingDeletes.size() + g_pendingHighlightDeletes.size() + g_pendingOverlayDeletes.size();
+        const auto millis = [](LiveClock::time_point time) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+        };
+        if (g_highlight) {
+            const auto& pulse = *g_highlight;
+            extra << ",\"highlight\":{\"request_id\":\"" << Json(pulse.id) << "\",\"identity\":\"" << Json(pulse.target.identity)
+                << "\",\"state\":\"" << pulse.state << "\",\"reason\":\"" << Json(pulse.reason)
+                << "\",\"mode\":\"" << pulse.mode << "\""
+                << ",\"lease_id_present\":" << (pulse.insideOverlay ? "true" : "false")
+                << ",\"pulse_phase\":\"" << (pulse.flashes && pulse.started != LiveClock::time_point{} && !pulse.highlightPhase
+                                             ? "normal" : "highlight") << "\""
+                << ",\"phase_draws\":" << pulse.phaseDraws << ",\"draw_fbo\":";
+            if (pulse.target.drawFbo) extra << *pulse.target.drawFbo; else extra << "null";
+            extra << ",\"started_monotonic_ms\":" << millis(pulse.started) << ",\"deadline_monotonic_ms\":" << millis(pulse.deadline)
+                << ",\"highlighted_draws\":" << pulse.draws << '}';
+        }
+        if (g_overlay) {
+            // The record is retained after expiry or release so a status reader learns why the
+            // palette stopped. `lease_id` is never published: `lease_epoch` is the non-secret marker.
+            const auto& overlay = *g_overlay;
+            const bool active = g_overlayArmed.load();
+            extra << ",\"program_id_overlay\":{\"lease_epoch\":" << overlay.epoch
+                << ",\"owned\":" << (!provingLease.empty() && overlay.leaseId == provingLease ? "true" : "false")
+                << ",\"state\":\"" << (active ? "active" : overlay.restState) << "\""
+                << ",\"reason\":\"" << Json(active ? std::string{} : g_overlayReason) << "\""
+                << ",\"expires_monotonic_ms\":" << millis(overlay.deadline) << ",\"assignments\":[";
+            for (size_t i = 0; i < overlay.assignments.size(); ++i) {
+                const auto& assignment = overlay.assignments[i];
+                if (i) extra << ',';
+                extra << "{\"identity\":\"" << Json(assignment.target.identity)
+                    << "\",\"color_slot\":" << assignment.target.colorSlot
+                    << ",\"rgb\":\"" << rules::FormatColor(rules::kProgramIdPalette[assignment.target.colorSlot - 1]) << "\""
+                    << ",\"state\":\"" << assignment.state << "\""
+                    << ",\"replacement_draws\":" << assignment.replacementDraws
+                    << ",\"out_of_scope_draws\":" << assignment.outOfScopeDraws
+                    << ",\"draw_fbo\":";
+                // The verified render-side scope this assignment actually applies to. `null`
+                // means every draw of the identity is colored.
+                if (assignment.target.drawFbo) extra << *assignment.target.drawFbo; else extra << "null";
+                extra << ",\"failure\":\"" << Json(assignment.failure) << "\"}";
+            }
+            extra << "]}";
+        }
+        if (g_ownedRuleGeneration && !active.empty()) {
+            const auto& rule = active.front();
+            const Key key{uintptr_t(rule.identityContext), GLuint(rule.identityProgram)};
+            uint64_t draws = 0;
+            std::string failure;
+            for (auto it = g_drawEntries.lower_bound({key, std::nullopt}); it != g_drawEntries.end() && it->first.first == key; ++it) {
+                const auto& entry = *it->second;
+                if (entry.generation != *g_ownedRuleGeneration || entry.sourceDigest == 0 ||
+                    Hex16(entry.sourceDigest) != rule.identityDigest || entry.rule != 0) continue;
+                draws += entry.scopedDraws.load();
+                if (!entry.failure.empty()) failure = entry.failure;
+            }
+            extra << ",\"owned_edit\":{\"generation\":" << *g_ownedRuleGeneration << ",\"identity\":\"" << Json(rule.identity)
+                << "\",\"replacement_draws\":" << draws << ",\"failure\":\"" << Json(failure) << "\"}";
+        }
     }
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
         if (a.recent != b.recent) return a.recent > b.recent;
@@ -2711,10 +3596,20 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
         << ",\"request_id\":\"" << Json(requestId) << "\",\"action\":\"" << Json(action) << "\""
         << ",\"ok\":" << (errorCode.empty() ? "true" : "false")
         << ",\"error_code\":\"" << Json(errorCode) << "\",\"error\":\"" << Json(error) << "\""
-        << ",\"generation\":" << g_generation.load()
+        << ",\"generation\":" << generation << extra.str()
         << ",\"hook_profile\":\"" << Json(gles_agent::HookProfileName()) << "\""
         << ",\"draw_counts_available\":" << (g_drawsIntercepted ? "true" : "false")
         << ",\"draw_counts_reason\":\"" << (g_drawsIntercepted ? "" : "the session's hook profile does not intercept draw calls") << "\""
+        << ",\"capabilities\":{\"program_id_overlay\":" << (g_drawsIntercepted ? "true" : "false")
+        << ",\"program_id_flash\":" << (g_drawsIntercepted ? "true" : "false")
+        << ",\"replacement_evidence\":" << kReplacementEvidenceProtocolVersion
+        // Both require draw interception: the target evidence is collected on the draw path and
+        // the scope is verified against the bound draw framebuffer on every draw.
+        << ",\"draw_target_evidence\":" << (g_drawsIntercepted ? kDrawTargetEvidenceProtocolVersion : 0)
+        << ",\"program_id_scope\":" << (g_drawsIntercepted ? kProgramIdScopeProtocolVersion : 0)
+        << ",\"program_id_lease_max_ms\":" << rules::kMaxProgramIdLeaseMs
+        << ",\"program_id_slots\":" << rules::kProgramIdColors
+        << ",\"flash_phase_ms\":" << rules::kFlashPhaseMs << "}"
         << ",\"views\":[";
     const auto views = rules::AvailableViews();
     for (size_t i = 0; i < rules::AvailableViewCount(); ++i) out << (i ? "," : "") << "\"" << views[i] << "\"";
@@ -2838,7 +3733,7 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
     if (inventory) {
         for (size_t i = offset; i < pageEnd; ++i) {
             if (i != offset) out << ',';
-            WriteInventoryRow(out, inventory->rows[i]);
+            WriteInventoryRow(out, inventory->rows[i], generation);
         }
     } else for (size_t i = 0; i < published(rows.size()); ++i) {
         const Row& row = rows[i];
@@ -2861,9 +3756,61 @@ void WriteStatus(const std::string& requestId, const std::string& action, const 
             out << ",\"scoped_draws\":" << row.scopedDraws;
         }
         if (!row.failure.empty() && row.current) out << ",\"failure\":\"" << Json(row.failure) << "\"";
+        // Row-local replacement evidence, so a large inventory carries its own column on every page.
+        const auto found = evidence.find({Key{row.context, row.program}, row.drawVariant ? row.drawFbo : std::optional<GLuint>{}});
+        Evidence item = found != evidence.end() ? found->second : Evidence{};
+        if (!row.drawVariant && row.current && row.state == kReplaced) item.state = row.replacementDraws ? "replaced" : "accepted";
+        if (!row.drawVariant && row.current && row.replacementDraws) item.replacementDraws = row.replacementDraws;
+        if (row.drawVariant) item.drawFbo = row.drawFbo;
+        if (item.view.empty()) item.view = row.view;
+        out << ",\"replacement\":";
+        WriteEvidence(out, item, generation);
         out << "}";
     }
-    out << "],\"failures\":[";
+    out << "]";
+    // A bounded convenience set covering the identities a persistent rule or an overlay assignment
+    // selects, including framebuffer-scoped variants. The per-row column above stays authoritative.
+    {
+        std::lock_guard<std::mutex> guard(g_mutex);
+        std::vector<std::pair<std::string, Evidence>> selected;
+        const auto add = [&](const Key& key, const std::string& digest, const std::optional<GLuint>& drawFbo) {
+            const auto found = evidence.find({key, drawFbo});
+            if (found == evidence.end() || selected.size() >= kMaxEvidenceEntries) return;
+            selected.push_back({Hex16(uint64_t(key.first)) + ":" + std::to_string(key.second) + ":" + digest, found->second});
+        };
+        for (const auto& rule : active) {
+            if (!rule.enabled || !rule.hasIdentity || !rule.identityContext) continue;
+            const Key key{uintptr_t(rule.identityContext), GLuint(rule.identityProgram)};
+            add(key, rule.identityDigest, rule.drawFbo);
+            if (!rule.drawFbo) add(key, rule.identityDigest, {});
+        }
+        if (g_overlay) {
+            for (const auto& assignment : g_overlay->assignments) {
+                const Key key{uintptr_t(assignment.target.identityContext), GLuint(assignment.target.identityProgram)};
+                const auto found = evidence.find({key, std::optional<GLuint>{}});
+                Evidence item;
+                if (found != evidence.end()) item = found->second;
+                item.temporaryPalette = true;
+                item.replacementDraws = assignment.replacementDraws;
+                item.view = "program_id";
+                if (std::strcmp(assignment.state, "failed") == 0) { item.state = "failed"; item.failure = assignment.failure; }
+                else if (std::strcmp(assignment.state, "active") == 0) item.state = assignment.replacementDraws ? "replaced" : "accepted";
+                else if (std::strcmp(assignment.state, "pending") == 0) item.state = "queued";
+                else item.state = "original";
+                if (selected.size() < kMaxEvidenceEntries)
+                    selected.push_back({assignment.target.identity, std::move(item)});
+            }
+        }
+        out << ",\"replacement_evidence\":{\"generation\":" << generation << ",\"entries\":[";
+        for (size_t i = 0; i < selected.size(); ++i) {
+            if (i) out << ',';
+            out << "{\"identity\":\"" << selected[i].first << "\",\"replacement\":";
+            WriteEvidence(out, selected[i].second, generation);
+            out << '}';
+        }
+        out << "]}";
+    }
+    out << ",\"failures\":[";
     size_t failures = 0;
     for (const Row& row : rows) {
         if (row.failure.empty() || !row.current || failures >= kMaxFailuresPublished) continue;
@@ -3036,24 +3983,51 @@ void ClearTextureOverrides(const rules::Request& request) {
                 found ? "" : "The selected texture override is no longer active");
 }
 
-void ApplyRequest(const rules::Request& request) {
+std::string ApplyRequest(const rules::Request& request) {
     size_t reaped = 0;
+    bool clear = false;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
+        if (request.expectedGeneration && *request.expectedGeneration != g_generation.load())
+            return "The persistent rule generation has changed; refresh before editing";
+        auto next = request.rules;
+        if (request.ruleEdit == "prepend") {
+            if (g_ownedRuleGeneration) return "Revert the already-owned shader edit before applying another";
+            if (g_rules.size() >= rules::kMaxRules) return "There is no room in the existing shader rule set";
+            next.insert(next.end(), g_rules.begin(), g_rules.end());
+        } else if (request.ruleEdit == "revert") {
+            if (g_ownedRuleGeneration != request.expectedGeneration || g_rules.empty())
+                return "The current rule generation is not owned by this edit";
+            next.assign(std::next(g_rules.begin()), g_rules.end());
+        }
+        clear = std::none_of(next.begin(), next.end(), [](const auto& rule) { return rule.enabled; });
+        FinishHighlight("cancelled", "Persistent shader rules changed");
+        // A committed rule set supersedes any temporary view. The overlay and its pulse are
+        // cancelled without restoring an older rule snapshot.
+        if (g_overlayArmed.load()) {
+            g_overlay->lastLeaseId = g_overlay->leaseId;
+            g_overlay->released = true;
+            g_overlay->restState = "cancelled";
+            WithdrawOverlay("cancelled");
+            g_overlayReason = "Persistent shader rules changed";
+        }
         WithdrawDrawPrograms(g_drawEntries.begin(), g_drawEntries.end());
         g_drawScopes.clear();
         g_drawFallback = false;
-        for (const auto& rule : request.rules) {
+        for (const auto& rule : next) {
             if (!rule.enabled) continue;
             if (rule.drawFbo) g_drawScopes.push_back(*rule.drawFbo);
             else g_drawFallback = true;
         }
-        const bool drawScoped = !g_drawScopes.empty();
-        g_rules = request.rules;
+        // Generation-owned edits must take effect even for programs that draw
+        // without rebinding. Use the existing draw-scoped path with a fallback
+        // for non-FBO rules, including the arrangement restored by Revert.
+        const bool forceDraw = g_drawsIntercepted && request.expectedGeneration.has_value() && !clear;
+        const bool drawScoped = forceDraw || !g_drawScopes.empty();
+        g_rules = std::move(next);
         g_buildsThisGeneration.store(0);
-        if (request.clear || drawScoped) {
-            // Clearing must leave no replacement program: take every one out of its entry now and
-            // delete it on the owning context's next GL call, which also binds originals again.
+        if (clear || drawScoped) {
+            // Avoid retaining obsolete bound variants when switching to the draw path.
             for (auto& item : g_entries) {
                 if (const GLuint id = item.second->replacement.exchange(0)) {
                     item.second->state.store(kNoMatch);
@@ -3062,13 +4036,14 @@ void ApplyRequest(const rules::Request& request) {
                 }
             }
         }
-        g_generation.fetch_add(1);
+        const auto generation = g_generation.fetch_add(1) + 1;
+        g_ownedRuleGeneration = request.ruleEdit == "prepend" ? std::optional<uint64_t>(generation) : std::nullopt;
         g_drawScoped.store(drawScoped);
-        g_active.store(!request.clear);
+        g_active.store(!clear);
     }
-    gles_agent::Note("live diagnostics: " + (request.clear ? std::string("rule set cleared, ")
-                         : std::to_string(request.rules.size()) + " rule(s), ") +
+    gles_agent::Note("live diagnostics: " + (clear ? std::string("rule set cleared, ") : std::string("rule set committed, ")) +
                      std::to_string(reaped) + " replacement(s) withdrawn, generation " + std::to_string(g_generation.load()));
+    return {};
 }
 
 } // namespace
@@ -3087,11 +4062,12 @@ void Install(const std::string& jobDirectory) {
     LIVE_BIND(DeleteShader, _glDeleteShader); LIVE_BIND(DeleteProgram, _glDeleteProgram);
     LIVE_BIND(BindAttribLocation, _glBindAttribLocation); LIVE_BIND(GetActiveAttrib, _glGetActiveAttrib);
     LIVE_BIND(GetAttribLocation, _glGetAttribLocation); LIVE_BIND(LinkProgram, _glLinkProgram);
+    LIVE_BIND(ProgramBinary, _glProgramBinary); LIVE_BIND(ProgramBinaryOES, _glProgramBinaryOES);
     LIVE_BIND(GetProgramInfoLog, _glGetProgramInfoLog); LIVE_BIND(GetActiveUniform, _glGetActiveUniform);
     LIVE_BIND(GetUniformLocation, _glGetUniformLocation); LIVE_BIND(GetUniformfv, _glGetUniformfv);
     LIVE_BIND(GetUniformiv, _glGetUniformiv); LIVE_BIND(GetUniformuiv, _glGetUniformuiv);
     LIVE_BIND(GetError, _glGetError); LIVE_BIND(IsProgram, _glIsProgram);
-    LIVE_BIND(GetCurrentContext, _eglGetCurrentContext);
+    LIVE_BIND(GetCurrentContext, _eglGetCurrentContext); LIVE_BIND(DestroyContext, _eglDestroyContext);
     LIVE_BIND(GetActiveUniformBlockiv, _glGetActiveUniformBlockiv);
     LIVE_BIND(GetActiveUniformBlockName, _glGetActiveUniformBlockName);
     LIVE_BIND(GetUniformBlockIndex, _glGetUniformBlockIndex);
@@ -3145,6 +4121,10 @@ void Install(const std::string& jobDirectory) {
             _eglSwapBuffersWithDamageEXT = LiveSwapWithDamage<real_SwapBuffersWithDamageEXT>;
         if (gles_agent::HookProfileSelects(config, "glCreateProgram")) _glCreateProgram = LiveCreateProgram;
         if (gles_agent::HookProfileSelects(config, "glDeleteProgram")) _glDeleteProgram = LiveDeleteProgram;
+        if (gles_agent::HookProfileSelects(config, "glLinkProgram")) _glLinkProgram = LiveLinkProgram;
+        if (real_DestroyContext && gles_agent::HookProfileSelects(config, "eglDestroyContext")) _eglDestroyContext = LiveDestroyContext;
+        if (real_ProgramBinary && gles_agent::HookProfileSelects(config, "glProgramBinary")) _glProgramBinary = LiveProgramBinary<real_ProgramBinary>;
+        if (real_ProgramBinaryOES && gles_agent::HookProfileSelects(config, "glProgramBinaryOES")) _glProgramBinaryOES = LiveProgramBinary<real_ProgramBinaryOES>;
     }
     g_uniformHooks = installedUniformHooks;
     gles_agent::Note("live diagnostics installed, draw interception " + std::string(g_drawsIntercepted ? "on" : "off") +
@@ -3153,6 +4133,12 @@ void Install(const std::string& jobDirectory) {
 
 void Poll() {
     if (!g_installed || !Ready()) return;
+    if (g_highlightArmed.load() || g_overlayArmed.load()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        const auto now = LiveClock::now();
+        ExpireHighlight(now);
+        ExpireOverlay(now);
+    }
     PublishDensity();
     PublishInspection();
     PublishTextureOverride();
@@ -3276,6 +4262,114 @@ void Poll() {
         g_inspectionArmed.store(true);
         return;
     }
+    if (request.action == "program-id-overlay") {
+        if (!g_drawsIntercepted || gles_agent::HookProfileName() != "full") {
+            WriteStatus(id, "program-id-overlay", "program_id_unavailable", "Temporary Program ID palettes require full draw interception");
+            return;
+        }
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto now = LiveClock::now();
+            ExpireOverlay(now);
+            const bool active = g_overlayArmed.load() && g_overlay;
+            if (request.expectedLeaseEpoch) {
+                // A delayed heartbeat must not recreate a lapsed overlay: the epoch has to match an
+                // overlay that is still active, whatever lease now owns it.
+                if (!active) error = g_overlay && g_overlay->epoch == *request.expectedLeaseEpoch
+                    ? "The Program ID overlay lease is no longer active"
+                    : "No Program ID overlay with lease_epoch " + std::to_string(*request.expectedLeaseEpoch) + " is active";
+                else if (g_overlay->epoch != *request.expectedLeaseEpoch)
+                    error = "The Program ID overlay lease epoch changed to " + std::to_string(g_overlay->epoch);
+            }
+            // Only the owning host may renew, replace or release an active overlay.
+            if (error.empty() && active && g_overlay->leaseId != request.leaseId)
+                error = "Another host owns the active Program ID overlay";
+            if (error.empty()) {
+                if (request.assignments.empty()) {
+                    if (active) {
+                        g_overlay->lastLeaseId = g_overlay->leaseId;
+                        g_overlay->released = true;
+                        g_overlay->restState = "released";
+                        WithdrawOverlay("released");
+                        g_overlayReason = "The owning host released the Program ID overlay";
+                        if (g_highlightArmed.load() && g_highlight->insideOverlay)
+                            FinishHighlight("cancelled", "The Program ID overlay was released");
+                    }
+                    // Releasing nothing is still an explicit answer, not an error. A retained record
+                    // keeps the reason it already carries, so a reader still learns why it lapsed.
+                } else if (active && g_overlay->leaseId == request.leaseId &&
+                           g_overlay->assignments.size() == request.assignments.size() &&
+                           std::all_of(g_overlay->assignments.begin(), g_overlay->assignments.end(), [&](const auto& current) {
+                               return std::any_of(request.assignments.begin(), request.assignments.end(),
+                                                  [&](const auto& next) { return next.Key() == current.target.Key(); });
+                           })) {
+                    // Renewal: identical assignments only extend the deadline. No program is rebuilt,
+                    // no counter resets and a pending or active pulse is left alone.
+                    g_overlay->deadline = now + std::chrono::milliseconds(request.leaseMs);
+                } else {
+                    auto overlay = std::make_shared<Overlay>();
+                    overlay->leaseId = request.leaseId;
+                    overlay->epoch = ++g_overlayEpoch;
+                    overlay->deadline = now + std::chrono::milliseconds(request.leaseMs);
+                    for (const auto& assignment : request.assignments)
+                        overlay->assignments.push_back({assignment, 0, {}, "pending", 0});
+                    if (g_overlay) {
+                        g_overlay->lastLeaseId = g_overlay->leaseId;
+                        g_overlay->released = true;
+                        g_overlay->restState = "cancelled";
+                        WithdrawOverlay("cancelled");
+                    }
+                    g_overlay = overlay;
+                    g_overlayReason.clear();
+                    g_overlayArmed.store(true);
+                    if (g_highlightArmed.load() && g_highlight->insideOverlay)
+                        FinishHighlight("cancelled", "The Program ID overlay was replaced");
+                }
+            }
+        }
+        WriteStatus(id, "program-id-overlay", error.empty() ? "" : "program_id_conflict", error, 0, nullptr, nullptr, nullptr, 0,
+                    request.leaseId);
+        return;
+    }
+    if (request.action == "highlight" || request.action == "program-id-flash") {
+        if (!g_drawsIntercepted || gles_agent::HookProfileName() != "full") {
+            WriteStatus(id, request.action, "highlight_unavailable", "Temporary highlights require full draw interception");
+            return;
+        }
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            const auto now = LiveClock::now();
+            ExpireHighlight(now);
+            ExpireOverlay(now);
+            if (g_highlightArmed.load()) error = "Another highlight is pending or active";
+            else if (request.flash && ((!request.leaseId.empty() && !g_overlayArmed.load()) ||
+                         (g_overlayArmed.load() && g_overlay->leaseId != request.leaseId)))
+                error = "Flashing an assigned program requires its active Program ID lease";
+            else {
+                g_highlight = std::make_shared<Highlight>();
+                g_highlight->id = id;
+                g_highlight->target = request.programTarget;
+                g_highlight->flashes = request.flash;
+                g_highlight->mode = request.flash ? "flash" : "continuous";
+                g_highlight->insideOverlay = request.flash && g_overlayArmed.load();
+                if (request.flash) {
+                    // A flash alternates with one solid orange highlight, distinct from the default
+                    // Locate color and from every palette slot.
+                    g_highlight->target.view = "solid";
+                    g_highlight->target.color = rules::kFlashColor;
+                }
+                g_highlight->armingDeadline = now + std::chrono::milliseconds(rules::kHighlightArmingMs);
+                g_highlightArmed.store(true);
+            }
+        }
+        const bool busy = error == "Another highlight is pending or active";
+        const bool conflict = !error.empty() && !busy;
+        WriteStatus(id, request.action, busy ? "highlight_busy" : conflict ? "program_id_conflict" : "", error, 0, nullptr, nullptr,
+                    nullptr, 0, request.leaseId);
+        return;
+    }
     if (request.action == "apply" || request.action == "clear") {
         if (!g_drawsIntercepted && std::any_of(request.rules.begin(), request.rules.end(), [](const auto& rule) {
             return rule.enabled && rule.drawFbo.has_value();
@@ -3283,7 +4377,18 @@ void Poll() {
             WriteStatus(id, "apply", "draw_scope_unavailable", "Framebuffer-scoped rules require the full hook profile or --draw-counts");
             return;
         }
-        ApplyRequest(request);
+        const auto error = ApplyRequest(request);
+        if (!error.empty()) {
+            WriteStatus(id, request.action, "rule_conflict", error);
+            return;
+        }
+        if (request.expectedGeneration) {
+            // Conditional callers get the committed generation immediately and
+            // can poll draw evidence separately; an overwritten reply must not
+            // accidentally acknowledge a later generation.
+            WriteStatus(id, request.action, "", "");
+            return;
+        }
         // The answer waits for the frames that follow: the next binds build (or withdraw) the
         // replacements, and the status should already show them.
         g_pendingStatus = {id, request.action, std::chrono::steady_clock::now() + std::chrono::milliseconds(request.clear ? 600 : 2500)};
@@ -3296,6 +4401,14 @@ void Shutdown() {
     if (!g_installed) return;
     {
         std::lock_guard<std::mutex> guard(g_mutex);
+        FinishHighlight("cancelled", "Session stopped");
+        if (g_overlay) {
+            g_overlay->released = true;
+            g_overlay->restState = "cancelled";
+            WithdrawOverlay("cancelled");
+            g_overlayReason = "Session stopped";
+        }
+        g_ownedRuleGeneration.reset();
         g_rules.clear();
         g_active.store(false);
         g_drawScoped.store(false);

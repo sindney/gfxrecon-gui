@@ -166,6 +166,7 @@ void Workspace::SetReplayMode(ReplayMode mode) {
     if (replayMode_ != mode) { replayMode_ = mode;InvalidateDrawResources(); perfCapabilities_ = Json(); ++selectionGeneration_; }
 }
 void Workspace::Shutdown() {
+    ShutdownGlesInspection();
     cancel_ = true;
     if (job_.valid()) { try { auto pending = job_.get(); pending.liveSession.reset(); } catch (...) {} }
     liveCapture_.reset();
@@ -443,6 +444,7 @@ void Workspace::Poll() {
         }
         if (result.liveSession) { liveCapture_ = std::move(result.liveSession); }
         if (result.glesSession) { glesSession_ = std::move(result.glesSession); glesHistoryConsumed_ = false; glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveImage_.clear(); glesLiveRecord_.clear(); glesLiveSelection_.clear(); }
+        if (result.glesSession && result.glesSession->liveDiagnostics) openLaunchedLiveSession_ = true;
         if (result.glesSessionEnded) { glesSession_.reset(); glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveSelection_.clear(); }
         if (!result.glesLiveStatus.is_null()) {
             glesLiveStatus_ = std::move(result.glesLiveStatus);
@@ -604,6 +606,12 @@ void Workspace::Open(const std::string& path) {
         captureLaunchPending_=captureResumeLaunch_=false;
         pendingOpen_ = path; deferredJob_.reset(); cancel_ = true; pendingFrame_ = 0; thumbnailQueue_.clear(); return;
     }
+    if (Busy() && !(autoReplayRunning_ || CaptureSetupJob(jobName_))) {
+        status_ = "Wait for or cancel the current job before opening another document.";
+        return;
+    }
+    RequestDetachLiveInspection();
+    if (inspection_) { pendingOpen_ = path; return; }
     auto file = std::filesystem::absolute(std::filesystem::u8path(path));
     auto tools = tools_;
     const bool deferReplay = CaptureSessionActive();
@@ -851,12 +859,22 @@ void Workspace::ResetShader(){
     },JobKind::Dump,frame);
 }
 void Workspace::Draw() {
-    Poll(); PollLiveCapture(); DrawEvents(); DrawPipeline(); DrawShader(); DrawResources(); DrawMesh(); DrawFrames(); DrawReplayDeviceDialog();
+    Poll(); PollLiveCapture(); PollGlesInspection(); DrawOpenGlesInspection();
+    DrawEvents();
+    if (inspection_) {
+        for (const char* dock : {"Pipeline", "Resources", "Mesh"}) {
+            if (ImGui::Begin(dock)) ImGui::TextDisabled("Available in offline inspection.");
+            ImGui::End();
+        }
+    } else {
+        DrawPipeline(); DrawResources(); DrawMesh(); DrawFrames();
+    }
+    DrawShader(); DrawReplayDeviceDialog();
     DrawCapture();
     DrawImages();
     DrawReplayUnlock();
     DrawPerformance();
-    ScheduleFrameReplay();
+    if (!inspection_) ScheduleFrameReplay();
 }
 void Workspace::DrawReplayUnlock(){
     if(openReplayUnlock_){ImGui::OpenPopup("Unlock Android device");openReplayUnlock_=false;}
@@ -1298,6 +1316,7 @@ void Workspace::ApplyCandidate() {
     }, JobKind::Replay, frame);
 }
 void Workspace::DrawShader() {
+    if (inspection_) { DrawGlesLiveShaders(); return; }
     const bool gles=capture_&&capture_->IsGlTrace();const bool glesCurrent=gles&&PrepareGlesShaderDocument();
     const bool androidGles=capture_&&capture_->IsGles();
     auto glesDocument=glesShaderDocuments_.find(glesShaderDocumentKey_);

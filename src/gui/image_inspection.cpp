@@ -1,4 +1,5 @@
 #include "gui/workspace.h"
+#include "gui/icons.h"
 #include "gui/inspection_widgets.h"
 #include "analysis/image_details.h"
 #include "analysis/image_subresources.h"
@@ -112,8 +113,27 @@ void Workspace::ResetImageDocuments(){
     resourceImage_.Release();selectedDrawImage_.clear();
 }
 void Workspace::DrawImages(){
-    if(focusImage_){ImGui::SetNextWindowFocus();focusImage_=false;}
-    if(!ImGui::Begin("Image")){ImGui::End();return;}
+    // A focus request is kept until the window is really shown. When the window is docked behind
+    // another tab, Begin() returns early and the request would be lost, leaving a live session on a
+    // tab that never shows the device stream. FocusWindow() does not select a docked tab in this
+    // ImGui version, so the dock node's selected tab is set directly.
+    if(!ImGui::Begin("Image")){
+        if(focusImage_){
+            if(auto* node=ImGui::GetWindowDockNode();node&&node->TabBar){
+                node->TabBar->SelectedTabId=node->TabBar->NextSelectedTabId=ImGui::GetCurrentWindow()->TabId;
+                focusImage_=false;
+            }
+        }
+        ImGui::End();return;
+    }
+    if(focusImage_){
+        // Focus alone does not select a docked tab in this ImGui version, so the tab is selected
+        // explicitly as well, whether or not the window is the visible one this frame.
+        if(auto* node=ImGui::GetWindowDockNode();node&&node->TabBar)
+            node->TabBar->SelectedTabId=node->TabBar->NextSelectedTabId=ImGui::GetCurrentWindow()->TabId;
+        ImGui::SetNextWindowFocus();focusImage_=false;
+    }
+    if (inspection_) { DrawGlesLiveImage(); ImGui::End(); return; }
     // Resource loads allocate GL textures and must run on the GUI context,
     // including cached mode switches requested by automation.
     if(!Busy()&&!pendingDraw_)RestoreImageSelection();
@@ -227,8 +247,11 @@ void Workspace::DrawImages(){
             if(initial)OpenResource(*initial,0,false);
         }
         const float available=ImGui::GetContentRegionAvail().x;
-        const float sidebar=std::clamp(available*.23f,170.0f,280.0f);
-        ImGui::BeginChild("image-document",ImVec2(std::max(120.0f,available-sidebar-8),0),ImGuiChildFlags_None,ImGuiWindowFlags_HorizontalScrollbar);
+        // The side panel width is the user's choice, dragged at the splitter; 0 means the default.
+        // The same splitter the live Image panel uses, so both modes behave alike.
+        const float grip=icons::SplitterWidth();
+        const float sidebar=std::clamp(imageSidebarWidth_>0?imageSidebarWidth_:std::clamp(available*.23f,170.0f,280.0f),170.0f,std::max(170.0f,available-170.0f-grip));
+        ImGui::BeginChild("image-document",ImVec2(std::max(120.0f,available-sidebar-grip),0),ImGuiChildFlags_None,ImGuiWindowFlags_HorizontalScrollbar);
         if(ImGui::BeginTabBar("image-documents",ImGuiTabBarFlags_FittingPolicyScroll|ImGuiTabBarFlags_AutoSelectNewTabs)){
             const bool glDraw=capture_&&capture_->IsGlTrace()&&displayedDraw_>=0;
             const char* presentation=glDraw
@@ -260,7 +283,9 @@ void Workspace::DrawImages(){
             if(comparisonMode_==1)differenceImage_.Draw({}, {}, drawVisualizationToolbar);
             else{ImGui::Columns(2,"comparison",true);ImGui::PushID("baseline");image_.Draw({}, {}, drawVisualizationToolbar);ImGui::PopID();ImGui::NextColumn();ImGui::PushID("modified");modifiedImage_.Draw({}, {}, drawVisualizationToolbar);ImGui::PopID();ImGui::Columns(1);}
         }else image_.Draw({}, {}, drawVisualizationToolbar);
-        ImGui::EndChild();ImGui::SameLine(0,8);
+        ImGui::EndChild();ImGui::SameLine();
+        imageSidebarWidth_=icons::Splitter("##image-sidebar-splitter",ImGui::GetContentRegionAvail().y,sidebar,170.0f,std::max(170.0f,available-170.0f-grip));
+        ImGui::SameLine();
         ImGui::BeginChild("image-bindings",ImVec2(0,0));
         const int sidebarSelection=imageSidebar_;
         if(ImGui::BeginTabBar("image-binding-tabs")){

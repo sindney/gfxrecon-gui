@@ -116,6 +116,47 @@ inline bool TextureDigest(const std::string& value) {
     return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
+// A temporary Program ID assignment: one exact identity and one existing palette slot. It never
+// becomes a persistent rule and never changes the rule generation.
+struct PaletteAssignment {
+    std::string identity;
+    uint64_t identityContext = 0, identityProgram = 0;
+    std::string identityDigest;
+    size_t colorSlot = 0; // one-based index in kProgramIdPalette
+    // Optional render-side scope: only draws whose currently bound draw framebuffer equals this
+    // name are colored. Framebuffer names are context-local, so the agent verifies the binding
+    // against the assignment's own identity context on every draw instead of trusting the request.
+    // Absent: every draw of the identity is colored, which is the behavior an agent without
+    // scoped palettes implements.
+    std::optional<uint32_t> drawFbo;
+
+    // Identity, slot and scope together; a renewal that repeats an existing assignment compares
+    // equal, and a changed scope is a different assignment rather than a renewal.
+    auto Key() const { return std::tie(identityContext, identityProgram, identityDigest, colorSlot, drawFbo); }
+};
+
+// The agent's own lease ceiling. A host asking for more is clamped, never refused.
+inline constexpr uint64_t kMaxProgramIdLeaseMs = 300000;
+inline constexpr uint64_t kDefaultProgramIdLeaseMs = 30000;
+// `lease_id` is a local ownership token: the agent keeps it in memory and never publishes it.
+inline constexpr size_t kMaxLeaseIdBytes = 96;
+
+// A bounded flash alternates the normal view with one solid orange highlight. Two phases per cycle
+// and 500 ms per phase cap the rate at one cycle per second, well inside the two-cycle limit.
+inline constexpr uint32_t kFlashColor = 0xff8000;
+inline constexpr uint64_t kFlashPhaseMs = 500;
+inline constexpr uint64_t kFlashCyclesPerSecond = 2;
+// Bounded arming and pulse windows, on the agent's own monotonic clock.
+inline constexpr uint64_t kHighlightArmingMs = 5000;
+inline constexpr uint64_t kHighlightPulseMs = 3000;
+
+inline bool SafeLeaseId(const std::string& value) {
+    if (value.empty() || value.size() > kMaxLeaseIdBytes) return false;
+    for (unsigned char c : value)
+        if (!std::isalnum(c) && c != '-' && c != '_') return false;
+    return true;
+}
+
 struct Request {
     bool valid = false;
     std::string error;        // explicit rejection reason
@@ -133,7 +174,18 @@ struct Request {
     unsigned inventoryFrames = 0, inventoryLimit = 0;
     std::string inventoryCursor;
     std::vector<Rule> rules;
+    std::optional<uint64_t> expectedGeneration;
+    std::string ruleEdit;
     bool clear = false;       // apply with an empty or fully disabled rule set
+    // program-id-overlay: the whole temporary assignment set, replaced or renewed as one unit.
+    std::vector<PaletteAssignment> assignments;
+    std::string leaseId;
+    uint64_t leaseMs = 0;
+    // Optional guard against a delayed heartbeat recreating a lapsed overlay: when present, the
+    // request only succeeds while an overlay with exactly this epoch is still active.
+    std::optional<uint64_t> expectedLeaseEpoch;
+    // program-id-flash: a bounded alternating pulse for one exact identity.
+    bool flash = false;
 };
 
 // --- Minimal JSON reading, matching the agent's own field reader ---------------------------------------------
@@ -337,6 +389,34 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             request.error = "request_id has an unsupported character";
             return request;
         }
+    if (ValueAt(text, "expected_generation") != std::string::npos) {
+        std::string digits;
+        uint64_t generation = 0;
+        bool quoted = false;
+        if ((request.action != "apply" && request.action != "clear") ||
+            !Field(text, "expected_generation", digits, &quoted) || quoted || digits.empty()) {
+            request.errorCode = "invalid_request";
+            request.error = "expected_generation requires an unsigned integer on apply or clear";
+            return request;
+        }
+        const auto end = digits.data() + digits.size();
+        const auto parsed = std::from_chars(digits.data(), end, generation);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            request.errorCode = "invalid_request";
+            request.error = "Invalid expected_generation";
+            return request;
+        }
+        request.expectedGeneration = generation;
+    }
+    if (ValueAt(text, "rule_edit") != std::string::npos) {
+        bool quoted = false;
+        if (request.action != "apply" || !request.expectedGeneration || !Field(text, "rule_edit", request.ruleEdit, &quoted) ||
+            !quoted || (request.ruleEdit != "prepend" && request.ruleEdit != "revert")) {
+            request.errorCode = "invalid_request";
+            request.error = "rule_edit requires apply with an expected generation and prepend or revert";
+            return request;
+        }
+    }
     if (request.action == "clear") { request.clear = true; request.valid = true; return request; }
     if (request.action == "texture-list" || request.action == "texture-clear") {
         if (ValueAt(text, "texture_override_id") != std::string::npos) {
@@ -401,6 +481,150 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
         request.valid = true;
         return request;
     }
+    if (request.action == "program-id-overlay") {
+        // A temporary, leased palette. An absent or empty assignment set releases the overlay.
+        request.errorCode = "program_id_invalid";
+        bool quoted = false;
+        if (CarriesShaderSource(text) || !Field(text, "lease_id", request.leaseId, &quoted) || !quoted ||
+            !SafeLeaseId(request.leaseId)) {
+            request.error = "program-id-overlay requires a lease_id of letters, digits, '-' or '_' and carries no shader source";
+            return request;
+        }
+        if (ValueAt(text, "lease_ms") != std::string::npos) {
+            std::string digits;
+            uint64_t lease = 0;
+            if (!Field(text, "lease_ms", digits, &quoted) || quoted || digits.empty()) {
+                request.error = "lease_ms must be an unsigned integer";
+                return request;
+            }
+            const auto end = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, lease);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                request.error = "lease_ms must be an unsigned integer";
+                return request;
+            }
+            request.leaseMs = std::min(lease, kMaxProgramIdLeaseMs); // clamped, never refused
+        } else request.leaseMs = kDefaultProgramIdLeaseMs;
+        if (ValueAt(text, "expected_lease_epoch") != std::string::npos) {
+            std::string digits;
+            uint64_t epoch = 0;
+            if (!Field(text, "expected_lease_epoch", digits, &quoted) || quoted || digits.empty()) {
+                request.error = "expected_lease_epoch must be an unsigned integer";
+                return request;
+            }
+            const auto end = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, epoch);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                request.error = "expected_lease_epoch must be an unsigned integer";
+                return request;
+            }
+            request.expectedLeaseEpoch = epoch;
+        }
+        std::string array;
+        if (ValueAt(text, "assignments") == std::string::npos) { request.valid = true; return request; }
+        std::vector<std::string> items;
+        if (!Container(text, "assignments", array) || array.front() != '[' || !Elements(array, items)) {
+            request.error = "assignments must be a well-formed array of objects";
+            return request;
+        }
+        if (items.size() > kProgramIdColors) {
+            request.error = "a temporary palette is limited to " + std::to_string(kProgramIdColors) + " assignments";
+            return request;
+        }
+        for (const auto& item : items) {
+            PaletteAssignment assignment;
+            std::string slot;
+            bool slotQuoted = false;
+            const auto hasSlot = Field(item, "color_slot", slot, &slotQuoted);
+            const auto parsedSlot = !slotQuoted && !slot.empty() && slot.size() <= 2 &&
+                slot.find_first_not_of("0123456789") == std::string::npos ? size_t(std::strtoul(slot.c_str(), nullptr, 10)) : 0;
+            if (!Field(item, "identity", assignment.identity, &quoted) || !quoted ||
+                !ParseIdentity(assignment.identity, assignment.identityContext, assignment.identityProgram,
+                               assignment.identityDigest) ||
+                !assignment.identityContext || assignment.identityDigest == "0000000000000000" ||
+                !hasSlot || parsedSlot == 0 || parsedSlot > kProgramIdColors) {
+                request.error = "each assignment needs a full context:program:digest identity and color_slot in [1, " +
+                    std::to_string(kProgramIdColors) + "]";
+                return request;
+            }
+            assignment.colorSlot = parsedSlot;
+            // An optional render-side scope. It is verified against the bound draw framebuffer on
+            // every draw, so an unverified or stale name can never color a pass it does not match.
+            if (ValueAt(item, "draw_fbo") != std::string::npos) {
+                std::string digits;
+                uint32_t framebuffer = 0;
+                bool fboQuoted = false;
+                if (!Field(item, "draw_fbo", digits, &fboQuoted) || fboQuoted || digits.empty()) {
+                    request.error = "Invalid assignment draw_fbo";
+                    return request;
+                }
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, framebuffer);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    request.error = "Invalid assignment draw_fbo";
+                    return request;
+                }
+                assignment.drawFbo = framebuffer;
+            }
+            if (std::any_of(request.assignments.begin(), request.assignments.end(), [&](const auto& previous) {
+                return previous.colorSlot == assignment.colorSlot ||
+                       (previous.identityContext == assignment.identityContext &&
+                        previous.identityProgram == assignment.identityProgram &&
+                        previous.identityDigest == assignment.identityDigest);
+            })) {
+                request.error = "each assignment needs a unique identity and a unique color_slot";
+                return request;
+            }
+            request.assignments.push_back(std::move(assignment));
+        }
+        request.errorCode.clear();
+        request.valid = true;
+        return request;
+    }
+    if (request.action == "program-id-flash") {
+        // One bounded alternating pulse for an exact identity. The existing `highlight` action keeps
+        // its continuous behavior; this action never carries shader source either.
+        auto& target = request.programTarget;
+        bool quotedIdentity = false;
+        if (!Field(text, "identity", target.identity, &quotedIdentity) || !quotedIdentity || CarriesShaderSource(text) ||
+            !ParseIdentity(target.identity, target.identityContext, target.identityProgram, target.identityDigest) ||
+            !target.identityContext || target.identityDigest == "0000000000000000") {
+            request.errorCode = "invalid_request";
+            request.error = "program-id-flash requires a full identity with a resolved fragment digest";
+            return request;
+        }
+        target.enabled = true;
+        target.hasIdentity = true;
+        request.flash = true;
+        if (ValueAt(text, "draw_fbo") != std::string::npos) {
+            std::string digits;
+            uint32_t framebuffer = 0;
+            bool quoted = false;
+            if (!Field(text, "draw_fbo", digits, &quoted) || quoted || digits.empty()) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid flash framebuffer";
+                return request;
+            }
+            const auto end = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, framebuffer);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid flash framebuffer";
+                return request;
+            }
+            target.drawFbo = framebuffer;
+        }
+        if (ValueAt(text, "lease_id") != std::string::npos) {
+            bool quoted = false;
+            if (!Field(text, "lease_id", request.leaseId, &quoted) || !quoted || !SafeLeaseId(request.leaseId)) {
+                request.errorCode = "invalid_request";
+                request.error = "Invalid flash lease_id";
+                return request;
+            }
+        }
+        request.valid = true;
+        return request;
+    }
     if (request.action == "list") {
         const auto flag = [&](const char* key, bool& target) {
             if (ValueAt(text, key) == std::string::npos) return true;
@@ -431,14 +655,37 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
             return request;
         }
     }
-    if (request.action == "density" || request.action == "inspect") {
+    if (request.action == "density" || request.action == "inspect" || request.action == "highlight") {
         auto& target = request.programTarget;
-        if (!Field(text, "identity", target.identity) || CarriesShaderSource(text) ||
+        bool quotedIdentity = false;
+        if (!Field(text, "identity", target.identity, &quotedIdentity) || !quotedIdentity || CarriesShaderSource(text) ||
             !ParseIdentity(target.identity, target.identityContext, target.identityProgram, target.identityDigest) ||
             !target.identityContext || target.identityDigest == "0000000000000000") {
             request.errorCode = "invalid_request";
             request.error = "live-" + request.action + " requires a full identity with a resolved fragment digest";
             return request;
+        }
+        if (request.action == "highlight") {
+            target.enabled = true;
+            target.hasIdentity = true;
+            if (ValueAt(text, "draw_fbo") != std::string::npos) {
+                std::string digits;
+                uint32_t framebuffer = 0;
+                bool quoted = false;
+                if (!Field(text, "draw_fbo", digits, &quoted) || quoted || digits.empty()) {
+                    request.errorCode = "invalid_request";
+                    request.error = "Invalid highlight framebuffer";
+                    return request;
+                }
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, framebuffer);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    request.errorCode = "invalid_request";
+                    request.error = "Invalid highlight framebuffer";
+                    return request;
+                }
+                target.drawFbo = framebuffer;
+            }
         }
         if (request.action == "inspect") {
             bool quoted = false;
@@ -663,6 +910,14 @@ inline Request Parse(const std::string& text, const std::string& controlSchema, 
         }
         anyEnabled = anyEnabled || rule.enabled;
         request.rules.push_back(rule);
+    }
+    if ((request.ruleEdit == "prepend" && (request.rules.size() != 1 || !request.rules.front().enabled ||
+             !request.rules.front().hasIdentity || !request.rules.front().identityContext ||
+             request.rules.front().identityDigest == "0000000000000000" || request.rules.front().all || !request.rules.front().match.empty())) ||
+        (request.ruleEdit == "revert" && !request.rules.empty())) {
+        request.errorCode = "invalid_rules";
+        request.error = "prepend requires one enabled exact-identity rule and revert requires no rules";
+        return request;
     }
     request.clear = !anyEnabled;
     request.valid = true;

@@ -56,6 +56,38 @@ void ImageViewer::AbsoluteDifference(const ImageViewer& baseline, const ImageVie
     name_ = "Absolute RGB difference";
     Upload();
 }
+void ImageViewer::SetLiveImage(Image image) {
+    ClearOverlay();
+    const bool newStorage = !texture_ || width_ != static_cast<int>(image.width) || height_ != static_cast<int>(image.height);
+    width_ = static_cast<int>(image.width);
+    height_ = static_cast<int>(image.height);
+    rgba_ = std::move(image.rgba);
+    sourceEncoding_ = ImageSourceEncoding::Srgb;
+    sourceFormat_.clear();
+    scalar_ = false;
+    depthValues_.clear();
+    if (!texture_) glGenTextures(1, &texture_);
+    glBindTexture(GL_TEXTURE_2D, texture_);
+    if (newStorage) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_.data());
+    } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, rgba_.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+void ImageViewer::DrawLivePreview(ImVec2 available, ImVec2* outMin, ImVec2* outSize) const {
+    if (outMin) *outMin = ImVec2(0, 0);
+    if (outSize) *outSize = ImVec2(0, 0);
+    if (!texture_ || available.x <= 0 || available.y <= 0 || width_ <= 0 || height_ <= 0) return;
+    const float scale = std::min(available.x / width_, available.y / height_);
+    const ImVec2 size(width_ * scale, height_ * scale);
+    const auto p = ImGui::GetCursorScreenPos();
+    const ImVec2 origin(p.x + (available.x - size.x) * .5f, p.y);
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::Image(static_cast<ImTextureID>(texture_), size);
+    if (outMin) *outMin = origin;
+    if (outSize) *outSize = size;
+}
 void ImageViewer::Release() {
     ClearOverlay();
     RetireTexture(texture_);
@@ -153,6 +185,18 @@ bool ImageViewer::DrawPreview(const char* id,ImVec2 size,bool selected)const{
     if(texture_){const float scale=std::min((size.x-8)/width_,(size.y-8)/height_);const ImVec2 start(min.x+(size.x-width_*scale)*.5f,min.y+(size.y-height_*scale)*.5f);
         ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(texture_),start,ImVec2(start.x+width_*scale,start.y+height_*scale));}
     return clicked;
+}
+bool ImageViewer::DrawPreviewSlot(const char* id,ImVec2 size,bool selected)const{
+    // Identical drawing to DrawPreview; only the empty case differs, where the button is drawn
+    // invisible so the row keeps its height until the image arrives.
+    if(!texture_){
+        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(0,0,0,0));ImGui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(0,0,0,0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(0,0,0,0));ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(0,0,0,0));
+        const bool clicked=ImGui::Button(id,size);
+        ImGui::PopStyleColor(4);
+        return clicked;
+    }
+    return DrawPreview(id,size,selected);
 }
 void ImageViewer::LoadBmp(const std::filesystem::path& path,const std::string& aspect,const std::string& format) {
     ClearOverlay();

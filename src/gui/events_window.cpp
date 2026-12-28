@@ -1,4 +1,5 @@
 #include "gui/workspace.h"
+#include "gui/icons.h"
 #include <algorithm>
 
 namespace gfx {
@@ -41,6 +42,7 @@ std::string Scope(const Execution& execution, const Event& event, bool gles) {
 }
 }
 void Workspace::DrawEvents() {
+    if (inspection_) { DrawGlesLiveEvents(); return; }
     ImGui::Begin("Events");
     const float buttonSize = ImGui::GetFrameHeight();
     ImGui::SetNextItemWidth(-buttonSize * 3 - ImGui::GetStyle().ItemSpacing.x * 3);
@@ -51,25 +53,14 @@ void Workspace::DrawEvents() {
     if (ImGui::ArrowButton("Filters", ImGuiDir_Down)) ImGui::OpenPopup("event-filters");
     ImGui::SetItemTooltip("Event filters");
     ImGui::SameLine();
-    if (ImGui::Button("##event-perf", ImVec2(buttonSize, buttonSize))) OpenPerformance();
-    // Draw the icons so they also work with fonts without emoji glyphs.
-    const auto rect = ImGui::GetItemRectMin();
-    const float radius = buttonSize * 0.23f;
-    const ImVec2 clock(rect.x + buttonSize * 0.5f, rect.y + buttonSize * 0.5f);
-    const auto color = ImGui::GetColorU32(ImGuiCol_Text);
-    auto* draw = ImGui::GetWindowDrawList();
-    draw->AddCircle(clock, radius, color, 16, 1.2f);
-    draw->AddLine(clock, ImVec2(clock.x, clock.y - radius * 0.6f), color, 1.2f);
-    draw->AddLine(clock, ImVec2(clock.x + radius * 0.55f, clock.y + radius * 0.2f), color, 1.2f);
+    ImVec2 iconMin;
+    // Drawn icons, so they also work with fonts without emoji glyphs.
+    if (icons::Button("##event-perf", buttonSize, &iconMin)) OpenPerformance();
+    icons::Clock(iconMin, buttonSize);
     ImGui::SetItemTooltip("GPU performance: frame timestamps, optional counters and plots");
     ImGui::SameLine();
-    if (ImGui::Button("##event-replay-device", ImVec2(buttonSize, buttonSize))) RequestReplayDevice();
-    const auto phone = ImGui::GetItemRectMin();
-    const ImVec2 a(phone.x + buttonSize * .28f, phone.y + buttonSize * .13f),
-                 b(phone.x + buttonSize * .72f, phone.y + buttonSize * .87f);
-    draw->AddRect(a, b, color, 2, 0, 1.5f);
-    draw->AddLine(ImVec2(a.x + 2, b.y - buttonSize * .15f), ImVec2(b.x - 2, b.y - buttonSize * .15f), color);
-    draw->AddCircleFilled(ImVec2(phone.x + buttonSize * .5f, b.y - buttonSize * .075f), 1, color);
+    if (icons::Button("##event-replay-device", buttonSize, &iconMin)) RequestReplayDevice();
+    icons::Phone(iconMin, buttonSize);
     ImGui::SetItemTooltip("Replay device: %s\nClick to select a replay device.", ReplayDeviceLabel().c_str());
     if (ImGui::BeginPopup("event-filters")) {
         filterDirty_ |= ImGui::Checkbox("Draw / dispatch only", &onlyDraws_);

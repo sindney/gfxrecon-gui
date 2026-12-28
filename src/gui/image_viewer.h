@@ -10,8 +10,13 @@
 #include "analysis/image_display.h"
 
 namespace gfx {
+struct Image;
 class ImageViewer {
 public:
+    void SetLiveImage(Image image);
+    // Draws the live frame fitted into `available`. `outMin`/`outSize` receive the drawn image
+    // rectangle, so a caller can map the mouse back to a source pixel.
+    void DrawLivePreview(ImVec2 available, ImVec2* outMin = nullptr, ImVec2* outSize = nullptr) const;
     void LoadBmp(const std::filesystem::path& path,const std::string& aspect = {},const std::string& format = {});
     void LoadPng(const std::filesystem::path& path,const std::string& format = {},
                  const std::string& aspect = {}, const std::string& readbackFormat = {});
@@ -29,6 +34,10 @@ public:
     void LoadThumbnailBmp(const std::filesystem::path& path,const std::string& aspect = {},const std::string& format = {});
     void LoadThumbnailPng(const std::filesystem::path& path, const std::string& aspect, const std::string& format);
     bool DrawPreview(const char* id, ImVec2 size, bool selected) const;
+    // Same widget as DrawPreview, but the box keeps its full size when no image has arrived, so a
+    // list of rows does not jump as thumbnails load.
+    bool DrawPreviewSlot(const char* id, ImVec2 size, bool selected) const;
+    unsigned TextureId() const { return texture_; }
     std::array<unsigned char, 4> Pixel(int x, int y) const;
     int Width() const { return width_; }
     int Height() const { return height_; }

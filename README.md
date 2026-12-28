@@ -115,6 +115,57 @@ Use `doctor gles` to check CLI tools and `capture android-gles start`,
 [build instructions](docs/BUILD.md#android-gles-capture-agent-optional-capability-gated),
 and [architecture](docs/OPENGL_ARCHITECTURE.md).
 
+### Live Inspection
+
+Use **File > Live injection…** to launch an Android GLES app with diagnostics
+or attach to a running session by selecting its job directory or
+`device-journal.json`. You can also attach at startup with
+`--open-live-session <job-directory-or-journal>`. The Inspector uses the device
+serial in the journal. Detach with the phone button in **Events** or the
+command palette. Detaching does not stop a borrowed app. Use **Shader > Revert**
+before detaching to restore a manual edit. GUI-started sessions retain their
+separate **Capture** and **End session** controls.
+
+**Events** shows a paged snapshot of programs observed drawing, not individual
+draw calls. **Auto Solid** starts enabled: selecting a program with retained
+sources colors its draws in Solid mode and restores the previous automatic edit.
+The table waits for the remote inspection and rule update before accepting
+another selection. Turn Auto Solid off to browse without changing the game image.
+Right-click a row and choose **Rename…** to show a session-local name in the
+**Draws** column. The original count remains in the tooltip and is still used
+for sorting. Save an empty name to restore the count. On agents with replacement
+evidence, **Observed** means the exact program drew with a replacement under
+the current rule generation; **Pending** is not evidence of such a draw.
+
+**Shader** shows retained GLSL and supports one Inspector-owned built-in or
+custom stage edit at a time. Apply and Revert use generation checks so they
+cannot overwrite another client's changes. **Locate** flashes matching draws
+for three seconds from the first highlighted draw on updated agents; older
+agents with Locate support show a continuous highlight. The optional sampled
+framebuffer narrows the pass, not the object.
+
+On updated agents, choose the observed **base-pass framebuffer** in Events
+before starting **Program ID**. The list shows depth-tested, depth-writing
+color draws as a clue; the framebuffer number alone does not identify the
+base pass. The palette colors up to 32 recent programs in the selected
+framebuffer and context only, without recoloring their other passes. Starting
+Program ID turns off Auto Solid and reverts its edit first. Stop Program ID to
+remove the palette immediately, or detach and let the 15-second lease expire.
+The palette itself does not change persistent shader rules or texture overrides.
+The game’s post-processing can change how a palette color appears on screen.
+
+**Image** embeds the video-only live device display from the bundled scrcpy
+adapter. No external window, separate scrcpy install, or periodic screenshot
+is used. **Inputs**
+shows original bindings sampled on a matching draw and automatically loads
+thumbnails for visible supported rows, one at a time. A changed binding does
+not reuse the old thumbnail. The sampler name and thumbnail stay visible;
+hover the row for binding metadata and readback status. Failed readbacks back
+off and retry automatically. Device samples and bindings are not synchronized, and
+neither is an offline replay result. Use **Capture > Live shader diagnostics >
+Save screenshot** for an Inspector-started session, or CLI `live-screenshot`
+for a borrowed session, to save a display sample and rule receipt.
+
 ## TODO
 
 - [ ] Complete [standalone state reconstruction](openspec/changes/android-gles-portable-state/proposal.md)

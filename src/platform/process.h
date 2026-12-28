@@ -31,6 +31,12 @@ struct ProcessRequest {
     std::function<void(std::string_view)> onOutputLine;
     // Stop a worker if any staged artifact crosses its byte budget.
     std::map<std::filesystem::path, uintmax_t> stagedFileLimits;
+    // For an owned binary stream: stdout is not retained and stderr is not merged into it.
+    // The callback runs during pipe draining; it must not throw or block.
+    std::function<void(std::string_view)> onStdoutBytes;
+    // A streaming helper can watch stdin for EOF and clean up its own resources before kill.
+    // When enabled, stdinFile must be empty. Cancellation first closes the owned writer.
+    std::chrono::milliseconds stdinCloseGrace{0};
 };
 struct ProcessResult {
     int exitCode = -1;

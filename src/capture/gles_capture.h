@@ -4,6 +4,7 @@
 // of the Vulkan/GFXReconstruct analysis model.
 #include "analysis/capture.h"
 #include "core/gles_capability.h"
+#include "core/image_io.h"
 #include "platform/adb.h"
 #include <functional>
 #include <optional>
@@ -101,8 +102,21 @@ struct GlesLiveRule {
 };
 struct GlesLiveDiagnosticsOptions {
     std::filesystem::path session;   // job directory or device-journal.json
+    std::filesystem::path inspectionArtifacts; // empty: save under session/live (CLI)
     std::string requestId;           // optional; generated when empty
+    std::string expectedJobId, expectedPid; // pin an attached session across requests
     std::vector<GlesLiveRule> rules; // apply only
+    std::optional<uint64_t> expectedGeneration;
+    std::string ruleEdit; // optional "prepend" or "revert" for a single generation-owned GUI edit
+    std::optional<uint32_t> highlightFbo;
+    std::string overlayLeaseId;
+    unsigned overlayLeaseMs = 0;
+    std::optional<uint64_t> expectedOverlayEpoch;
+    std::vector<std::pair<std::string, unsigned>> overlayAssignments;
+    // Program ID only: a verified render-side scope per assignment, parallel to overlayAssignments.
+    // An absent entry colors every draw of that identity. Sending any scope requires the session's
+    // agent to advertise live_program_id_scope_protocol; an older agent is never sent one.
+    std::vector<std::optional<uint32_t>> overlayAssignmentFbos;
     std::string label;               // screenshot only
     std::string identity;            // density and program inspection
     std::string textureSampler;      // program inspection preview
@@ -112,6 +126,7 @@ struct GlesLiveDiagnosticsOptions {
     unsigned textureObject = 0;
     std::optional<unsigned> textureMip;
     bool textureFullSize = false;
+    bool thumbnailOnly = false;      // read the bounded sampler preview to RAM; no host artifacts
     bool inventoryDrawn = false, inventoryUnlisted = false;
     unsigned inventoryFrames = 0, inventoryLimit = 0;
     std::string inventoryCursor;
@@ -128,6 +143,7 @@ struct GlesLiveDiagnosticsResult {
     std::filesystem::path record;     // screenshot only: the rule set, counters and time beside the image
     Json density;                     // density only: summary and artifact paths
     Json program;                     // inspect only: interface and source paths
+    Image thumbnail;                 // GUI-only, bounded RGBA preview
 };
 // Pure, device-free helpers used by the CLI, the GUI and the tests.
 std::vector<std::string> GlesLiveViews();
@@ -139,6 +155,21 @@ Json GlesLiveRulesJson(const std::vector<GlesLiveRule>& rules);
 Json GlesLiveRequestJson(const std::string& requestId, const std::string& action, const std::vector<GlesLiveRule>& rules);
 // The protocol version an agent manifest declares (0 when the agent has no live diagnostics).
 int GlesLiveAgentProtocol(const Json& capability);
+// The local journal identifies the device; discovery never picks a default ADB device.
+struct GlesLiveSessionInfo {
+    std::filesystem::path journal;
+    std::string serial, package, pid, jobId;
+    bool observedDraws = false, programInspection = false, textureInspection = false;
+    bool uvChecker = false, conditionalRules = false, highlight = false, drawFbo = false;
+    bool flashHighlight = false, programIdOverlay = false, replacementEvidence = false;
+    // Per-identity observed draw-target evidence and a verified per-assignment render-side Program
+    // ID scope. An older agent advertises neither, so the host must fall back to coloring every
+    // draw of an assigned identity and must not present any render-pass claim.
+    bool drawTargetEvidence = false, programIdScope = false;
+    Json agent;
+};
+GlesLiveSessionInfo ReadGlesLiveSession(const std::filesystem::path& session);
+GlesLiveSessionInfo ValidateGlesLiveSession(const AdbConnection& adb, const std::filesystem::path& session);
 // One finite live diagnostics action on an open session.
 // Each checks the session, the device, the application and the agent's protocol before writing anything.
 GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,

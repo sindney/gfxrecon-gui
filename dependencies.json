@@ -6,6 +6,12 @@
   },
   "submodules": [
     {
+      "name": "scrcpy",
+      "revision": "6edb43e8674ae2dbf201a92030451b9447623d67",
+      "url": "https://github.com/sindney/scrcpy.git",
+      "license": "Apache-2.0"
+    },
+    {
       "name": "gfxreconstruct",
       "revision": "a20d3dbf83df4f8e02d52e42f19f0ea060708237",
       "url": "https://github.com/LunarG/gfxreconstruct.git"
