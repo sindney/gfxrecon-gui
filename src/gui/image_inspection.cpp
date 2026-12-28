@@ -113,10 +113,14 @@ void Workspace::ResetImageDocuments(){
     resourceImage_.Release();selectedDrawImage_.clear();
 }
 void Workspace::DrawImages(){
-    // A focus request is kept until the window is really shown. When the window is docked behind
-    // another tab, Begin() returns early and the request would be lost, leaving a live session on a
-    // tab that never shows the device stream. FocusWindow() does not select a docked tab in this
-    // ImGui version, so the dock node's selected tab is set directly.
+    // A focus request is kept until the window is really shown, and is issued before Begin() so it
+    // applies to Image itself: Begin() clears its own pending flags, so a SetNextWindowFocus() placed
+    // after it is consumed by whichever window begins next in the frame, which pulls that window's
+    // tab forward and hides Image. When Image is docked behind another tab, Begin() returns early
+    // and the request is lost, leaving a live session on a tab that never shows the device stream.
+    // FocusWindow() does not select a docked tab in this ImGui version, so the dock node's selected
+    // tab is set directly instead.
+    if(focusImage_)ImGui::SetNextWindowFocus();
     if(!ImGui::Begin("Image")){
         if(focusImage_){
             if(auto* node=ImGui::GetWindowDockNode();node&&node->TabBar){
@@ -126,13 +130,8 @@ void Workspace::DrawImages(){
         }
         ImGui::End();return;
     }
-    if(focusImage_){
-        // Focus alone does not select a docked tab in this ImGui version, so the tab is selected
-        // explicitly as well, whether or not the window is the visible one this frame.
-        if(auto* node=ImGui::GetWindowDockNode();node&&node->TabBar)
-            node->TabBar->SelectedTabId=node->TabBar->NextSelectedTabId=ImGui::GetCurrentWindow()->TabId;
-        ImGui::SetNextWindowFocus();focusImage_=false;
-    }
+    // Shown: the request has been honoured, and Image's tab is already the selected one.
+    focusImage_=false;
     if (inspection_) { DrawGlesLiveImage(); ImGui::End(); return; }
     // Resource loads allocate GL textures and must run on the GUI context,
     // including cached mode switches requested by automation.
