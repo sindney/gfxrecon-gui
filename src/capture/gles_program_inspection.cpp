@@ -134,4 +134,44 @@ Json SaveGlesProgramInspection(const AdbConnection& adb, const std::string& pack
         receipt["sources"][item.key()] = (destination / item.value().get<std::string>()).u8string();
     return receipt;
 }
+Image ReadGlesLiveThumbnail(const AdbConnection& adb, const std::string& package, const std::string& remoteDirectory,
+    const std::string& identity, const Json& sample, const std::string& sampler, Json& receipt) {
+    Check(sample.value("schema", "") == "gles-live-program-inspection/1" && sample.value("identity", "") == identity,
+          "The agent returned a different program snapshot");
+    const auto fragment = remoteDirectory + "/diag-program.frag";
+    const auto vertex = remoteDirectory + "/diag-program.vert";
+    const auto texture = remoteDirectory + "/diag-texture.rgba";
+    // The agent publishes these fixed-size diagnostic files for the existing single-sampler command.
+    // The caller holds the per-device lock, including across cancellation and cleanup.
+    const auto clean = [&] {
+        try { adb.TryShell({"run-as", package, "rm", "-f", fragment, vertex, texture}, true); } catch (...) {}
+    };
+    Image image;
+    try {
+        const auto& report = sample.at("interface");
+        auto preview = sample.value("texture_preview", Json::object());
+        Check(preview.value("uniform", "") == sampler, "The agent did not report the requested texture preview");
+        if (!preview.contains("unavailable")) {
+            const auto width = preview.value("width", 0u), height = preview.value("height", 0u);
+            Check(width && height && width <= gles_live::kTexturePreviewEdge && height <= gles_live::kTexturePreviewEdge &&
+                  !preview.value("full_size", false) && preview.value("encoding", "") == "rgba8-sampled",
+                  "The agent returned invalid thumbnail dimensions or encoding");
+            const auto bytes = size_t(width) * height * 4;
+            ProcessRequest request{adb.executable, {"-s", adb.serial, "exec-out", AndroidCommand({"run-as", package, "cat", texture})}};
+            request.allowChildServices = true;
+            request.outputLimit = bytes;
+            request.timeout = std::chrono::seconds(3);
+            const auto result = adb.transport ? adb.transport(request, adb.cancel) : RunProcess(request, adb.cancel);
+            Check(result.Success() && !result.outputTruncated && result.output.size() == bytes &&
+                  Sha256Text(result.output) == preview.value("sha256", ""), "The thumbnail transfer failed size or digest verification");
+            image = {width, height, std::vector<uint8_t>(result.output.begin(), result.output.end())};
+        }
+        receipt = {{"identity", identity}, {"textures", report.value("textures", Json::array())}, {"texture_preview", std::move(preview)}};
+    } catch (...) {
+        clean();
+        throw;
+    }
+    clean();
+    return image;
+}
 } // namespace gfx

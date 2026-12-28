@@ -6,6 +6,12 @@
   },
   "submodules": [
     {
+      "name": "scrcpy",
+      "revision": "fb6381f5b9bb96f3fa823d899f4c32de2ec84ab3",
+      "url": "https://github.com/Genymobile/scrcpy.git",
+      "license": "Apache-2.0"
+    },
+    {
       "name": "gfxreconstruct",
       "revision": "a20d3dbf83df4f8e02d52e42f19f0ea060708237",
       "url": "https://github.com/LunarG/gfxreconstruct.git"

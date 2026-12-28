@@ -1,0 +1,35 @@
+# Owned generated patches for the pinned scrcpy v3.3.4 subset.
+#
+# The pinned submodule at thirdparty/scrcpy is never modified: the build helper
+# copies the two files below into the build directory and applies these
+# hunks there, asserting the exact upstream text first. If the pin moves and
+# the text no longer matches, the build fails instead of patching blindly.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+--- a/app/src/server.c
++++ b/app/src/server.c
+@@
+-#define SC_DEVICE_SERVER_PATH "/data/local/tmp/scrcpy-server.jar"
++/* gfxrecon: the device-side jar path is owned and configurable, so the
++ * adapter never overwrites a jar left by another scrcpy session. */
++extern const char *gfxrecon_sc_device_server_path;
++#define SC_DEVICE_SERVER_PATH gfxrecon_sc_device_server_path
+
+--- a/app/src/demuxer.c
++++ b/app/src/demuxer.c
+@@
++/* gfxrecon: bounded decode memory, applied before the decoder allocates. */
++extern uint64_t gfxrecon_sc_decoder_max_pixels;
++
+ static enum AVCodecID
+ sc_demuxer_to_avcodec_id(uint32_t codec_id) {
+@@
+     codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
++
++    /* gfxrecon: refuse an announced size above the adapter's hard bound
++     * before avcodec_open2(), so a bogus stream cannot allocate unbounded
++     * decode memory. */
++    if (gfxrecon_sc_decoder_max_pixels) {
++        codec_ctx->max_pixels = (int64_t) gfxrecon_sc_decoder_max_pixels;
++    }

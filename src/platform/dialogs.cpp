@@ -76,6 +76,18 @@ std::optional<std::string> OpenFileDialog(const char* filterName,
     return selected;
 }
 
+std::optional<std::string> PickFolderDialog() {
+    NfdSession session;
+    nfdpickfolderu8args_t args{};
+    args.parentWindow = ParentHandle();
+    nfdu8char_t* path = nullptr;
+    const auto result = NFD_PickFolderU8_With(&path, &args);
+    ImGui::GetIO().ClearInputKeys();
+    if (result == NFD_OKAY) { std::string selected(path); NFD_FreePathU8(path); return selected; }
+    if (result == NFD_ERROR) LOGE("dialog") << "Cannot choose folder: " << NFD_GetError();
+    return std::nullopt;
+}
+
 #ifdef IMGUI_TEMPLATE_TESTS
 static SaveDialogOverride saveDialogOverride = nullptr;
 void SetSaveDialogOverrideForTests(SaveDialogOverride callback) { saveDialogOverride = callback; }

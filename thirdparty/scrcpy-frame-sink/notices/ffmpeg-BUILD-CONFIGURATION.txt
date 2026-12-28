@@ -1,0 +1,88 @@
+FFmpeg 7.1.1 build configuration used for the bundled binaries
+================================================================
+
+The bundled Windows DLLs are the unmodified FFmpeg binaries from the pinned
+scrcpy v3.3.4 win64 release. They were built by upstream's release script,
+which is reproduced verbatim below from the pinned source tree.
+
+Upstream scripts (in the pinned scrcpy v3.3.4 tree):
+  release/build_windows.sh
+  app/deps/ffmpeg.sh
+  app/deps/dav1d.sh
+
+Upstream invoked, for the win64 shared build:
+  app/deps/dav1d.sh   win64 cross shared
+  app/deps/ffmpeg.sh  win64 cross shared
+
+app/deps/ffmpeg.sh pins:
+  VERSION=7.1.1
+  URL=https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+  SHA256SUM=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
+
+app/deps/dav1d.sh pins:
+  VERSION=1.5.0
+  URL=https://code.videolan.org/videolan/dav1d/-/archive/1.5.0/dav1d-1.5.0.tar.gz
+  SHA256SUM=78b15d9954b513ea92d27f39362535ded2243e1b0924fde39f37a31ebed5f76b
+
+Compiler flags set by the script for a win* host:
+  CFLAGS='-static-libgcc -static'
+  CXXFLAGS="$CFLAGS"
+  LDFLAGS='-static-libgcc -static'
+  PKG_CONFIG_PATH="$INSTALL_DIR/$DIRNAME/lib/pkgconfig"
+
+configure invocation (from app/deps/ffmpeg.sh, plus the win64 cross and
+shared-link additions that the script appends):
+
+  --prefix="$INSTALL_DIR/$DIRNAME"
+  --pkg-config-flags="--static"
+  --extra-cflags="-O2 -fPIC"
+  --disable-programs
+  --disable-doc
+  --disable-swscale
+  --disable-postproc
+  --disable-avfilter
+  --disable-network
+  --disable-everything
+  --disable-vulkan
+  --disable-vaapi
+  --disable-vdpau
+  --enable-swresample
+  --enable-libdav1d
+  --enable-decoder=h264
+  --enable-decoder=hevc
+  --enable-decoder=av1
+  --enable-decoder=libdav1d
+  --enable-decoder=pcm_s16le
+  --enable-decoder=opus
+  --enable-decoder=aac
+  --enable-decoder=flac
+  --enable-decoder=png
+  --enable-protocol=file
+  --enable-demuxer=image2
+  --enable-parser=png
+  --enable-zlib
+  --enable-muxer=matroska
+  --enable-muxer=mp4
+  --enable-muxer=opus
+  --enable-muxer=flac
+  --enable-muxer=wav
+  --disable-avdevice          (not Linux)
+  --disable-static            (shared build)
+  --enable-shared
+  --enable-cross-compile
+  --cross-prefix="${HOST_TRIPLET}-"
+  --cc="${HOST_TRIPLET}-gcc"
+  --target-os=mingw32
+  --arch=x86_64
+
+followed by:
+  make -j
+  make install
+
+Note for this project: `--disable-swscale` means the adapter cannot use
+libswscale, which is why the YUV 4:2:0 to RGBA8888 conversion is implemented
+in owned code (gfxrecon_yuv_rgba.c).
+
+This file records the recipe as published by upstream. It has not been
+re-executed by this project, and the adapter's own build does not rebuild
+FFmpeg.

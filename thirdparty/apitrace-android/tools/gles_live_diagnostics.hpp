@@ -17,6 +17,12 @@ constexpr int kProgramInspectionProtocolVersion = 1;
 constexpr int kTextureInspectionProtocolVersion = 1;
 constexpr int kTextureReplacementProtocolVersion = 2;
 constexpr int kInventoryCoverageProtocolVersion = 1;
+constexpr int kReplacementEvidenceProtocolVersion = 1;
+// Per-identity observed draw-target evidence, and a verified per-assignment render-side scope for
+// the temporary Program ID palette. An agent that does not advertise this colors every draw of an
+// assigned identity and publishes no draw_targets rows; hosts must not assume either.
+constexpr int kDrawTargetEvidenceProtocolVersion = 1;
+constexpr int kProgramIdScopeProtocolVersion = 1;
 constexpr unsigned kTexturePreviewEdge = 512;
 constexpr size_t kMaxDensityVertices = 24576;
 
@@ -29,6 +35,8 @@ constexpr size_t kMaxSourcePreviewBytes = 512;
 constexpr size_t kMaxSourceBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxSourcesPerPoll = 8;
 constexpr size_t kMaxFailuresPublished = 16;
+// The bounded convenience replacement-evidence set. Row-local evidence is not bounded by this.
+constexpr size_t kMaxEvidenceEntries = 64;
 
 // Called once from the agent's JNI_OnLoad, after the Android dispatch pointers are bound.
 void Install(const std::string& jobDirectory);

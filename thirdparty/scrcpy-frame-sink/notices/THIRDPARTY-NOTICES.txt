@@ -1,0 +1,78 @@
+THIRD-PARTY NOTICES
+====================
+
+gfxrecon-scrcpy-frame-sink bundles the components below. Each component's own
+license text is shipped alongside this file in the same directory; this index
+records exactly which build each binary came from.
+
+Nothing here is legal advice, and no compliance review has been performed.
+The redistributor remains responsible for the obligations of each license.
+
+
+1. scrcpy 3.3.4 (client subset + device-side server)
+-----------------------------------------------------
+License:  Apache-2.0                    file: scrcpy-LICENSE
+Source:   https://github.com/Genymobile/scrcpy
+Tag:      v3.3.4
+Commit:   fb6381f5b9bb96f3fa823d899f4c32de2ec84ab3
+
+The adapter links a subset of the pinned upstream client sources. Two of those
+files are modified in the build directory only, by owned generated patches
+(see patches/pinned-v3.3.4.patch): the device-side server jar path is made
+configurable, and AVCodecContext.max_pixels is set before the decoder is
+opened. The pinned source tree itself is unmodified.
+
+The bundled `scrcpy-server` is the unmodified upstream release artifact:
+  scrcpy-server-v3.3.4
+  sha256 8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e
+
+
+2. FFmpeg 7.1.1 (avcodec-61, avutil-59, swresample-5)
+------------------------------------------------------
+License:  LGPL-2.1-or-later            file: ffmpeg-LICENSE
+                                        (upstream COPYING.LGPLv2.1)
+Overview: file: ffmpeg-NOTICE.txt       (upstream LICENSE.md)
+Build:    file: ffmpeg-BUILD-CONFIGURATION.txt
+Source:   https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+Source sha256: 733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
+
+The Windows binaries are the unmodified DLLs from the pinned scrcpy v3.3.4
+win64 release archive:
+  scrcpy-win64-v3.3.4.zip
+  sha256 d8a155b7c180b7ca4cdadd40712b8750b63f3aab48cb5b8a2a39ac2d0d4c5d38
+
+  avcodec-61.dll   sha256 fbcb887bd8d722abf8680aab207b40e5f9dc6c4364b38aa2423e9d19c29b871c
+  avutil-59.dll    sha256 1944d3ee1912f5cb8dfa35d5ef0faec5dabc79d9d45d4f4cd210f2ccdad16332
+  swresample-5.dll sha256 2bb412fe52ea8db1a23f363e28005c184b0ca587c1af2ceb788830737f8bc6d9
+
+The exact FFmpeg configuration used upstream is reproduced in
+ffmpeg-BUILD-CONFIGURATION.txt. That file is the corresponding build recipe:
+anyone can reproduce these binaries from the source tarball above using the
+configure line recorded there.
+
+On Windows these DLLs are dynamically linked, so the LGPL relinking
+requirement is satisfied by replacing the DLLs.
+
+On macOS the adapter links FFmpeg statically. Static linking means the
+recipient must be able to relink the adapter against a modified FFmpeg, so a
+relink kit (objects, static libraries, relink script and instructions) is
+shipped in `relink/`. See relink/README.txt.
+
+
+3. dav1d 1.5.0 (statically inside avcodec-61.dll on Windows)
+--------------------------------------------------------------
+License:  BSD-2-Clause                  file: dav1d-LICENSE
+Source:   https://code.videolan.org/videolan/dav1d/-/archive/1.5.0/dav1d-1.5.0.tar.gz
+Source sha256: 78b15d9954b513ea92d27f39362535ded2243e1b0924fde39f37a31ebed5f76b
+
+Bundled inside avcodec-61.dll, not as a separate file.
+
+
+4. What is deliberately NOT bundled
+------------------------------------
+- SDL: the adapter does not link SDL at all. Threads, mutexes, condition
+  variables and logging are owned code, so no SDL runtime and no SDL license
+  obligation arises.
+- libusb / AdbWinApi / AdbWinUsbApi / adb: the adapter uses the ADB executable
+  configured by the host application.
+- avformat-61.dll: the adapter references no avformat symbol.

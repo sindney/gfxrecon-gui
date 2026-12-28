@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from package_release import publish, sha256, staging_directory
+from package_scrcpy import LICENSE_FILES, TOOL as SCRCPY_TOOL, stage_scrcpy, verify_scrcpy
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "gfxrecon-gui"
@@ -79,6 +80,9 @@ def verify_manifest(directory):
                 f"{APP}/Contents/Resources/tools/{ASTCENC}"}
     if manifest.get("adb_included"):
         required.add(f"{APP}/Contents/Resources/tools/adb")
+        required.update(f"{APP}/Contents/Resources/tools/scrcpy/{name}" for name in (SCRCPY_TOOL, "scrcpy-server"))
+        required.update(f"{APP}/Contents/Resources/licenses/scrcpy/{name}" for name in
+                        (*LICENSE_FILES, "relink/README.txt", "relink/relink.sh", "PINNED-VERSIONS.txt", "SHA256SUMS.txt"))
     if manifest.get("desktop_opengl_included"):
         required.update(f"{APP}/Contents/Resources/tools/{name}" for name in OPENGL_TOOLS)
     for key, name in GLES_REPLAY_TOOLS.items():
@@ -132,6 +136,8 @@ def verify_extracted(directory, scratch, build):
     invoke(["describe"])
     tools = invoke(["doctor", "--no-versions"])["tools"]
     bundled = directory / APP / "Contents/Resources/tools"
+    if manifest.get("adb_included"):
+        verify_scrcpy(bundled / "scrcpy" / SCRCPY_TOOL, scratch, environment)
     for key, executable in {**TOOLS, "astcenc": ASTCENC}.items():
         if not tools[key]["available"] or Path(tools[key]["path"]).resolve() != (bundled / executable).resolve():
             raise ValueError(f"Packaged tool is not available from the app bundle: {key}")
@@ -302,6 +308,9 @@ def package_runtime(args):
         if config.get("adb"):
             shutil.copy2(config["adb"], tools / "adb")
             binaries.append(tools / "adb")
+            if not config.get("scrcpy_frame_sink"):
+                raise ValueError("Build and configure scrcpy_frame_sink in --tools-config with scripts/build_scrcpy_frame_sink.py")
+            binaries.append(stage_scrcpy(config["scrcpy_frame_sink"], tools, resources / "licenses/scrcpy", windows=False))
         for key, name in (("replay_apk", "replay-debug.apk"), ("test_apk", "test_launcher-debug.apk"), ("gpu_counter_producer", "gpu-counter-producer"), ("artifact_transport", "gfxrecon-artifact-transport")):
             if config.get(key):
                 (tools / "android").mkdir(exist_ok=True)

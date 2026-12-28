@@ -227,7 +227,7 @@ void Workspace::DrawGlesLivePanel(){
     auto views=GlesLiveViews();
     views.erase(std::remove(views.begin(),views.end(),"program_id"),views.end()); // this view needs a CLI rule-file palette slot
     const auto label=[](const std::string& view){return view=="uv_density"?"UV checkerboard":view.c_str();};
-    ImGui::BeginDisabled(Busy());
+    ImGui::BeginDisabled(Busy() || inspectionWorker_.Pending(GlesLiveLane::User));
     if(ImGui::Button("Refresh programs"))GlesLiveAction("list");
     ImGui::SameLine();
     if(ImGui::Button("Clear view"))GlesLiveAction("clear");
@@ -306,7 +306,7 @@ void Workspace::DrawGlesLivePanel(){
         ImGui::TextColored(ImVec4(1,0.4f,0.4f,1),"%s: %s",failure.value("identity","program").c_str(),failure.value("message","").c_str());
     if(!glesLiveMessage_.empty())ImGui::TextWrapped("%s",glesLiveMessage_.c_str());
     if(!glesLiveImage_.empty())ImGui::TextDisabled("Screenshot: %s",glesLiveImage_.u8string().c_str());
-    ImGui::BeginDisabled(Busy()||(glesLiveMatch_.empty()&&glesLiveSelection_.empty()));
+    ImGui::BeginDisabled(Busy() || inspectionWorker_.Pending(GlesLiveLane::User) || (glesLiveMatch_.empty()&&glesLiveSelection_.empty()));
     if(ImGui::Button("Apply view")){
         std::vector<GlesLiveRule> rules;
         const auto view=views[size_t(std::clamp(glesLiveView_,0,int(views.size())-1))];
@@ -333,7 +333,8 @@ void Workspace::DrawLiveCapture(){
     if(desktopGl){
         if(captureInProgress_){ImGui::SameLine();if(ImGui::Button("Cancel capture"))CancelJob();}
     }else{
-    ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed||(glesSession_&&glesHistoryConsumed_));
+    ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed||
+        (glesSession_&&(glesHistoryConsumed_||inspectionWorker_.Pending(GlesLiveLane::User))));
     if(ImGui::Button("Capture")){if(glesSession_)TriggerGlesCaptureGui();else if(liveCapture_)liveCapture_->Capture();}
     ImGui::EndDisabled();Tip("Record the chosen frame count, or start manual recording. Available once the app is armed; it becomes available again after retrieval.");
     if(glesSession_&&glesHistoryConsumed_)ImGui::TextWrapped("Replayable capture saved. End this session and launch again for the next capture.");
@@ -355,6 +356,14 @@ void Workspace::DrawLiveCapture(){
     else{detail=captureError_;ImGui::TextDisabled("%s",!captureError_.empty()?"Needs setup":!hasTarget?(desktopGl?"Choose an executable":"Select an app and device"):captureSetupReady_?"Ready to launch":"Launch to begin");}
     Tip(detail.c_str());
     if(!captureError_.empty()&&!active){ImGui::SameLine();if(ImGui::SmallButton("Setup..."))captureRepairOpen_=true;}
+    if (glesSession_ && glesSession_->liveDiagnostics) {
+        ImGui::BeginDisabled(Busy());
+        if (ImGui::Button("Live Inspection")) {
+            OpenGlesInspection(glesSession_->journal, false);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+    }
     DrawGlesLivePanel();
     const auto& captures=state&&!state->captures.empty()?state->captures:completedCaptures_;
     if(!captures.empty()){

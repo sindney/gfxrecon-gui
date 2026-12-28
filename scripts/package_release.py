@@ -15,6 +15,8 @@ import zipfile
 import time
 from contextlib import contextmanager
 
+from package_scrcpy import LIBRARIES_WINDOWS, LICENSE_FILES, TOOL as SCRCPY_TOOL, stage_scrcpy, verify_scrcpy
+
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "gfxrecon-gui"
 ARCHIVE = NAME + "-windows-x64.zip"
@@ -89,7 +91,9 @@ def release_files(stage):
     required = {"gfxrecon-gui.exe", CLI, "README.md", "LICENSE", "build-info.json",
                 "msvcp140.dll", "vcruntime140.dll", "licenses/MSVC-RUNTIME-NOTICE.txt", ASTCENC_LICENSE,
                 "licenses/sqlite.txt", "dependencies.json",
-                *("tools/astcenc/" + name for name in ASTCENC), *PUBLIC_DOCS}
+                *("tools/astcenc/" + name for name in ASTCENC), *PUBLIC_DOCS,
+                *("tools/scrcpy/" + name for name in {SCRCPY_TOOL + ".exe", "scrcpy-server", *LIBRARIES_WINDOWS}),
+                *("licenses/scrcpy/" + name for name in (*LICENSE_FILES, "PINNED-VERSIONS.txt", "SHA256SUMS.txt"))}
     files = []
     for path in sorted(stage.rglob("*")):
         relative = path.relative_to(stage)
@@ -144,6 +148,10 @@ def bundle_tools(stage, config, runtimes):
     names = dict(convert="gfxrecon-convert", info="gfxrecon-info", extract="gfxrecon-extract", optimize="gfxrecon-optimize", replay="gfxrecon-replay",
                  compiler="glslangValidator", disassembler="spirv-dis", assembler="spirv-as", validator="spirv-val", adb="adb",
                  apitrace="apitrace")
+    if not config.get("scrcpy_frame_sink"):
+        raise ValueError("Build and configure scrcpy_frame_sink in --tools-config with scripts/build_scrcpy_frame_sink.py")
+    scrcpy = stage_scrcpy(config["scrcpy_frame_sink"], directory, stage / "licenses/scrcpy", windows=True)
+    require_x64(scrcpy)
     versions = {}
     for key, name in names.items():
         source = Path(config.get(key, ""))
@@ -305,6 +313,7 @@ def verify_cli(package, settings_dir):
     package, settings_dir = Path(package).resolve(), Path(settings_dir).resolve()
     environment = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     cwd = settings_dir  # not the package directory: nothing may depend on the working directory
+    verify_scrcpy(package / "tools/scrcpy" / (SCRCPY_TOOL + ".exe"), cwd, environment)
     help_result = subprocess.run([str(package / CLI), "--help"], cwd=cwd, env=environment,
                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if help_result.returncode or "Usage:" not in help_result.stdout or "indexed-cube.gfxr" not in help_result.stdout:

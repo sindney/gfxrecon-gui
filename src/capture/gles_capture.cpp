@@ -1,4 +1,5 @@
 #include "capture/gles_capture.h"
+#include "capture/gles_device_screen.h"
 #include "capture/gles_program_inspection.h"
 #include "capture/gles_triangle_density.h"
 #include "core/artifacts.h"
@@ -740,32 +741,108 @@ int GlesLiveAgentProtocol(const Json& capability) {
     if (!capability.is_object()) return 0;
     return capability.value("live_shader_diagnostics_protocol", 0);
 }
-GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
-                                              const std::string& action) {
-    Require(action == "list" || action == "apply" || action == "clear" || action == "status" || action == "screenshot" ||
-            action == "density" || action == "inspect" || action == "texture-apply" || action == "texture-clear" || action == "texture-list",
-            "usage", "Unknown live diagnostics action '" + action + "'");
-    const auto journalPath = ResolveJournal(options.session);
-    Require(std::filesystem::is_regular_file(journalPath), "no_session", "No GLES session journal at " + U8(journalPath));
-    const auto journal = LoadJson(journalPath);
+GlesLiveSessionInfo ReadGlesLiveSession(const std::filesystem::path& session) {
+    GlesLiveSessionInfo info;
+    info.journal = ResolveJournal(session);
+    Require(std::filesystem::is_regular_file(info.journal), "no_session", "No GLES session journal at " + U8(info.journal));
+    const auto journal = LoadJson(info.journal);
     Require(journal.value("schema", 0) == kGlesJournalSchema, "invalid_json", "Unsupported GLES recovery journal schema");
-    Require(journal.value("serial", "") == adb.serial, "wrong_device", "GLES session belongs to another device");
     const auto state = journal.value("cleanup_state", "");
     Require(journal.value("mode", "") == "session" && !journal.value("restored", false) &&
             (state == "session_ready" || state == "history_consumed"),
-            "no_session", "No open on-demand GLES session in " + U8(journalPath) + "; run capture android-gles start first");
-    const auto package = journal.at("package").get<std::string>();
-    const auto jobId = journal.at("job_id").get<std::string>();
-    const auto expectedPid = journal.value("pid", std::string{});
-    const auto remoteDir = "files/gles-" + jobId;
-    const auto job = journalPath.parent_path();
-    const auto diagnostics = job / "diagnostics.log";
-    // Every check that can fail without touching the device happens before the request is written.
-    const auto agentProtocol = GlesLiveAgentProtocol(journal.value("agent_identity", Json::object()));
-    Require(journal.value("live_diagnostics", false) && agentProtocol == kGlesLiveProtocol,
-            "missing_capability", "The session reports live diagnostics protocol " + std::to_string(agentProtocol) +
+            "no_session", "No open on-demand GLES session in " + U8(info.journal) + "; run capture android-gles start first");
+    info.serial = journal.value("serial", "");
+    info.package = journal.value("package", "");
+    info.jobId = journal.value("job_id", "");
+    info.pid = journal.value("pid", "");
+    const auto safeName = [](const std::string& name) {
+        return !name.empty() && name != "." && name != ".." && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+        });
+    };
+    Require(!info.serial.empty() && safeName(info.package) && safeName(info.jobId) && !info.pid.empty() &&
+            std::all_of(info.pid.begin(), info.pid.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }),
+            "invalid_json", "Invalid GLES session serial, package, job ID or PID");
+    info.agent = journal.value("agent_identity", Json::object());
+    const auto protocol = GlesLiveAgentProtocol(info.agent);
+    Require(journal.value("live_diagnostics", false) && protocol == kGlesLiveProtocol,
+            "missing_capability", "The session reports live diagnostics protocol " + std::to_string(protocol) +
             "; this host requires " + std::to_string(kGlesLiveProtocol) + ". Start with a matching GLES agent and --live-diagnostics.");
-    if (action == "density" || action == "inspect") {
+    info.observedDraws = journal.value("hook_profile", "full") == "full" &&
+        info.agent.value("live_inventory_coverage_protocol", 0) == gles_live::kInventoryCoverageProtocolVersion;
+    info.programInspection = info.agent.value("live_program_inspection_protocol", 0) == gles_live::kProgramInspectionProtocolVersion;
+    info.textureInspection = info.agent.value("live_texture_inspection_protocol", 0) == gles_live::kTextureInspectionProtocolVersion;
+    info.drawFbo = info.agent.value("live_draw_fbo", false);
+    info.uvChecker = info.agent.value("live_uv_density_pattern", "") == "checkerboard";
+    info.conditionalRules = info.agent.value("live_conditional_rules", false);
+    info.highlight = info.agent.value("live_highlight", false) && info.observedDraws;
+    info.flashHighlight = info.highlight && info.agent.value("live_program_id_flash", false);
+    info.programIdOverlay = info.flashHighlight && info.agent.value("live_program_id_overlay", false);
+    info.replacementEvidence = info.observedDraws && info.agent.value("live_replacement_evidence_protocol", 0) == 1;
+    // Both need the observed-draw inventory: the target evidence rides its pages and the scope is
+    // only meaningful when draw targets are actually observed.
+    info.drawTargetEvidence = info.observedDraws &&
+        info.agent.value("live_draw_target_evidence_protocol", 0) == gles_live::kDrawTargetEvidenceProtocolVersion;
+    info.programIdScope = info.programIdOverlay &&
+        info.agent.value("live_program_id_scope_protocol", 0) == gles_live::kProgramIdScopeProtocolVersion;
+    return info;
+}
+
+namespace {
+void CheckLiveProcess(const AdbConnection& adb, const GlesLiveSessionInfo& session) {
+    Require(!adb.serial.empty() && session.serial == adb.serial, "wrong_device", "GLES session belongs to another device");
+    Cancelled(adb);
+    const auto alive = adb.TryShell({"pidof", "-s", session.package});
+    if (!alive.Success()) {
+        Cancelled(adb);
+        const auto connected = adb.TryShell({"true"});
+        Cancelled(adb);
+        Require(connected.Success(), "device_disconnected", "The GLES session device is unreachable. Reconnect before retrying.");
+    }
+    const auto running = alive.Success() ? Trim(alive.output) : std::string{};
+    Require(running == session.pid, "app_not_running", session.package +
+            " is not running with the session's agent (expected pid " + session.pid + "); run capture android-gles stop, then start again");
+}
+}
+
+GlesLiveSessionInfo ValidateGlesLiveSession(const AdbConnection& adb, const std::filesystem::path& path) {
+    const auto session = ReadGlesLiveSession(path);
+    CheckLiveProcess(adb, session);
+    return session;
+}
+
+GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const GlesLiveDiagnosticsOptions& options,
+                                              const std::string& action) {
+    Require(action == "list" || action == "apply" || action == "clear" || action == "status" || action == "screenshot" ||
+            action == "highlight" || action == "density" || action == "inspect" || action == "texture-apply" ||
+            action == "texture-clear" || action == "texture-list" || action == "program-id-overlay" || action == "program-id-flash",
+            "usage", "Unknown live diagnostics action '" + action + "'");
+    const auto session = ReadGlesLiveSession(options.session);
+    Require(!adb.serial.empty() && session.serial == adb.serial, "wrong_device", "GLES session belongs to another device");
+    Require((options.expectedJobId.empty() || options.expectedJobId == session.jobId) &&
+            (options.expectedPid.empty() || options.expectedPid == session.pid),
+            "no_session", "The attached GLES session journal has changed; open the new session explicitly");
+    const auto& package = session.package;
+    const auto& expectedPid = session.pid;
+    const auto& jobId = session.jobId;
+    const auto& agent = session.agent;
+    const auto remoteDir = "files/gles-" + jobId;
+    const auto job = session.journal.parent_path();
+    const auto diagnostics = job / "diagnostics.log";
+    if (options.expectedGeneration)
+        Require((action == "apply" || action == "clear") && session.conditionalRules,
+                "missing_capability", "Generation-checked shader rules require an updated GLES agent");
+    if (!options.ruleEdit.empty())
+        Require(action == "apply" && options.expectedGeneration &&
+                (options.ruleEdit == "prepend" || options.ruleEdit == "revert"), "usage", "Invalid generation-owned shader edit");
+    const bool flashing = action == "program-id-flash";
+    if (action == "highlight" || flashing) {
+        Require(session.highlight, "missing_capability", "Temporary highlights require an updated GLES agent and full draw hooks");
+        if (flashing) Require(session.flashHighlight, "missing_capability", "Flashing Locate requires an updated GLES agent");
+        Require(!options.highlightFbo || session.drawFbo, "missing_capability", "The agent cannot scope a highlight by framebuffer");
+    }
+    if (action == "program-id-overlay") Require(session.programIdOverlay, "missing_capability", "Program ID requires an updated GLES agent");
+    if (action == "density" || action == "inspect" || action == "highlight" || flashing) {
         uint64_t context = 0, program = 0;
         std::string digest;
         Require(gles_live::rules::ParseIdentity(options.identity, context, program, digest) && context && digest != "0000000000000000",
@@ -773,45 +850,76 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
     }
     if (action == "density") {
         Require(options.tileSize >= 1 && options.tileSize <= 256, "usage", "--tile-size must be in [1, 256]");
-        Require(journal.at("agent_identity").value("live_triangle_density_protocol", 0) == gles_live::kDensityProtocolVersion,
+        Require(agent.value("live_triangle_density_protocol", 0) == gles_live::kDensityProtocolVersion,
                 "missing_capability", "The session's agent does not support live triangle density");
     }
     if (action == "inspect")
-        Require(journal.at("agent_identity").value("live_program_inspection_protocol", 0) == gles_live::kProgramInspectionProtocolVersion,
+        Require(agent.value("live_program_inspection_protocol", 0) == gles_live::kProgramInspectionProtocolVersion,
                 "missing_capability", "The session's agent cannot inspect live programs. Start with an updated agent.");
+    if (options.thumbnailOnly)
+        Require(action == "inspect" && !options.textureSampler.empty() && !options.textureFullSize,
+                "usage", "Thumbnail-only inspection requires a bounded sampler preview");
     if (action == "inspect" && !options.textureSampler.empty()) {
         Require(options.textureSampler.size() <= 1023 && options.textureMip.value_or(0) <= 31 &&
                 options.textureLayer <= 65535 && options.textureFace <= 5, "usage", "Invalid texture preview selection");
-        Require(journal.at("agent_identity").value("live_texture_inspection_protocol", 0) == gles_live::kTextureInspectionProtocolVersion,
+        Require(agent.value("live_texture_inspection_protocol", 0) == gles_live::kTextureInspectionProtocolVersion,
                 "missing_capability", "The session's agent cannot inspect live textures. Start with an updated agent.");
         if (options.textureFullSize)
-            Require(journal.at("agent_identity").value("live_texture_full_size", false), "missing_capability",
+            Require(agent.value("live_texture_full_size", false), "missing_capability",
                     "The session's agent cannot export full-size live textures. Start with an updated agent.");
     }
     if (action == "texture-apply" || action == "texture-clear" || action == "texture-list")
-        Require(journal.at("agent_identity").value("live_texture_replacement_protocol", 0) == gles_live::kTextureReplacementProtocolVersion,
+        Require(agent.value("live_texture_replacement_protocol", 0) == gles_live::kTextureReplacementProtocolVersion,
                 "missing_capability", "The session's agent cannot replace live textures. Start with an updated agent.");
     if (action == "list" && (options.inventoryDrawn || options.inventoryUnlisted || options.inventoryFrames ||
                              options.inventoryLimit || !options.inventoryCursor.empty()))
-        Require(journal.at("agent_identity").value("live_inventory_coverage_protocol", 0) == gles_live::kInventoryCoverageProtocolVersion,
+        Require(agent.value("live_inventory_coverage_protocol", 0) == gles_live::kInventoryCoverageProtocolVersion,
                 "missing_capability", "The session's agent does not support paged draw inventories. Start with an updated agent.");
     const auto id = options.requestId.empty() ? RandomId(jobId + action) : options.requestId;
     Require(id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }),
             "usage", "A request ID may only contain letters, digits, '-' and '_'");
     const auto rules = action == "apply" ? ParseGlesLiveRules(GlesLiveRulesJson(options.rules).dump()) : std::vector<GlesLiveRule>{};
     if (std::any_of(rules.begin(), rules.end(), [](const GlesLiveRule& rule) { return rule.drawFbo.has_value(); }))
-        Require(journal.at("agent_identity").value("live_draw_fbo", false), "missing_capability",
+        Require(agent.value("live_draw_fbo", false), "missing_capability",
                 "The session's GLES agent cannot scope shader rules by draw framebuffer. Start with an updated agent.");
     if (std::any_of(rules.begin(), rules.end(), [](const GlesLiveRule& rule) { return rule.enabled && rule.view == "uv_density"; }))
-        Require(journal.at("agent_identity").value("live_uv_density_pattern", "") == "checkerboard",
+        Require(agent.value("live_uv_density_pattern", "") == "checkerboard",
                 "missing_capability", "The session's GLES agent does not provide the live UV checkerboard. Start with the updated agent.");
     if (std::any_of(rules.begin(), rules.end(), [](const GlesLiveRule& rule) { return rule.view == "uv_density" && rule.scale == 0; }))
-        Require(journal.at("agent_identity").value("live_uv_density_auto_scale", false),
+        Require(agent.value("live_uv_density_auto_scale", false),
                 "missing_capability", "The session's agent cannot adapt the UV checker scale. Specify a numeric scale or start with an updated agent.");
     if (std::any_of(rules.begin(), rules.end(), [](const GlesLiveRule& rule) { return rule.inheritInputs; }))
-        Require(journal.at("agent_identity").value("live_inherit_fragment_inputs", false),
+        Require(agent.value("live_inherit_fragment_inputs", false),
                 "missing_capability", "The session's agent cannot inherit fragment inputs. Start with an updated agent.");
     auto request = GlesLiveRequestJson(id, action, rules);
+    if (options.expectedGeneration) request["expected_generation"] = *options.expectedGeneration;
+    if (!options.ruleEdit.empty()) request["rule_edit"] = options.ruleEdit;
+    if (action == "highlight" || flashing) {
+        request["identity"] = options.identity;
+        if (options.highlightFbo) request["draw_fbo"] = *options.highlightFbo;
+        if (flashing) {
+            if (!options.overlayLeaseId.empty()) request["lease_id"] = options.overlayLeaseId;
+        }
+    }
+    if (action == "program-id-overlay") {
+        request["lease_id"] = options.overlayLeaseId;
+        if (options.overlayLeaseMs) request["lease_ms"] = options.overlayLeaseMs;
+        if (options.expectedOverlayEpoch) request["expected_lease_epoch"] = *options.expectedOverlayEpoch;
+        request["assignments"] = Json::array();
+        for (size_t i = 0; i < options.overlayAssignments.size(); ++i) {
+            const auto& [identity, slot] = options.overlayAssignments[i];
+            Json item{{"identity", identity}, {"color_slot", slot}};
+            // A render-side scope is only sent to an agent that advertises it. An older agent
+            // would ignore or reject the field, and silently coloring every draw of the identity
+            // would attribute a HUD-only program to the scene.
+            if (i < options.overlayAssignmentFbos.size() && options.overlayAssignmentFbos[i]) {
+                Require(session.programIdScope, "missing_capability",
+                        "This agent cannot scope a Program ID assignment by draw framebuffer");
+                item["draw_fbo"] = *options.overlayAssignmentFbos[i];
+            }
+            request["assignments"].push_back(std::move(item));
+        }
+    }
     std::vector<LiveTextureFile> textureFiles;
     if (action == "texture-apply") {
         using namespace gles_live::rules;
@@ -852,26 +960,22 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
         if (options.inventoryLimit) request["inventory_limit"] = options.inventoryLimit;
         if (!options.inventoryCursor.empty()) request["inventory_cursor"] = options.inventoryCursor;
     }
-    Require(request.dump().size() <= gles_live::rules::kMaxRequestBytes, "usage", "Live diagnostics request exceeds 1 MiB");
+    const auto encodedRequest = request.dump();
+    Require(encodedRequest.size() <= gles_live::rules::kMaxRequestBytes, "usage", "Live diagnostics request exceeds 1 MiB");
+    if (action == "program-id-overlay" || flashing) {
+        const auto checked = gles_live::rules::Parse(encodedRequest, kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(checked.valid, "usage", checked.error);
+    }
     const auto label = options.label.empty() ? "shot" : options.label;
     if (action == "screenshot")
         Require(label.size() <= 64 && std::all_of(label.begin(), label.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }),
                 "usage", "A screenshot label may only contain letters, digits, '-' and '_'");
 
     DeviceLock lock(adb.serial, adb.cancel); // per command: other tools may use the device between actions
-    const auto alive = adb.TryShell({"pidof", "-s", package});
-    if (!alive.Success()) {
-        Cancelled(adb);
-        const auto connected = adb.TryShell({"true"});
-        Cancelled(adb);
-        if (!connected.Success())
-            throw std::runtime_error("device_disconnected: The GLES session device is unreachable. Reconnect before retrying.");
-    }
-    const auto running = alive.Success() ? Trim(alive.output) : std::string{};
-    Require(!running.empty() && running == expectedPid, "app_not_running",
-            package + " is not running with the session's agent (expected pid " + expectedPid + "); run capture android-gles stop, then start again");
+    CheckLiveProcess(adb, session);
 
-    std::ofstream(diagnostics, std::ios::app) << "live " << action << " " << id << "\n";
+    if (!options.thumbnailOnly && action != "status" && !(action == "program-id-overlay" && options.expectedOverlayEpoch))
+        std::ofstream(diagnostics, std::ios::app) << "live " << action << " " << id << "\n";
     // The answer to a request, read from the agent's status file until it names this request.
     const auto await = [&](const std::string& requestId, const Json& request) {
         SendDiagnostics(adb, package, remoteDir, job, request);
@@ -904,7 +1008,9 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
             if (code == "unsupported_schema" || code == "unsupported_protocol_version" || code == "draw_scope_unavailable")
                 throw std::runtime_error("missing_capability: " + message);
             if (code == "density_unavailable" || code == "inspection_unavailable" || code == "texture_unavailable" ||
-                code == "inventory_unavailable" || code == "inventory_cursor_expired" || code == "texture_conflict")
+                code == "inventory_unavailable" || code == "inventory_cursor_expired" || code == "texture_conflict" ||
+                code == "rule_conflict" || code == "highlight_unavailable" || code == "highlight_busy" ||
+                code == "program_id_unavailable" || code == "program_id_conflict" || code == "program_id_invalid")
                 throw std::runtime_error(code + ": " + message);
             throw std::runtime_error("invalid_request: " + message);
         }
@@ -915,8 +1021,15 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
         if (request.value("action", "") == "apply") {
             const auto& sent = request.at("rules");
             const auto accepted = status.value("rules", Json::array());
-            Require(accepted.is_array() && accepted.size() == sent.size(), "rule_ack_mismatch",
-                    "The agent acknowledged a different number of rules than requested; run live-clear before retrying with a newer agent");
+            const auto edit = request.value("rule_edit", "");
+            const bool countMatches = accepted.is_array() &&
+                (edit == "prepend" ? !accepted.empty() : edit == "revert" || accepted.size() == sent.size());
+            Require(countMatches, "rule_ack_mismatch", "The agent acknowledged a different number of rules than requested");
+            if (request.contains("expected_generation")) {
+                const auto expected = request.at("expected_generation").get<uint64_t>();
+                Require(status.value("generation", uint64_t{0}) == expected + 1, "rule_conflict",
+                        "Another client changed the shader rules before this update could be confirmed");
+            }
             for (size_t i = 0; i < sent.size(); ++i) {
                 for (auto it = sent[i].begin(); it != sent[i].end(); ++it) {
                     const bool source = it.key() == "vertex_source" || it.key() == "fragment_source";
@@ -982,8 +1095,13 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
         GlesLiveDiagnosticsResult result;
         result.requestId = id;
         result.action = action;
-        result.program = SaveGlesProgramInspection(adb, package, remoteDir, job, id, options.identity, status.at("program_inspection"),
-            options.textureSampler);
+        if (options.thumbnailOnly)
+            result.thumbnail = ReadGlesLiveThumbnail(adb, package, remoteDir, options.identity,
+                status.at("program_inspection"), options.textureSampler, result.program);
+        else
+            result.program = SaveGlesProgramInspection(adb, package, remoteDir,
+                options.inspectionArtifacts.empty() ? job : options.inspectionArtifacts, id, options.identity,
+                status.at("program_inspection"), options.textureSampler);
         return result;
     }
 
@@ -1048,33 +1166,17 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
                 "Screenshot already exists; use a fresh request ID");
         const auto status = await(id, GlesLiveRequestJson(id, "status", {}));
         std::filesystem::create_directories(directory);
-        // The capture goes to a private staging file; only a valid image is published under its name.
-        const auto pending = std::filesystem::path(stem.u8string() + ".png.partial");
-        std::error_code ignored;
-        std::filesystem::remove(pending, ignored);
-        bool captured = false;
         try {
-            // A real ADB connection always runs screencap; a test transport answers it or not.
-            const auto cap = adb.Run({"exec-out", "screencap", "-p"}, {}, pending, true);
-            if (cap.Success() && std::filesystem::is_regular_file(pending) && std::filesystem::file_size(pending) > 64) {
-                std::ifstream png(pending, std::ios::binary);
-                char signature[8] = {};
-                char end[12] = {};
-                png.read(signature, sizeof signature);
-                png.seekg(-std::streamoff(sizeof end), std::ios::end);
-                png.read(end, sizeof end);
-                captured = bool(png) && std::string(signature, sizeof signature) == "\x89PNG\r\n\x1a\n" &&
-                    std::string(end, sizeof end) == std::string("\0\0\0\0IEND\xae\x42\x60\x82", sizeof end);
-            }
-        } catch (...) { captured = false; }
-        if (!captured || (adb.cancel && adb.cancel->load())) {
-            // A failed or cancelled screenshot is reported for that screenshot only; the session keeps
-            // running and no image is published.
+            auto screen = ReadGlesDeviceScreen(adb);
+            Cancelled(adb);
+            AtomicWrite(image, screen.png);
+        } catch (const std::exception& error) {
+            auto pending = image; pending += ".partial";
+            std::error_code ignored;
             std::filesystem::remove(pending, ignored);
             Cancelled(adb);
-            throw std::runtime_error("screenshot_failed: The device screen could not be captured; the session is still running");
+            throw std::runtime_error(std::string("screenshot_failed: ") + error.what() + "; the session is still running");
         }
-        AtomicRename(pending, image);
         Json record{{"schema", "gles-live-screenshot/1"}, {"request_id", id}, {"label", label},
             {"image", U8(image)}, {"captured_utc", std::chrono::system_clock::now().time_since_epoch().count()},
             {"note", "A screenshot of the device taken while the game was running; this is not a replayed frame."},
@@ -1083,6 +1185,7 @@ GlesLiveDiagnosticsResult GlesLiveDiagnostics(const AdbConnection& adb, const Gl
             {"texture_overrides", status.value("texture_overrides", Json::array())}};
         try { AtomicJson(recordPath, record); }
         catch (...) {
+            std::error_code ignored;
             std::filesystem::remove(image, ignored);
             throw;
         }

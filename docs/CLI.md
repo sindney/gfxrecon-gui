@@ -1090,6 +1090,20 @@ time) under `<session>/live/` and returns both paths; the image is a screenshot 
 while the game was running, not a replayed frame. A screenshot that cannot be taken fails for that
 screenshot only and leaves the session running.
 
+On an updated agent, pass `--expected-generation N` to `live-apply` or
+`live-clear` to commit only if generation `N` is still current. On conflict,
+read `live-status` before deciding whether to retry; the rejected update does
+not change shader rules or texture overrides. Omitting the option keeps the
+usual unconditional behavior. `--rule-edit prepend` installs one exact-identity
+rule before the existing rules; `--rule-edit revert` removes it only from the
+generation it created. Both operations require `--expected-generation`.
+
+`live-highlight --identity CONTEXT:PROGRAM:DIGEST [--draw-fbo ID]` requests a
+Solid highlight without changing persistent rules. It requires full draw
+hooks and an updated agent. Poll `live-status` for `highlight` and verify its
+`request_id`: the agent arms for up to five seconds and expires the pulse
+three seconds after the first highlighted draw, even without a host client.
+
 #### Trigger a frame capture during a live edit
 
 With the default full hook profile, use the same session for shader edits and

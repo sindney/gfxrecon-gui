@@ -8,6 +8,10 @@
 #include "replay/replay.h"
 #include "capture/capture.h"
 #include "capture/gles_capture.h"
+#include "capture/gles_live_worker.h"
+#include "capture/gles_live_stream.h"
+#include "capture/gles_live_thumbnail.h"
+#include "core/image_io.h"
 #include "capture/live_capture.h"
 #include "capture/save_capture.h"
 #include <TextEditor.h>
@@ -22,6 +26,8 @@
 #include <deque>
 
 namespace gfx {
+// Defined in capture/gles_live_scene_scope.h, which the live workspace sources include.
+struct GlesLiveObservedTarget;
 struct GlesReplayOptions;
 struct GlesReplayResult;
 enum class PanelState { Inactive, Running, Success, Failed, Warning };
@@ -185,6 +191,18 @@ public:
     const std::string& MemoryTranslation() const { return memoryTranslation_; }
     void SetMemoryTranslation(const std::string& mode);
     void RequestCapture();
+    void RequestOpenLiveSession() { openLiveSessionPicker_ = true; }
+    // The File menu greys out Live injection while a live session is attached or running.
+    // A lost connection also frees the entry: the stale view cannot be used, so a new session
+    // may be attached or launched.
+    bool LiveInjectionBusy() const {
+        return (inspection_.has_value() && inspection_->connected) || (glesSession_ && glesSession_->liveDiagnostics);
+    }
+    // A launched session opens the Live Inspection view by itself once it is ready.
+    void RequestOpenLaunchedLiveSession() { openLaunchedLiveSession_ = true; }
+    void AttachLiveSession(const std::filesystem::path& journal) { OpenGlesInspection(journal, true); }
+    void RequestDetachLiveInspection();
+    bool LiveInspectionOpen() const { return inspection_.has_value(); }
     void RequestTools() { showToolsSettings_ = true; }
     bool TakeToolsSettingsRequest() { const bool requested=showToolsSettings_;showToolsSettings_=false;return requested; }
     void DrawToolSettings();
@@ -272,6 +290,30 @@ private:
     void EndGlesCaptureGui(bool closeGame = true);
     void GlesLiveAction(const std::string& action, const std::vector<GlesLiveRule>& rules = {}, const std::string& label = {});
     void DrawGlesLivePanel();
+    void DrawOpenGlesInspection();
+    void OpenGlesInspection(const std::filesystem::path& path, bool borrowed);
+    void DetachGlesInspection();
+    void ShutdownGlesInspection();
+    void PollGlesInspection();
+    void PauseGlesInspectionReads();
+    void DrawGlesLiveEvents();
+    void DrawGlesLiveShaders();
+    void DrawGlesLiveImage();
+    struct InspectionReply {
+        GlesLiveDiagnosticsResult diagnostic;
+    };
+    using InspectionWorker = GlesLiveWorker<InspectionReply>;
+    void StartGlesScreenStream();
+    void DrawGlesScreenStatus();
+    void RequestGlesInspection(InspectionWorker::Lane lane, std::string action, GlesLiveDiagnosticsOptions options = {});
+    void RefreshGlesInventory();
+    void SelectGlesProgram(const std::string& identity);
+    void StartGlesLocate(const std::string& identity, std::optional<uint32_t> fbo = {});
+    void UpdateGlesAutoSolid();
+    void RevertGlesAutoSolid();
+    void UpdateGlesProgramId(const char* operation);
+    void RequestGlesThumbnail(const Json& binding, std::string key);
+    void FinishGlesThumbnail(Image image, std::string error);
     void DrawImages();
     void DrawReplayUnlock();
     void ResetImageDocuments();
@@ -435,6 +477,69 @@ private:
     std::map<std::filesystem::path,std::filesystem::path> savedCaptures_;
     std::shared_ptr<LiveCaptureSession> liveCapture_;
     std::optional<GlesSessionResult> glesSession_;
+    struct GlesInspection {
+        std::filesystem::path path;
+        std::optional<GlesLiveSessionInfo> session;
+        bool borrowed = true, connected = false;
+        std::string connection, inventoryError, selectionError, actionMessage;
+        std::optional<uint64_t> ownedGeneration;
+        std::string ownedIdentity, mutation, mutationIdentity, pulseId, pulseMessage;
+        bool autoSolid = true, ownedAutoSolid = false, autoRevertFailed = false;
+        bool startOverlayAfterRevert = false, detachAfterAutoSolid = false;
+        std::string autoSolidTarget;
+        std::string overlaySecret, overlayMessage;
+        std::optional<uint64_t> overlayEpoch;
+        std::vector<std::pair<std::string, unsigned>> overlayAssignments;
+        // Verified render-side scope per assignment, parallel to overlayAssignments. Only sent to an
+        // agent that advertises live_program_id_scope_protocol.
+        std::vector<std::optional<uint32_t>> overlayAssignmentFbos;
+        // The base-pass target the user explicitly verified for Program ID, as an exact context and
+        // framebuffer pair rather than an index: framebuffer names are context-local, and an index
+        // into an observed list would silently point at a different target after a refresh.
+        std::string overlaySceneContext;
+        uint32_t overlaySceneFramebuffer = 0;
+        bool overlaySceneChosen = false;
+        // Which page of the ranked scene programs the active palette shows.
+        size_t overlayPage = 0, overlayPageCount = 0;
+        std::chrono::steady_clock::time_point nextOverlayRenewal{};
+        bool pulseUncertain = false, scopeHighlight = false;
+        std::chrono::steady_clock::time_point nextHealth{};
+        Json programs = Json::array(), incoming = Json::array(), program, status;
+        std::string snapshot, selected, search;
+        // Display names belong to live program identities, not row positions or sort order.
+        std::map<std::string, std::string> programNames;
+        std::string renameIdentity, renameDraft;
+        uint64_t matched = 0, frame = 0, incomingFrame = 0;
+        bool loading = false, complete = false, evidenceRefresh = false;
+        TextEditor editor;
+        std::string editorKey, view = "solid";
+        int stage = 0;
+        std::map<std::string, std::string> drafts;
+        ImageViewer screen;
+        std::chrono::steady_clock::time_point screenAt{}, pulseActiveAt{}, pulseTerminalAt{};
+        bool imageVisible = false;
+        // User-dragged width of the Image panel's Inputs sidebar; 0 keeps the default.
+        float inputsWidth = 0;
+        // Failed mirror attempts since the last delivered frame; one is retried before reporting.
+        int videoRetries = 0;
+        unsigned screenSamples = 0, pulseSamples = 0;
+        struct Thumbnail {
+            ImageViewer image;
+            GlesLiveThumbnailRetry retry;
+            std::string error;
+            std::chrono::steady_clock::time_point lastUsed;
+        };
+        static constexpr size_t kThumbnailLimit = 12; // at most 12 MiB RGBA on CPU and on GPU
+        std::map<std::string, Thumbnail> thumbnails;
+        std::string previewKey, previewSampler;
+        std::chrono::steady_clock::time_point nextThumbnail{};
+    };
+    bool SendGlesProgramIdPage(GlesInspection& live, const GlesLiveObservedTarget& target);
+    std::optional<GlesInspection> inspection_;
+    InspectionWorker inspectionWorker_;
+    GlesLiveStream screenStream_;
+    bool openLiveSessionPicker_ = false, openLaunchedLiveSession_ = false, liveInjectLaunch_ = false, liveInjectProbed_ = false;
+    std::string liveSessionPath_;
     int captureApi_ = 0;
     bool glesFullHistory_ = true;
     bool glesRetainShaderSources_ = true;
@@ -470,6 +575,8 @@ private:
     int imageTab_ = -1;
     bool imageTabRequest_ = false;
     int imageSidebar_ = 1;
+    // User-dragged width of the capture-mode Image side panel; 0 keeps the default.
+    float imageSidebarWidth_ = 0;
     std::map<std::filesystem::path,ImageViewer> assetThumbnails_;
     std::set<std::filesystem::path> failedThumbnails_;
     int imageView_ = 0;

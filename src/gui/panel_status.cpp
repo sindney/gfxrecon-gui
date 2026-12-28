@@ -110,6 +110,7 @@ void Workspace::DrawPanelStatuses() {
         loggedStatus_ = status_;
     }
     for (const auto* name : {"Frames", "Perf"}) {
+        if (inspection_ && std::string_view(name) == "Frames") continue;
         auto* window = ImGui::FindWindowByName(name);
         if (!window || window->LastFrameActive < ImGui::GetFrameCount() - 1) continue;
         const auto found = panelStatuses_.find(name);

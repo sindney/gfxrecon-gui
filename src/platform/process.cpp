@@ -201,9 +201,22 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     Handle read, write;
     if (!CreatePipe(&read.value, &write.value, &security, 0)) Fail("CreatePipe");
     if (!SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0)) Fail("SetHandleInformation");
-    Handle input(CreateFileW(r.stdinFile.empty() ? L"NUL" : r.stdinFile.c_str(), GENERIC_READ,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr));
-    if (input.value == INVALID_HANDLE_VALUE) Fail("Open null input");
+    Handle input, inputWriter, discardedError;
+    if (r.stdinCloseGrace.count() > 0) {
+        if (!r.stdinFile.empty()) throw std::runtime_error("A cancellable stdin pipe cannot also read from a file");
+        if (!CreatePipe(&input.value, &inputWriter.value, &security, 0) ||
+            !SetHandleInformation(inputWriter.value, HANDLE_FLAG_INHERIT, 0)) Fail("Create process stdin pipe");
+    } else {
+        input.value = CreateFileW(r.stdinFile.empty() ? L"NUL" : r.stdinFile.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+        if (input.value == INVALID_HANDLE_VALUE) Fail("Open process input");
+    }
+    if (r.onStdoutBytes) {
+        if (!r.stdoutFile.empty()) throw std::runtime_error("A streamed stdout cannot also write to a file");
+        discardedError.value = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            &security, OPEN_EXISTING, 0, nullptr);
+        if (discardedError.value == INVALID_HANDLE_VALUE) Fail("Open null stderr");
+    }
     Handle output;
     if (!r.stdoutFile.empty()) {
         output.value = CreateFileW(r.stdoutFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &security, CREATE_ALWAYS, 0, nullptr);
@@ -214,7 +227,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = input.value;
     startup.StartupInfo.hStdOutput = output.value ? output.value : write.value;
-    startup.StartupInfo.hStdError = write.value;
+    startup.StartupInfo.hStdError = discardedError.value ? discardedError.value : write.value;
     SIZE_T bytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
     std::vector<unsigned char> attrs(bytes);
@@ -223,6 +236,7 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     struct AttrGuard { PPROC_THREAD_ATTRIBUTE_LIST p; ~AttrGuard() { DeleteProcThreadAttributeList(p); } } attrGuard{startup.lpAttributeList};
     std::vector<HANDLE> inherited{write.value, input.value};
     if (output.value) inherited.push_back(output.value);
+    if (discardedError.value) inherited.push_back(discardedError.value);
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr)) Fail("Set inherited handles");
     Handle job(CreateJobObjectW(nullptr, nullptr));
@@ -263,25 +277,32 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
             }
             DWORD count = 0;
             const BOOL ok = ReadFile(read.value, buffer, requested, &count, nullptr);
-            const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
-            result.output.append(buffer, retain);
-            result.outputTruncated |= retain != count;
-            lines.Consume({buffer, count});
             if (!ok || !count) break;
+            if (r.onStdoutBytes) r.onStdoutBytes({buffer, count});
+            else {
+                const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
+                result.output.append(buffer, retain);
+                result.outputTruncated |= retain != count;
+                lines.Consume({buffer, count});
+            }
         }
     });
     const auto started = std::chrono::steady_clock::now();
-    bool terminated = false;
+    bool terminating = false;
+    auto killAt = std::chrono::steady_clock::time_point::max();
     while (WaitForSingleObject(process.value, 10) == WAIT_TIMEOUT) {
-        if (!terminated) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!terminating) {
             result.cancelled = cancel && cancel->load();
-            result.timedOut = r.timeout.count() > 0 && std::chrono::steady_clock::now() - started >= r.timeout;
+            result.timedOut = r.timeout.count() > 0 && now - started >= r.timeout;
             result.fileLimitExceeded = StagedFileLimitExceeded(r);
-            if (result.cancelled || result.timedOut || result.fileLimitExceeded) {
-                TerminateJobObject(job.value, 1);
-                terminated = true;
+            terminating = result.cancelled || result.timedOut || result.fileLimitExceeded;
+            if (terminating) {
+                if (inputWriter.value) { CloseHandle(inputWriter.value); inputWriter.value = nullptr; }
+                killAt = now + r.stdinCloseGrace;
             }
         }
+        if (now >= killAt) { TerminateJobObject(job.value, 1); killAt = std::chrono::steady_clock::time_point::max(); }
     }
     // Let final writes/helper shutdown reach EOF before closing this owned job.
     // Bound the grace period so a lingering inherited writer cannot hang us.
@@ -464,8 +485,16 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     struct Pipe {
         int read = -1, write = -1;
         ~Pipe() { if (read >= 0) close(read); if (write >= 0) close(write); }
-    } pipe;
+        void CloseWrite() { if (write >= 0) { close(write); write = -1; } }
+    } pipe, input;
+    if (r.onStdoutBytes && !r.stdoutFile.empty()) throw std::runtime_error("A streamed stdout cannot also write to a file");
     int descriptors[2];
+    if (r.stdinCloseGrace.count() > 0) {
+        if (!r.stdinFile.empty()) throw std::runtime_error("A cancellable stdin pipe cannot also read from a file");
+        if (::pipe(descriptors) != 0) CheckSpawn(errno);
+        input.read = descriptors[0]; input.write = descriptors[1];
+        if (fcntl(input.read, F_SETFD, FD_CLOEXEC) == -1 || fcntl(input.write, F_SETFD, FD_CLOEXEC) == -1) CheckSpawn(errno);
+    }
     if (::pipe(descriptors) != 0) CheckSpawn(errno);
     pipe.read = descriptors[0]; pipe.write = descriptors[1];
     if (fcntl(pipe.read, F_SETFD, FD_CLOEXEC) == -1 || fcntl(pipe.write, F_SETFD, FD_CLOEXEC) == -1) CheckSpawn(errno);
@@ -473,11 +502,13 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     if (flags == -1 || fcntl(pipe.read, F_SETFL, flags | O_NONBLOCK) == -1) CheckSpawn(errno);
     SpawnActions actions;
     SpawnAttributes attributes;
-    CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDIN_FILENO,
+    if (input.read >= 0) CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, input.read, STDIN_FILENO));
+    else CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDIN_FILENO,
         r.stdinFile.empty() ? "/dev/null" : r.stdinFile.c_str(), O_RDONLY, 0));
     if (r.stdoutFile.empty()) CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDOUT_FILENO));
     else CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDOUT_FILENO, r.stdoutFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666));
-    CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDERR_FILENO));
+    if (r.onStdoutBytes) CheckSpawn(posix_spawn_file_actions_addopen(&actions.value, STDERR_FILENO, "/dev/null", O_WRONLY, 0));
+    else CheckSpawn(posix_spawn_file_actions_adddup2(&actions.value, pipe.write, STDERR_FILENO));
     CheckSpawn(posix_spawn_file_actions_addclose(&actions.value, pipe.read));
     CheckSpawn(posix_spawn_file_actions_addclose(&actions.value, pipe.write));
     if (!r.workingDirectory.empty()) CheckSpawn(posix_spawn_file_actions_addchdir_np(&actions.value, r.workingDirectory.c_str()));
@@ -492,7 +523,8 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
     } child{pid};
     const auto started = std::chrono::steady_clock::now();
     auto exitedAt = started;
-    bool exited = false, eof = false, terminated = false;
+    bool exited = false, eof = false, terminating = false;
+    auto killAt = std::chrono::steady_clock::time_point::max();
     int status = 0;
     ProcessOutputLines lines(r);
     while (!exited || !eof) {
@@ -500,9 +532,12 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
         for (int batch = 0; batch < 64; ++batch) {
             const auto count = read(pipe.read, buffer, sizeof(buffer));
             if (count > 0) {
-                const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
-                result.output.append(buffer, retain); result.outputTruncated |= retain != static_cast<size_t>(count);
-                lines.Consume({buffer, static_cast<size_t>(count)});
+                if (r.onStdoutBytes) r.onStdoutBytes({buffer, static_cast<size_t>(count)});
+                else {
+                    const auto retain = std::min<size_t>(count, r.outputLimit - result.output.size());
+                    result.output.append(buffer, retain); result.outputTruncated |= retain != static_cast<size_t>(count);
+                    lines.Consume({buffer, static_cast<size_t>(count)});
+                }
             } else {
                 if (count == 0) eof = true;
                 else if (errno == EINTR) continue;
@@ -516,12 +551,14 @@ ProcessResult RunProcess(const ProcessRequest& r, const std::atomic_bool* cancel
             if (waited == pid) { exited = true; exitedAt = now; child.pid = -1; }
             else if (waited < 0 && errno != EINTR) CheckSpawn(errno);
         }
-        if (!exited && !terminated) {
+        if (!exited && !terminating) {
             result.cancelled = cancel && cancel->load();
             result.timedOut = r.timeout.count() > 0 && now - started >= r.timeout;
             result.fileLimitExceeded = StagedFileLimitExceeded(r);
-            if (result.cancelled || result.timedOut || result.fileLimitExceeded) { kill(-pid, SIGKILL); terminated = true; }
+            terminating = result.cancelled || result.timedOut || result.fileLimitExceeded;
+            if (terminating) { input.CloseWrite(); killAt = now + r.stdinCloseGrace; }
         }
+        if (!exited && now >= killAt) { kill(-pid, SIGKILL); killAt = std::chrono::steady_clock::time_point::max(); }
         if (exited && !eof && now - exitedAt >= std::chrono::milliseconds(100)) {
             kill(-pid, SIGKILL);
             break;

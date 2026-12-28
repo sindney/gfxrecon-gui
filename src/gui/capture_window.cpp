@@ -251,7 +251,8 @@ void Workspace::StartLiveCapture() {
     }, JobKind::Capture);
 }
 void Workspace::TriggerGlesCaptureGui() {
-    if (Busy() || !glesSession_) return;
+    if (Busy() || !glesSession_ || inspectionWorker_.Pending(GlesLiveLane::User)) return;
+    PauseGlesInspectionReads();
     const auto session = *glesSession_;
     const auto tools = tools_;
     const auto frames = static_cast<uint64_t>(std::clamp(captureLength_, 1, 1000000));
@@ -275,12 +276,14 @@ void Workspace::TriggerGlesCaptureGui() {
     }, JobKind::Capture);
 }
 void Workspace::GlesLiveAction(const std::string& action, const std::vector<GlesLiveRule>& rules, const std::string& label) {
-    if (Busy() || !glesSession_ || !glesSession_->liveDiagnostics) return;
+    if (Busy() || !glesSession_ || !glesSession_->liveDiagnostics || inspectionWorker_.Pending(GlesLiveLane::User)) return;
+    PauseGlesInspectionReads();
     const auto session = *glesSession_;
     const auto tools = tools_;
     Start("GLES live diagnostics: " + action, [this, session, tools, action, rules, label] {
         GlesLiveDiagnosticsOptions options;
         options.session = session.journal;
+        options.rules = rules;
         options.label = label;
         options.timeout = std::chrono::seconds(30);
         options.progress = [this](const std::string& phase) { SetCaptureProgress(phase); };
@@ -310,6 +313,8 @@ void Workspace::GlesLiveAction(const std::string& action, const std::vector<Gles
 }
 void Workspace::EndGlesCaptureGui(bool closeGame) {
     if (Busy() || !glesSession_) return;
+    if (inspection_ && !inspection_->borrowed) DetachGlesInspection();
+    else PauseGlesInspectionReads();
     (void)closeGame; // StopAndroidGles restores owned state and stops the owned session process.
     const auto session = *glesSession_;
     const auto tools = tools_;

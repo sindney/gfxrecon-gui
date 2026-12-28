@@ -9,6 +9,7 @@ namespace tpl {
 // cleanup are handled inside. Returns std::nullopt when cancelled.
 std::optional<std::string> OpenFileDialog(const char* filterName,
                                           const char* filterSpec);
+std::optional<std::string> PickFolderDialog();
 std::optional<std::string> SaveFileDialog(const char* name, const char* extensions, const char* defaultName, const char* defaultDirectory = nullptr);
 #ifdef IMGUI_TEMPLATE_TESTS
 using OpenDialogOverride = std::optional<std::string>(*)(const char*,const char*);

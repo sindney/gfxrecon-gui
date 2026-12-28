@@ -227,6 +227,8 @@ set(CORE_SOURCES
     src/capture/capture.cpp
     src/capture/live_capture.cpp
     src/capture/gles_capture.cpp
+    src/capture/gles_device_screen.cpp
+    src/capture/gles_live_stream.cpp
     src/capture/gles_program_inspection.cpp
     src/capture/gles_triangle_density.cpp
     src/capture/save_capture.cpp
@@ -257,6 +259,7 @@ set(APP_SOURCES
     src/gui/workspace.cpp
     src/gui/capture_window.cpp
     src/gui/capture_dialog.cpp
+    src/gui/gles_live_workspace.cpp
     src/gui/resource_window.cpp
     src/gui/pipeline_window.cpp
     src/gui/gles_inspection.cpp

@@ -173,6 +173,14 @@ int main(int argc, char** argv) {
             app.Workspace().Open(nativeArgs[++i]);
         break;
     }
+    for (size_t i = 1; i < nativeArgs.size(); ++i) {
+        if (nativeArgs[i] != "--open-live-session") continue;
+        if (i + 1 == nativeArgs.size() || nativeArgs[i + 1].empty() || nativeArgs[i + 1].rfind("--", 0) == 0)
+            app.Workspace().ReportProblem("Open Live Session", "--open-live-session requires a job directory or journal.");
+        else
+            app.Workspace().AttachLiveSession(std::filesystem::u8path(nativeArgs[i + 1]));
+        break;
+    }
     // Missing layout settings means first run: ask App to build
     // the default dock layout once the first frame begins.
     if (ImGui::GetIO().IniFilename) {
