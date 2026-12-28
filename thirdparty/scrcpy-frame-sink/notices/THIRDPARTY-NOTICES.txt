@@ -12,15 +12,13 @@ The redistributor remains responsible for the obligations of each license.
 1. scrcpy 3.3.4 (client subset + device-side server)
 -----------------------------------------------------
 License:  Apache-2.0                    file: scrcpy-LICENSE
-Source:   https://github.com/Genymobile/scrcpy
-Tag:      v3.3.4
-Commit:   fb6381f5b9bb96f3fa823d899f4c32de2ec84ab3
+Upstream: https://github.com/Genymobile/scrcpy (v3.3.4)
+Client:   https://github.com/sindney/scrcpy
+Commit:   6edb43e8674ae2dbf201a92030451b9447623d67
 
-The adapter links a subset of the pinned upstream client sources. Two of those
-files are modified in the build directory only, by owned generated patches
-(see patches/pinned-v3.3.4.patch): the device-side server jar path is made
-configurable, and AVCodecContext.max_pixels is set before the decoder is
-opened. The pinned source tree itself is unmodified.
+The adapter links a subset of the pinned client fork, which adds a configurable
+path for the device-side server jar and sets AVCodecContext.max_pixels before
+opening the video decoder. The client sources are not patched during the build.
 
 The bundled `scrcpy-server` is the unmodified upstream release artifact:
   scrcpy-server-v3.3.4

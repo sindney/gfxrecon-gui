@@ -34,4 +34,4 @@
 	branch = gfxrecon-android-14.0
 [submodule "thirdparty/scrcpy"]
 	path = thirdparty/scrcpy
-	url = https://github.com/Genymobile/scrcpy.git
+	url = https://github.com/sindney/scrcpy.git

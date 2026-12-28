@@ -340,8 +340,9 @@ draw inspection retrieves all referenced vertex/index/uniform buffer files.
 ## Package
 
 The Windows release and macOS release with ADB require the owned scrcpy
-frame-sink bundle. Initialize `thirdparty/scrcpy` at the pinned revision and
-build the adapter with `scripts/build_scrcpy_frame_sink.py` (see `--help`). Set
+frame-sink bundle. For existing checkouts, run `git submodule sync -- thirdparty/scrcpy`,
+then `git submodule update --init thirdparty/scrcpy` to check out the pinned client
+fork. Build the adapter with `scripts/build_scrcpy_frame_sink.py` (see `--help`). Set
 `scrcpy_frame_sink` in `local-tools.json` to the resulting **directory**, not an
 executable or an upstream scrcpy installation. The packagers stage the helper
 under `tools/scrcpy`, verify the matching server and Windows DLL hashes, copy

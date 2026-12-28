@@ -1,9 +1,8 @@
 /*
  * Owned build-time compatibility layer for the pinned scrcpy v3.3.4 subset.
  *
- * The upstream client sources are compiled unmodified (or with the owned
- * generated patches in ../patches). This directory supplies what the upstream
- * sources expect from their build environment:
+ * The pinned client sources are compiled without build-time patches.
+ * This directory supplies what they expect from their build environment:
  *
  *   - mingw-w64 POSIX extensions that MSVC lacks: ssize_t, S_ISREG
  *   - the <SDL2/...> headers, because the subset we link needs SDL only for

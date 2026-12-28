@@ -53,12 +53,6 @@
 # include <io.h>
 #endif
 
-/* Supplied by the owned server.c patch: device-side jar path. */
-const char *gfxrecon_sc_device_server_path =
-    "/data/local/tmp/gfxrecon-scrcpy-frame-sink-server.jar";
-/* Supplied by the owned demuxer.c patch: pre-open decoder bound. */
-uint64_t gfxrecon_sc_decoder_max_pixels = GFXRECON_HARD_MAX_PIXELS;
-
 #define GFXRECON_DEFAULT_DEVICE_SERVER_PATH \
     "/data/local/tmp/gfxrecon-scrcpy-frame-sink-server.jar"
 #define GFXRECON_DEFAULT_STARTUP_TIMEOUT_MS 8000
@@ -390,14 +384,12 @@ run_stream(struct gfxrecon_app *app) {
         return GFXRECON_EXIT_ENVIRONMENT;
     }
 
-    gfxrecon_sc_device_server_path = app->device_server_path;
-    gfxrecon_sc_decoder_max_pixels = app->max_pixels;
-
     uint32_t scid = (uint32_t) (sc_tick_now() & 0x7FFFFFFF);
 
     struct sc_server_params params = {
         .scid = scid,
         .req_serial = app->serial,
+        .device_server_path = app->device_server_path,
         .log_level = app->options.log_level,
         .video_codec = app->options.video_codec,
         .audio_codec = app->options.audio_codec,
@@ -511,6 +503,7 @@ run_stream(struct gfxrecon_app *app) {
     };
     sc_demuxer_init(&app->video_demuxer, "video", app->server.video_socket,
                     &demuxer_cbs, app);
+    app->video_demuxer.max_video_pixels = app->max_pixels;
 
     sc_decoder_init(&app->video_decoder, "video");
     sc_packet_source_add_sink(&app->video_demuxer.packet_source,

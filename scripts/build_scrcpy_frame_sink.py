@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Build the owned scrcpy frame-sink adapter against pinned scrcpy v3.3.4.
+"""Build the owned frame-sink adapter against the pinned scrcpy v3.3.4 fork.
 
-The adapter links the pinned upstream client subset unmodified (two files are
-copied and patched in the build directory), plus owned code that replaces SDL
-and adds the frame sink. Nothing is installed and nothing outside the build
-directory is written.
+The adapter links a subset of the pinned client sources without patching them,
+plus owned code that replaces SDL and adds the frame sink. Nothing is installed
+and nothing outside the build directory is written.
 
 Every external input is SHA-256 verified against the values recorded here
 before it is used; a mismatch is a hard failure. There is no "trust me" path.
@@ -39,13 +38,13 @@ SCRCPY_ROOT = REPO_ROOT / "thirdparty" / "scrcpy"
 SCRCPY_APP_SRC = SCRCPY_ROOT / "app" / "src"
 OWNED_ROOT = REPO_ROOT / "thirdparty" / "scrcpy-frame-sink"
 OWNED_SRC = OWNED_ROOT / "src"
-OWNED_PATCHES = OWNED_ROOT / "patches"
 OWNED_NOTICES = OWNED_ROOT / "notices"
 OWNED_RELINK = OWNED_ROOT / "relink"
 
-# Pinned upstream identity. Verified before building.
+# The server/JAR and runtime DLLs still come from the upstream release.
+# The client subset is built from the pinned fork.
 SCRCPY_TAG = "v3.3.4"
-SCRCPY_COMMIT = "fb6381f5b9bb96f3fa823d899f4c32de2ec84ab3"
+SCRCPY_COMMIT = "6edb43e8674ae2dbf201a92030451b9447623d67"
 
 # SHA-256 of every external input. These come from upstream's published
 # SHA256SUMS.txt (release artifacts) and from upstream's own dependency build
@@ -113,43 +112,6 @@ UPSTREAM_SOURCES = [
     "sys/win/process.c",
     "sys/win/file.c",
 ]
-
-# Copied into the build directory and patched there; the submodule stays clean.
-PATCHED_FILES = {
-    "server.c": [
-        (
-            '#define SC_DEVICE_SERVER_PATH "/data/local/tmp/scrcpy-server.jar"',
-            '/* gfxrecon: the device-side jar path is owned and configurable, so\n'
-            ' * the adapter never overwrites a jar left by another scrcpy session. */\n'
-            'extern const char *gfxrecon_sc_device_server_path;\n'
-            "#define SC_DEVICE_SERVER_PATH gfxrecon_sc_device_server_path",
-        ),
-        # This use site relies on string-literal concatenation, so it has to be
-        # built at run time. The buffer outlives sc_adb_execute() below.
-        (
-            '    cmd[count++] = "CLASSPATH=" SC_DEVICE_SERVER_PATH;',
-            "    char gfxrecon_classpath[512];\n"
-            "    snprintf(gfxrecon_classpath, sizeof(gfxrecon_classpath),\n"
-            '             "CLASSPATH=%s", SC_DEVICE_SERVER_PATH);\n'
-            "    cmd[count++] = gfxrecon_classpath;",
-        ),
-    ],
-    "demuxer.c": [
-        (
-            "static enum AVCodecID\nsc_demuxer_to_avcodec_id(uint32_t codec_id) {",
-            "extern uint64_t gfxrecon_sc_decoder_max_pixels;\n\n"
-            "static enum AVCodecID\nsc_demuxer_to_avcodec_id(uint32_t codec_id) {",
-        ),
-        (
-            "    codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;",
-            "    codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;\n\n"
-            "    /* gfxrecon: bound decode memory before the decoder allocates. */\n"
-            "    if (gfxrecon_sc_decoder_max_pixels) {\n"
-            "        codec_ctx->max_pixels = (int64_t) gfxrecon_sc_decoder_max_pixels;\n"
-            "    }",
-        ),
-    ],
-}
 
 OWNED_SOURCES = [
     "main.c",
@@ -289,7 +251,6 @@ def verify_pin() -> None:
             + dirty.stdout
         )
 
-    version = (SCRCPY_APP_SRC / "server.c").read_text(encoding="utf-8")
     if SCRCPY_TAG.replace("v", "") not in (SCRCPY_ROOT / "meson.build").read_text(encoding="utf-8"):
         raise SystemExit("scrcpy meson.build does not declare the pinned version")
 
@@ -299,10 +260,8 @@ def prepare_sources(build_src: Path) -> list[Path]:
 
     (build_src / "config.h").write_text(CONFIG_H, encoding="utf-8")
 
-    # Upstream .c files include their headers by bare name, which resolves
-    # relative to the including file. Copy the whole header tree next to the
-    # sources so the patched copies compile exactly like the originals, except
-    # for the headers an owned MSVC-compatible replacement exists for.
+    # Keep the layout of the pinned sources and their quoted includes while
+    # substituting the owned MSVC compatibility headers in the build tree.
     shim_headers = OWNED_SRC / "sc_shim_headers"
     shadowed = {
         header.relative_to(shim_headers).as_posix()
@@ -327,21 +286,10 @@ def prepare_sources(build_src: Path) -> list[Path]:
     for relative in UPSTREAM_SOURCES:
         source = SCRCPY_APP_SRC / relative
         if not source.is_file():
-            raise SystemExit(f"missing pinned upstream source: {source}")
+            raise SystemExit(f"missing pinned client source: {source}")
         target = build_src / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-
-        if relative in PATCHED_FILES:
-            text = source.read_text(encoding="utf-8")
-            for old, new in PATCHED_FILES[relative]:
-                if text.count(old) != 1:
-                    raise SystemExit(
-                        f"owned patch anchor not found exactly once in {relative}: {old[:60]!r}"
-                    )
-                text = text.replace(old, new)
-            target.write_text(text, encoding="utf-8")
-        else:
-            shutil.copyfile(source, target)
+        shutil.copyfile(source, target)
         sources.append(target)
 
     for name in OWNED_SOURCES:

@@ -5,8 +5,10 @@ the Live Inspection GUI. It keeps upstream's capture and transport and adds a
 frame sink at the upstream decoder boundary. It has no window, audio, control,
 recording, playback or input injection.
 
-The pinned scrcpy submodule (`thirdparty/scrcpy`) is never modified. Owned
-generated patches are applied to copies in the build directory only.
+The `thirdparty/scrcpy` submodule pins a client fork based on upstream
+`v3.3.4`. The fork provides the configurable device server path and pre-open
+video decoder pixel limit; the build does not patch those sources. The bundled
+Android server JAR is the unchanged upstream release artifact.
 
 ## Invocation
 
