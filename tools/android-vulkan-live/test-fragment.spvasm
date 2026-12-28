@@ -1,0 +1,35 @@
+; Minimal Vulkan fragment input. No GLSL import or boolean type. A local
+; variable checks that derivatives are inserted after declarations.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in Location 1
+OpDecorate %out Location 0
+OpDecorate %sampler DescriptorSet 0
+OpDecorate %sampler Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%ptr = OpTypePointer UniformConstant %sampled
+%input = OpTypePointer Input %vec2
+%output = OpTypePointer Output %vec4
+%temp = OpTypePointer Function %vec4
+%in = OpVariable %input Input
+%out = OpVariable %output Output
+%sampler = OpVariable %ptr UniformConstant
+%main = OpFunction %void None %fn
+%label = OpLabel
+%local = OpVariable %temp Function
+%uv = OpLoad %vec2 %in
+%tex = OpLoad %sampled %sampler
+%color = OpImageSampleImplicitLod %vec4 %tex %uv
+OpStore %local %color
+%copy = OpLoad %vec4 %local
+OpStore %out %copy
+OpReturn
+OpFunctionEnd

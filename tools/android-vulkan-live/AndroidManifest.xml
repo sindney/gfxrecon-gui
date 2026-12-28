@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.gfxrecon.gui.vklive" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+    <application android:label="GFXReconstruct Live Diagnostics" android:hasCode="false"
+        android:extractNativeLibs="true" android:allowBackup="false"/>
+</manifest>

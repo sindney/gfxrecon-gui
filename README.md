@@ -202,6 +202,7 @@ command schema, or `<command> --help` for command options.
 - [CLI: decode, search, replay and probe](docs/CLI.md)
 - [Build, test and package](docs/BUILD.md)
 - [Android OpenGL ES capture and replay architecture](docs/OPENGL_ARCHITECTURE.md)
+- [Experimental live Vulkan pipeline diagnostics on Android](tools/android-vulkan-live/README.md)
 
 The GUI and CLI share capture/replay services and caches. Original captures are
 preserved; shader replacements and replay outputs are separate artifacts.
