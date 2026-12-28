@@ -147,6 +147,36 @@ public:
     const Json& ValidationReport() const {return validationReport_;}
 #ifdef IMGUI_TEMPLATE_TESTS
     std::filesystem::path PreferencesPathForTests()const{return settingsDir_/"gfxrecon_preferences.json";}
+    bool LiveInspectionOpenForTests() const { return inspection_.has_value(); }
+    const ImageViewer* LiveInspectionScreenForTests() const { return inspection_ ? &inspection_->screen : nullptr; }
+    // Identities Events currently displays, in display order.
+    std::vector<std::string> LiveInspectionVisibleRowsForTests() const { return inspection_ ? inspection_->visible : std::vector<std::string>{}; }
+    auto LiveInspectionSnapshotForTests() const {
+        if (!inspection_) return Json::object();
+        const auto& live = *inspection_;
+        return Json{{"connected",live.connected},{"complete",live.complete},{"programs",live.programs},
+            {"selected",live.selected},{"program",live.program},{"status",live.status},
+            {"screen_samples",live.screenSamples},{"pulse_samples",live.pulseSamples},
+            {"screen_during_pulse",live.pulseActiveAt != std::chrono::steady_clock::time_point{} &&
+                live.screenAt >= live.pulseActiveAt && !live.pulseId.empty()},
+            {"screen_after_pulse",live.screenAt >= live.pulseTerminalAt},
+            {"thumbnail",std::any_of(live.thumbnails.begin(), live.thumbnails.end(),
+                [&](const auto& entry) { return entry.first.rfind(live.selected + '|', 0) == 0 && entry.second.image.Width() > 0; })},
+            {"read_only",live.editor.IsReadOnly()},
+            {"connection",live.connection},{"inventory_error",live.inventoryError},{"selection_error",live.selectionError},
+            {"action",live.actionMessage},{"pulse",live.pulseMessage},
+            {"auto_solid",live.autoSolid},{"auto_solid_owned",live.ownedAutoSolid},
+            // The Program ID palette this window owns: its page, and the slots the agent acknowledged.
+            {"overlay_owned",live.overlayEpoch.has_value()},{"overlay_page",live.overlayPage},
+            {"overlay_pages",live.overlayPageCount},
+            {"overlay_slots", [&] {
+                std::vector<unsigned> slots;
+                if (live.status.is_object())
+                    for (const auto& assignment : live.status.value("program_id_overlay", Json::object()).value("assignments", Json::array()))
+                        slots.push_back(assignment.value("color_slot", 0u));
+                return slots;
+            }()}};
+    }
     void SetDrawDiagnosticErrorForTests(int mode, const std::string& message){diagnosticErrors_[mode]=message;}
     void OpenImageForTests(const ResourceArtifact& asset){pendingImageSelection_=asset.metadata;}
     const Json& ImageMetadataForTests()const{return resourceMetadata_;}
@@ -509,6 +539,8 @@ private:
         // Display names belong to live program identities, not row positions or sort order.
         std::map<std::string, std::string> programNames;
         std::string renameIdentity, renameDraft;
+        // Rows currently shown by Events, in display order, for tests and later swatch mapping.
+        std::vector<std::string> visible;
         uint64_t matched = 0, frame = 0, incomingFrame = 0;
         bool loading = false, complete = false, evidenceRefresh = false;
         TextEditor editor;

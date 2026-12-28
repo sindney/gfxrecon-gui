@@ -31,6 +31,37 @@ tiles and its projected Y values fall between pixel-center rows. The live
 acceptance script compares the device's captured positions with the
 exact saved-draw reference and checks that the fixture image is restored.
 
+Launch with `--args palette` to draw a grid with 32 separately linked programs.
+Run `scripts/gles_live_acceptance.py --palette` to verify the palette, selected
+solid and tint colors, custom stages, and fixed and adaptive checkerboards.
+The first five tiles include stretched, low-range and constant UVs. The script
+records PNGs and rule legends for visual review.
+
+Run `scripts/gles_live_acceptance.py --inspect` to verify the reported varying
+interfaces, inheritance from a fragment shader with multiple inputs, and grouped
+varying differences after an incompatible override.
+
+Run `scripts/gles_live_acceptance.py --textures` to verify GPU-sampled ASTC and
+RGBA8 texture previews and trigger a frame capture with a live shader edit active.
+Run `scripts/gles_live_acceptance.py --replace-texture` to verify the full-size
+export, PNG and ASTC replacement, rejection of a mismatched upload, and restoration
+while a shader edit is active.
+Run `scripts/gles_live_acceptance.py --texture-batch` to verify concurrent
+overrides, selective clearing and rollback for conflicting and invalid batches.
+Run `scripts/gles_live_acceptance.py --inventory` to exercise a 320-program
+draw grid alongside a one-shot program and a bind-only program. The test pages
+the overflow, checks indirect draw accounting, and applies a rule to a program
+outside the ordinary first page.
+Run `scripts/gles_live_acceptance.py --draw-fbo` to verify framebuffer scoping.
+The fixture shares a single program bind across the scene, offscreen
+post-process and final composite draws. It uses a uniform array for clip
+coordinates, and checks that a scoped zero-strength tint preserves the scene.
+The direct and indexed density modes use the same array dependency.
+
+Run the same acceptance script with `--inspect` to check live shader reflection and source export.
+The test checks four distinct sampler types and their texture units, saves original GLSL, and
+applies a custom tint wrapper that calls the original fragment function.
+
 ## Files
 
 | Path | Purpose |

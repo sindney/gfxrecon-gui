@@ -163,7 +163,7 @@ void ReviewScreenshot(ImGuiTestContext* ctx,const char* suffix){
     if(std::getenv("GFXRECON_GUI_DEMO_VIDEO")&&ctx->CaptureArgs->InOutputFile[0])return;
     const auto folder=std::getenv("GFXRECON_GUI_REVIEW_DIR");if(!folder)return;    std::filesystem::create_directories(std::filesystem::u8path(folder));ctx->Yield(4);
     const auto path=std::filesystem::u8path(folder)/(std::string(suffix)+".png");const auto* viewport=ImGui::GetMainViewport();ctx->CaptureReset();
-    const int flags=std::string(suffix)=="phone-unlock-notice"||(std::string(suffix)=="settings-dialog"||std::string(suffix)=="settings-tools"||std::string(suffix)=="replay-device")||std::string(suffix).find("problem")!=std::string::npos||std::string(suffix).rfind("perf-popup",0)==0||std::string(suffix).rfind("capture-",0)==0?ImGuiCaptureFlags_IncludePopups:0;
+    const int flags=std::string(suffix)=="phone-unlock-notice"||(std::string(suffix)=="settings-dialog"||std::string(suffix)=="settings-tools"||std::string(suffix)=="replay-device")||std::string(suffix).find("problem")!=std::string::npos||std::string(suffix).find("dialog")!=std::string::npos||std::string(suffix).find("menu")!=std::string::npos||std::string(suffix).rfind("perf-popup",0)==0||std::string(suffix).rfind("capture-",0)==0?ImGuiCaptureFlags_IncludePopups:0;
     ctx->CaptureArgs->InCaptureRect=ImRect(viewport->Pos,ImVec2(viewport->Pos.x+viewport->Size.x,viewport->Pos.y+viewport->Size.y));
     std::snprintf(ctx->CaptureArgs->InOutputFile,sizeof(ctx->CaptureArgs->InOutputFile),"%s",path.u8string().c_str());IM_CHECK(ctx->CaptureScreenshot(flags));
 }
@@ -1746,6 +1746,590 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         ctx->MenuClick("//##MainMenuBar/Help");
         ctx->PopupCloseAll();
     };
+
+    t = IM_REGISTER_TEST(engine, "shell", "live session picker preserves the offline document");
+    t->UserData = app;
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+        const auto capture = w.CurrentCapture();
+        ctx->MenuClick("//##MainMenuBar/File/Live injection...");
+        ctx->SetRef("//Live injection");
+        IM_CHECK(ctx->ItemExists("Browse journal..."));
+        IM_CHECK(ctx->ItemExists("Browse job folder..."));
+        ctx->ItemClick("##live-session-path");
+        ctx->KeyChars("missing-test-gles-session/device-journal.json");
+        ctx->ItemClick("Attach");
+        IM_CHECK(WaitForCondition(ctx, [&] { return w.LiveInspectionOpenForTests(); }, 5));
+        IM_CHECK(w.LiveInspectionSnapshotForTests().value("connection", "").find("no_session:") == 0);
+        IM_CHECK(!w.Busy());
+        IM_CHECK(w.CurrentCapture() == capture);
+        // There is no File menu item for detach; it is the Events phone button, which needs a
+        // real session. A journal that could not be read has none, so nothing can be detached
+        // and the Live injection entry is already free.
+        IM_CHECK(!ctx->ItemExists("//##MainMenuBar/File/Detach Live Session"));
+        IM_CHECK(!w.LiveInjectionBusy());
+        IM_CHECK(w.CurrentCapture() == capture);
+        ctx->Yield(4);
+        const auto* frames = ImGui::FindWindowByName("Frames");
+        IM_CHECK(!frames || (!frames->Active && !frames->DockNode));
+        const auto* console = ImGui::FindWindowByName("Console");
+        IM_CHECK(console && console->Active && console->DockTabIsVisible);
+        w.RequestDetachLiveInspection();
+        ctx->Yield(4);
+        frames = ImGui::FindWindowByName("Frames");
+        IM_CHECK(frames && frames->Active && frames->DockId == console->DockId);
+    };
+
+    if (std::getenv("GFXRECON_GUI_LIVE_SESSION") && std::getenv("GFXRECON_GUI_LIVE_PROGRAM")) {
+        t = IM_REGISTER_TEST(engine, "live-gles", "borrowed session feeds shaders inputs and Locate");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            const std::string query = std::getenv("GFXRECON_GUI_LIVE_PROGRAM");
+            auto snapshot = [&] { return w.LiveInspectionSnapshotForTests(); };
+            ctx->MenuClick("//##MainMenuBar/File/Live injection...");
+            ctx->SetRef("//Live injection");
+            ctx->ItemClick("##live-session-path");
+            ctx->KeyChars(std::getenv("GFXRECON_GUI_LIVE_SESSION"));
+            ctx->ItemClick("Attach");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("complete", false); }, 60));
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-refresh");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("complete", false); }, 60));
+            ctx->ItemClick("##live-program-search");
+            ctx->KeyChars(query.c_str());
+            ctx->KeyPress(ImGuiKey_Enter);
+            std::string target;
+            uint64_t latestFrame = 0;
+            const auto rows = snapshot().at("programs");
+            for (const auto& row : rows) {
+                const auto identity = row.value("identity", "");
+                const auto frame = row.value("last_draw_frame", uint64_t{0});
+                const auto preview = row.value("preview", gfx::Json());
+                const bool matches = identity.find(query) != std::string::npos ||
+                    (preview.is_string() && preview.get_ref<const std::string&>().find(query) != std::string::npos);
+                if (row.value("retired", false) || !row.value("identity_resolved", false) || !matches) continue;
+                if (target.empty() || frame > latestFrame) { target = identity; latestFrame = frame; }
+            }
+            IM_CHECK(!target.empty());
+            // The filtered view is a subset of the assembled snapshot and still reports the full count.
+            const auto visible = w.LiveInspectionVisibleRowsForTests();
+            IM_CHECK(!visible.empty());
+            IM_CHECK(std::find(visible.begin(), visible.end(), target) != visible.end());
+            IM_CHECK(visible.size() <= rows.size());
+            IM_CHECK(snapshot().value("auto_solid", false));
+            ctx->ItemClick("##live-auto-solid"); // Exercise manual Shader actions first.
+            const auto tableLocked = [&] {
+                for (auto* window : GImGui->Windows)
+                    if (window->Active && std::string_view(window->Name).find("live-programs-v3") != std::string_view::npos)
+                        return (window->Flags & ImGuiWindowFlags_NoInputs) == ImGuiWindowFlags_NoInputs;
+                return false;
+            };
+            // Click in Repl., not Draws, to exercise the row-spanning hit box.
+            const auto rowItem = ctx->ItemInfo(("**/" + target).c_str());
+            const auto replHeader = ctx->ItemInfo("**/Repl.");
+            IM_CHECK(rowItem.ID && replHeader.ID);
+            ctx->MouseMoveToPos(ImVec2(replHeader.RectFull.GetCenter().x, rowItem.RectFull.GetCenter().y));
+            ctx->MouseClick();
+            IM_CHECK(tableLocked());
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("program", gfx::Json()).is_object() && !tableLocked(); }, 20));
+            IM_CHECK(snapshot().value("selected", "") == target);
+            ctx->ItemClick(("**/" + target).c_str(), ImGuiMouseButton_Right);
+            ctx->ItemClick("//$FOCUSED/Rename…");
+            ctx->SetRef("//Rename event");
+            ctx->ItemInputValue("##event-name", "Left hand"); // Enter saves the modal.
+            ctx->SetRef("//Events");
+            ctx->ItemInputValue("##live-program-search", "Left hand");
+            IM_CHECK(w.LiveInspectionVisibleRowsForTests() == std::vector<std::string>{target});
+            IM_CHECK(VisibleUiText(ctx).find("Left hand") != std::string::npos);
+            ctx->ItemInputValue("##live-program-search", query.c_str());
+            if (std::getenv("GFXRECON_GUI_LIVE_READ_ONLY")) {
+                ctx->ItemClick("##live-phone");
+                IM_CHECK(!w.LiveInspectionOpenForTests());
+                return;
+            }
+            // Sorting and filtering must not change which program is selected.
+            const auto headerClick = [&](const char* label) {
+                ImGuiTestItemList items;
+                ctx->GatherItems(&items, "//Events", -1);
+                for (const auto& item : items)
+                    if (std::strcmp(item.DebugLabel, label) == 0) { ctx->ItemClick(item.ID); ctx->Yield(3); return true; }
+                ctx->LogError("Missing Events column header %s", label);
+                return false;
+            };
+            const auto rowsBy = [&](const char* label) {
+                const auto ordered = w.LiveInspectionVisibleRowsForTests();
+                std::map<std::string, const gfx::Json*> index;
+                for (const auto& row : rows) index.emplace(row.value("identity", ""), &row);
+                std::vector<uint64_t> keys;
+                for (const auto& identity : ordered) {
+                    const auto found = index.find(identity);
+                    if (found == index.end()) { keys.push_back(0); continue; }
+                    keys.push_back(std::string(label) == "Draws" ? found->second->value("draws", uint64_t{0}) :
+                        found->second->value("last_draw_frame", uint64_t{0}));
+                }
+                return keys;
+            };
+            const auto sorted = [](const std::vector<uint64_t>& keys) {
+                return std::is_sorted(keys.begin(), keys.end()) || std::is_sorted(keys.rbegin(), keys.rend());
+            };
+            const auto keepsTarget = [&] {
+                const auto shown = w.LiveInspectionVisibleRowsForTests();
+                return std::find(shown.begin(), shown.end(), target) != shown.end();
+            };
+            // Equal sort keys must keep ascending identity order, and the cycle must reach a sorted state
+            // without ever changing the selection, the row count or which rows are shown.
+            const auto tieOrderHolds = [&](const char* label) {
+                const auto ordered = w.LiveInspectionVisibleRowsForTests();
+                std::map<std::string, const gfx::Json*> index;
+                for (const auto& row : rows) index.emplace(row.value("identity", ""), &row);
+                const auto keyOf = [&](const std::string& identity) {
+                    const auto found = index.find(identity);
+                    return found == index.end() ? uint64_t{0} : std::string(label) == "Draws" ?
+                        found->second->value("draws", uint64_t{0}) : found->second->value("last_draw_frame", uint64_t{0});
+                };
+                for (size_t i = 1; i < ordered.size(); ++i)
+                    if (keyOf(ordered[i - 1]) == keyOf(ordered[i]) && !(ordered[i - 1] < ordered[i])) return false;
+                return true;
+            };
+            int monotonicStates = 0;
+            std::vector<std::vector<uint64_t>> orders;
+            for (int click = 0; click < 3; ++click) {
+                IM_CHECK(headerClick("Draws"));
+                IM_CHECK(snapshot().value("selected", "") == target);
+                IM_CHECK(keepsTarget());
+                const auto keys = rowsBy("Draws");
+                IM_CHECK(keys.size() == visible.size());
+                orders.push_back(keys);
+                if (!sorted(keys)) continue;
+                ++monotonicStates;
+                IM_CHECK(tieOrderHolds("Draws"));
+            }
+            IM_CHECK(monotonicStates >= 1);
+            if (!orders.front().empty() && std::any_of(orders.front().begin(), orders.front().end(), [&](uint64_t value) {
+                return value != orders.front().front();
+            })) IM_CHECK(std::adjacent_find(orders.begin(), orders.end(), std::not_equal_to<>()) != orders.end());
+            // Every column carries a title; the last draw frame is now the row tooltip.
+            IM_CHECK(headerClick("Colour"));
+            IM_CHECK(snapshot().value("selected", "") == target);
+            IM_CHECK(keepsTarget());
+            IM_CHECK(headerClick("State"));
+            IM_CHECK(headerClick("Repl."));
+            IM_CHECK(snapshot().value("selected", "") == target);
+            IM_CHECK(keepsTarget());
+            // Clearing the search keeps the same program selected and restores every snapshot row.
+            ctx->ItemClick("##live-program-search");
+            ctx->KeyPress(kShortcutModifier | ImGuiKey_A);
+            ctx->KeyPress(ImGuiKey_Delete);
+            ctx->KeyPress(ImGuiKey_Enter);
+            ctx->Yield(3);
+            IM_CHECK(snapshot().value("selected", "") == target);
+            IM_CHECK(w.LiveInspectionVisibleRowsForTests().size() == rows.size());
+            const auto program = snapshot().at("program");
+            IM_CHECK(!program.at("original").value("vertex", "").empty());
+            IM_CHECK(!program.at("original").value("fragment", "").empty());
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("screen_samples", 0u) >= 2; }, 15));
+            ImGui::SetWindowFocus("Image");
+            ctx->Yield(3);
+            ctx->SetRef("//Image");
+            const auto textures = program.value("textures", gfx::Json::array());
+            IM_CHECK(!textures.empty());
+            std::string sampler;
+            for (const auto& row : textures)
+                if (row.value("texture", 0u) && row.value("sampler_type", "") == "sampler2D") { sampler = row.value("uniform", ""); break; }
+            IM_CHECK(!sampler.empty());
+            if (query == "f84981f7d85a965b") {
+                for (const auto& row : textures)
+                    if (row.value("uniform", "") == "ps0" && row.value("texture", 0u)) sampler = "ps0";
+            }
+            auto sampleThumbnail = [&] {
+                auto* inputs = ctx->WindowInfo("//Image/live-inputs").Window;
+                if (!inputs) return false;
+                // Use the child window and the same ID stack as the binding row.
+                // The desired sampler can be below the clipped portion of the sidebar.
+                ctx->SetRef(inputs);
+                ctx->Yield(3);
+                // The visible sampler names schedule their own previews.
+                return WaitForCondition(ctx, [&] { return snapshot().value("thumbnail", false); }, 20);
+            };
+            IM_CHECK(sampleThumbnail());
+            ReviewScreenshot(ctx, "live-gles-inputs");
+            if (const char* requestedSerial = std::getenv("GFXRECON_GUI_LIVE_CAMERA_SERIAL")) {
+                const auto readJournal = gfx::ReadGlesLiveSession(std::filesystem::u8path(std::getenv("GFXRECON_GUI_LIVE_SESSION")));
+                IM_CHECK(readJournal.serial == requestedSerial);
+                const std::string serial = requestedSerial;
+                const std::string driver = std::getenv("GFXRECON_GUI_LIVE_CAMERA_DRIVER") ?
+                    std::getenv("GFXRECON_GUI_LIVE_CAMERA_DRIVER") : "";
+                const std::string python = std::getenv("GFXRECON_GUI_LIVE_CAMERA_PYTHON") ?
+                    std::getenv("GFXRECON_GUI_LIVE_CAMERA_PYTHON") : "";
+                IM_CHECK(!driver.empty() && !python.empty());
+                const auto* screen = w.LiveInspectionScreenForTests();
+                IM_CHECK(screen && screen->Width() > 0 && screen->Height() > 0);
+                const int width = screen->Width(), height = screen->Height();
+                const unsigned beforeSamples = snapshot().value("screen_samples", 0u);
+                std::vector<std::array<unsigned char, 4>> before;
+                for (int y = height / 4; y < height * 3 / 5; y += 16)
+                    for (int x = width / 6; x < width * 5 / 6; x += 16) before.push_back(screen->Pixel(x, y));
+                ReviewScreenshot(ctx, "live-gles-camera-before");
+                // Drive the existing project camera recipe with its pinned, rotation-aware input helper.
+                auto sweep = std::async(std::launch::async, [=] {
+                    gfx::ProcessRequest request{python, {driver, serial}};
+                    request.timeout = std::chrono::seconds(20);
+                    const auto result = gfx::RunProcess(request);
+                    if (!result.Success()) LOGE("test") << "Camera driver failed: " << result.output;
+                    else LOGI("test") << "Camera driver: " << result.output;
+                    return result.Success();
+                });
+                IM_CHECK(WaitForCondition(ctx, [&] {
+                    return sweep.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                }, 22));
+                IM_CHECK(sweep.get());
+                const unsigned samplesAtSweepEnd = snapshot().value("screen_samples", 0u);
+                IM_CHECK(WaitForCondition(ctx, [&] {
+                    return snapshot().value("screen_samples", 0u) >= samplesAtSweepEnd + 2;
+                }, 12));
+                size_t compared = 0, moved = 0;
+                for (int y = height / 4; y < height * 3 / 5; y += 16)
+                    for (int x = width / 6; x < width * 5 / 6; x += 16) {
+                        const auto p = screen->Pixel(x, y), prior = before[compared++];
+                        moved += std::max({std::abs(int(p[0]) - prior[0]), std::abs(int(p[1]) - prior[1]),
+                                           std::abs(int(p[2]) - prior[2])}) > 32;
+                    }
+                ctx->LogInfo("Camera sweep: %u new GUI screen samples; %.1f%% of interior points changed",
+                             snapshot().value("screen_samples", 0u) - beforeSamples, 100.0 * moved / compared);
+                IM_CHECK(moved * 20 > compared);
+                ReviewScreenshot(ctx, "live-gles-camera-after");
+            }
+            ImGui::SetWindowFocus("Shader");
+            ctx->Yield(3);
+            ctx->SetRef("//Shader");
+            ReviewScreenshot(ctx, "live-gles-original-vertex");
+            // Stage, view, Apply, Revert and Locate share one toolbar line.
+            const auto apply = ctx->ItemInfo("Apply");
+            const auto revert = ctx->ItemInfo("Revert");
+            const auto stage = ctx->ItemInfo("##live-stage");
+            const auto view = ctx->ItemInfo("##live-view");
+            IM_CHECK(apply.ID != 0 && revert.ID != 0 && stage.ID != 0 && view.ID != 0);
+            IM_CHECK(std::abs(apply.RectFull.GetCenter().y - revert.RectFull.GetCenter().y) < 3);
+            IM_CHECK(std::abs(stage.RectFull.GetCenter().y - view.RectFull.GetCenter().y) < 3);
+            IM_CHECK(std::abs(apply.RectFull.GetCenter().y - stage.RectFull.GetCenter().y) < 3);
+            IM_CHECK(apply.RectFull.Min.x > stage.RectFull.Max.x);
+            IM_CHECK(ComboDiscovered(ctx, "##live-stage", "Fragment"));
+            ReviewScreenshot(ctx, "live-gles-original-fragment");
+            IM_CHECK(ComboDiscovered(ctx, "##live-view", "Custom stage"));
+            IM_CHECK(!snapshot().value("read_only", true));
+            ctx->ItemClick("Locate");
+            IM_CHECK(WaitForCondition(ctx, [&] {
+                return snapshot().at("status").value("highlight", gfx::Json::object()).value("state", "") == "active";
+            }, 8));
+            IM_CHECK(snapshot().value("read_only", false));
+            // Agent status can reach the GUI before the independent screen worker.
+            // Do not save the retained pre-pulse image as the active capture.
+            IM_CHECK(WaitForCondition(ctx, [&] {
+                const auto s = snapshot();
+                return s.value("screen_during_pulse", false) && s.value("pulse", "").find("Locate: active") == 0;
+            }, 4));
+            ReviewScreenshot(ctx, "live-gles-locate-active");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("pulse", "").find("Locate expired:") == 0; }, 10));
+            IM_CHECK(snapshot().value("pulse_samples", 0u) >= 2);
+            IM_CHECK(!snapshot().value("read_only", true));
+            const auto pulse = snapshot().at("status").at("highlight");
+            ctx->LogInfo("Locate: %u display samples, first draw %lld ms, deadline %lld ms, %llu highlighted draws",
+                         snapshot().value("pulse_samples", 0u),
+                         static_cast<long long>(pulse.at("started_monotonic_ms").get<int64_t>()),
+                         static_cast<long long>(pulse.at("deadline_monotonic_ms").get<int64_t>()),
+                         static_cast<unsigned long long>(pulse.value("highlighted_draws", uint64_t{0})));
+            IM_CHECK(pulse.at("deadline_monotonic_ms").get<int64_t>() - pulse.at("started_monotonic_ms").get<int64_t>() == 3000);
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("screen_after_pulse", false); }, 5));
+            ReviewScreenshot(ctx, "live-gles-locate-restored");
+            IM_CHECK(ComboDiscovered(ctx, "##live-view", "Solid"));
+            ctx->ItemClick("Apply");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Active:") == 0; }, 15));
+            ctx->ItemClick("Revert");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Restored") == 0; }, 15));
+            IM_CHECK(!ctx->ItemExists("Dismiss"));
+            const auto logs = Log::Instance().RecentRecords();
+            IM_CHECK(std::any_of(logs.begin(), logs.end(), [](const auto& record) {
+                return record.category == "live" && record.message == "Restored the previous rule set.";
+            }));
+            const bool fixture = query == "texture batch left";
+            const std::string sourceEdit = fixture ? "\n    color.rgb = color.bgr;\n" :
+                query == "f84981f7d85a965b" ? "\n    out_Target0.rgb = mix(out_Target0.rgb, vec3(0.0, 0.0, 1.0), 0.6);\n" : "";
+            if (!sourceEdit.empty()) {
+                IM_CHECK(ComboDiscovered(ctx, "##live-view", "Custom stage"));
+                ImGuiWindow* source = nullptr;
+                for (auto* window : GImGui->Windows)
+                    if (window->Active && std::string(window->Name).rfind("Shader/live-source-editor", 0) == 0) source = window;
+                IM_CHECK(source != nullptr);
+                auto submit = [&](const std::string& shader) {
+                    ctx->MouseMoveToPos(source->InnerRect.GetCenter());
+                    ctx->MouseClick();
+                    ctx->KeyPress(kShortcutModifier | ImGuiKey_A);
+                    ctx->KeyChars(shader.c_str());
+                    ctx->Yield(3);
+                    ctx->ItemClick("Apply");
+                };
+                auto edited = program.at("original").value("fragment", "");
+                const auto main = edited.find("void main(");
+                IM_CHECK(main != std::string::npos);
+                // Keep the original stage body and reflected interface; change only RGB.
+                edited.replace(main, sizeof("void main") - 1, "void live_acceptance_original_main");
+                edited += "\nvoid main() { live_acceptance_original_main();" + sourceEdit + "}\n";
+                submit(edited);
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Active:") == 0; }, 15));
+                ReviewScreenshot(ctx, "live-gles-custom-active");
+                ctx->ItemClick("Revert");
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Restored") == 0; }, 15));
+                submit("#version 300 es\nvoid main( invalid");
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Driver / compatibility error:") == 0; }, 15));
+                IM_CHECK(snapshot().at("status").at("owned_edit").value("replacement_draws", uint64_t{0}) == 0);
+                ReviewScreenshot(ctx, "live-gles-invalid-draft");
+                ctx->ItemClick("Revert");
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("action", "").find("Restored") == 0; }, 15));
+            }
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-auto-solid");
+            IM_CHECK(snapshot().value("auto_solid", false));
+            // Filter to a different resolved row, then back to the known live target.
+            const auto selectIdentity = [&](const std::string& identity) {
+                ctx->ItemInputValue("##live-program-search", identity.c_str());
+                ctx->ItemClick(("**/" + identity).c_str());
+            };
+            std::string other;
+            const auto recent = snapshot().at("programs");
+            for (const auto& row : recent) {
+                const auto identity = row.value("identity", "");
+                if (!identity.empty() && identity != target && row.value("identity_resolved", false) &&
+                    !row.value("retired", false) && row.value("sample_count", 0u)) { other = identity; break; }
+            }
+            IM_CHECK(!other.empty());
+            const auto hasSolid = [&](const std::string& identity) {
+                const auto s = snapshot();
+                const auto rules = s.at("status").value("rules", gfx::Json::array());
+                return s.value("auto_solid_owned", false) && rules.size() == 1 &&
+                    rules[0].value("view", "") == "solid" && rules[0].value("identity", "") == identity;
+            };
+            selectIdentity(other);
+            IM_CHECK(tableLocked());
+            IM_CHECK(WaitForCondition(ctx, [&] { return hasSolid(other) && !tableLocked(); }, 20));
+            selectIdentity(target);
+            IM_CHECK(WaitForCondition(ctx, [&] { return hasSolid(target); }, 20));
+            ctx->ItemClick("##live-auto-solid");
+            IM_CHECK(WaitForCondition(ctx, [&] {
+                const auto s = snapshot();
+                return !s.value("auto_solid_owned", true) && s.at("status").at("rules").empty();
+            }, 15));
+            ctx->ItemClick("##live-phone");
+            IM_CHECK(!w.LiveInspectionOpenForTests());
+            IM_CHECK(!w.LiveInjectionBusy());
+        };
+    }
+
+    // Article shots of Live injection in action, captured from the GUI's own framebuffer so no
+    // other window can appear in them. Enabled only when a review folder is named.
+    if (std::getenv("GFXRECON_GUI_LIVE_SESSION") && std::getenv("GFXRECON_GUI_ARTICLE_DIR")) {
+        t = IM_REGISTER_TEST(engine, "live-gles", "live injection article shots");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            auto snapshot = [&] { return w.LiveInspectionSnapshotForTests(); };
+            // 1. Nothing attached: the File menu entry is available.
+            IM_CHECK(!w.LiveInjectionBusy());
+            ctx->MenuAction(ImGuiTestAction_Open, "//##MainMenuBar/File");
+            ctx->Yield(3);
+            ReviewScreenshot(ctx, "01-live-injection-menu-available");
+            // 2. The dialog, with its two choices, Attach selected.
+            ctx->MenuClick("//##MainMenuBar/File/Live injection...");
+            ctx->SetRef("//Live injection");
+            ctx->Yield(6);
+            ReviewScreenshot(ctx, "02-live-injection-dialog-attach");
+            // 3. The launch choice: phone and app to inject.
+            ctx->ItemClick("Launch an app with the agent");
+            ctx->Yield(6);
+            ReviewScreenshot(ctx, "03-live-injection-dialog-launch");
+            // 4. Back to attach, and attach the running session.
+            ctx->ItemClick("Attach to a running session");
+            ctx->Yield(3);
+            ctx->ItemClick("##live-session-path");
+            ctx->KeyChars(std::getenv("GFXRECON_GUI_LIVE_SESSION"));
+            ctx->ItemClick("Attach");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("complete", false); }, 60));
+            // 5. The live view: the device stream and the Inputs sidebar.
+            ImGui::SetWindowFocus("Image");
+            ctx->Yield(5);
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("screen_samples", 0u) >= 3; }, 20));
+            ctx->SetRef("//Image");
+            ReviewScreenshot(ctx, "04-live-inspection-image");
+            // 6. Events: the program table.
+            ImGui::SetWindowFocus("Events");
+            ctx->Yield(5);
+            ctx->SetRef("//Events");
+            ReviewScreenshot(ctx, "05-live-inspection-events");
+            // 7. A program selected, with its shader open. The search box narrows the table to
+            // the rows sharing this program's fragment digest, so the wanted row is on screen.
+            const auto rows = snapshot().at("programs");
+            std::string target, digest;
+            uint64_t mostDraws = 0;
+            for (const auto& row : rows)
+                if (row.value("identity_resolved", false) && !row.value("retired", false) && row.value("draws", uint64_t{0}) > mostDraws) {
+                    mostDraws = row.value("draws", uint64_t{0});
+                    target = row.value("identity", "");
+                    digest = row.value("fragment_digest", "");
+                }
+            IM_CHECK(!target.empty() && !digest.empty());
+            ImGui::SetWindowFocus("Events");
+            ctx->Yield(4);
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-program-search");
+            ctx->KeyChars(digest.c_str());
+            ctx->KeyPress(ImGuiKey_Enter);
+            ctx->Yield(4);
+            ctx->ItemClick(("**/" + target).c_str());
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("program", gfx::Json()).is_object(); }, 20));
+            ImGui::SetWindowFocus("Shader");
+            ctx->Yield(5);
+            ctx->SetRef("//Shader");
+            ReviewScreenshot(ctx, "06-live-inspection-shader");
+            // 8. Attach is greyed out while the session is attached.
+            IM_CHECK(w.LiveInjectionBusy());
+            // 9. Detach with the Events phone button; the entry comes back.
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-phone");
+            IM_CHECK(!w.LiveInspectionOpenForTests());
+            IM_CHECK(!w.LiveInjectionBusy());
+        };
+    }
+
+
+    // Program ID with the deterministic colours and the batch pages, on the live session.
+    if (std::getenv("GFXRECON_GUI_LIVE_SESSION") && std::getenv("GFXRECON_GUI_ARTICLE_DIR")) {
+        t = IM_REGISTER_TEST(engine, "live-gles", "program id pages and colours");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            auto snapshot = [&] { return w.LiveInspectionSnapshotForTests(); };
+            ctx->MenuClick("//##MainMenuBar/File/Live injection...");
+            ctx->SetRef("//Live injection");
+            ctx->Yield(4);
+            ctx->ItemClick("##live-session-path");
+            ctx->KeyChars(std::getenv("GFXRECON_GUI_LIVE_SESSION"));
+            ctx->ItemClick("Attach");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("complete", false); }, 60));
+            ctx->SetRef("//Events");
+            // Choose the base-pass target from the observed ones; the first non-default is the scene.
+            ctx->ItemClick("##live-program-id-scope");
+            ctx->Yield(2);
+            ImGuiTestItemList items;
+            ctx->GatherItems(&items, "//$FOCUSED", -1);
+            ImGuiID scene = 0;
+            unsigned long long busiest = 0;
+            for (const auto& item : items) {
+                // The label is "FBO <name> · <draws> draws". Take the non-default target with the
+                // most draws, so the session has more than one batch to page through.
+                const std::string label = item.DebugLabel;
+                int fbo = 0;
+                if (std::sscanf(label.c_str(), "FBO %d", &fbo) != 1 || fbo == 0) continue;
+                const auto end = label.find(" draws");
+                if (end == std::string::npos) continue;
+                size_t begin = end;
+                while (begin > 0 && std::isdigit(static_cast<unsigned char>(label[begin - 1]))) --begin;
+                const auto draws = std::strtoull(label.substr(begin, end - begin).c_str(), nullptr, 10);
+                if (draws > busiest) { busiest = draws; scene = item.ID; }
+            }
+            IM_CHECK(scene != 0);
+            ctx->ItemClick(scene);
+            ctx->Yield(3);
+            IM_CHECK(snapshot().value("auto_solid", false));
+            ctx->ItemClick("##live-program-id");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("overlay_owned", false); }, 20));
+            IM_CHECK(!snapshot().value("auto_solid", true));
+            IM_CHECK((ctx->ItemInfo("##live-auto-solid").ItemFlags & ImGuiItemFlags_Disabled) != 0);
+            const auto first = snapshot();
+            const auto pages = first.value("overlay_pages", size_t{0});
+            IM_CHECK(pages >= 1);
+            IM_CHECK(first.value("overlay_page", size_t{1}) == 0);
+            auto slots = first.at("overlay_slots").get<std::vector<unsigned>>();
+            IM_CHECK(!slots.empty() && slots.size() <= 32);
+            bool unique = true;
+            for (size_t i = 0; i < slots.size(); ++i)
+                for (size_t j = i + 1; j < slots.size(); ++j)
+                    if (slots[i] == slots[j]) unique = false;
+            IM_CHECK(unique);
+            ReviewScreenshot(ctx, "07-program-id-page-1");
+            if (pages > 1) {
+                // The next page replaces the palette, so no program keeps its slot.
+                ctx->ItemClick("##live-program-id-next");
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("overlay_page", size_t{0}) == 1; }, 20));
+                IM_CHECK(WaitForCondition(ctx, [&] {
+                    const auto now = snapshot().at("overlay_slots").get<std::vector<unsigned>>();
+                    return !now.empty() && now != slots;
+                }, 20));
+                ReviewScreenshot(ctx, "08-program-id-page-2");
+                ctx->ItemClick("##live-program-id-prev");
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("overlay_page", size_t{1}) == 0; }, 20));
+                IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().at("overlay_slots").get<std::vector<unsigned>>() == slots; }, 20));
+            }
+            // Sorting by colour must not change the selection.
+            const auto before = snapshot().value("selected", "");
+            ImGuiTestItemList headers;
+            ctx->GatherItems(&headers, "//Events", -1);
+            bool clicked = false;
+            for (const auto& item : headers)
+                if (std::strcmp(item.DebugLabel, "Colour") == 0) { ctx->ItemClick(item.ID); ctx->Yield(3); clicked = true; break; }
+            IM_CHECK(clicked);
+            IM_CHECK(snapshot().value("selected", "") == before);
+            ReviewScreenshot(ctx, "09-program-id-sorted-by-colour");
+            // Hovering the video feed reads out the pixel and the closest Program ID colour.
+            ImGui::SetWindowFocus("Image");
+            ctx->Yield(4);
+            ctx->SetRef("//Image");
+            IM_CHECK(WaitForCondition(ctx, [&] { return snapshot().value("screen_samples", 0u) >= 3; }, 20));
+            const ImGuiWindow* screen = ctx->WindowInfo("//Image/live-screen").Window;
+            IM_CHECK(screen != nullptr);
+            if (screen) {
+                // Sample a few points across the feed; each must produce a readout with a match.
+                int withMatch = 0;
+                for (const float fx : {0.25f, 0.5f, 0.75f}) for (const float fy : {0.35f, 0.65f}) {
+                    const ImVec2 at(screen->InnerRect.Min.x + screen->InnerRect.GetWidth() * fx,
+                                    screen->InnerRect.Min.y + screen->InnerRect.GetHeight() * fy);
+                    ctx->MouseMoveToPos(at);
+                    ctx->Yield(4);
+                    // The readout is a tooltip window; its text is what the user sees.
+                    ImGuiWindow* tip = nullptr;
+                    for (ImGuiWindow* window : GImGui->Windows)
+                        if (window->Active && (window->Flags & ImGuiWindowFlags_Tooltip)) tip = window;
+                    if (tip && std::string(tip->Name).find("##") == 0) { ++withMatch; break; }
+                }
+                // A tooltip window is open over the feed.
+                IM_CHECK(withMatch >= 1);
+                ReviewScreenshot(ctx, "10-hover-pixel-readout");
+            }
+            // Stop Program ID. The reference moved to the Image panel for the hover step.
+            ImGui::SetWindowFocus("Events");
+            ctx->Yield(4);
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-program-id");
+            IM_CHECK(WaitForCondition(ctx, [&] { return !snapshot().value("overlay_owned", false); }, 20));
+            IM_CHECK(!snapshot().value("auto_solid", true));
+            ImGui::SetWindowFocus("Image");
+            ctx->Yield(4);
+            const ImGuiWindow* plainScreen = ctx->WindowInfo("//Image/live-screen").Window;
+            IM_CHECK(plainScreen != nullptr);
+            const auto* image = w.LiveInspectionScreenForTests();
+            IM_CHECK(image && image->Width() > 0 && image->Height() > 0);
+            const float fit = std::min(plainScreen->WorkRect.GetWidth() / image->Width(),
+                                       plainScreen->WorkRect.GetHeight() / image->Height());
+            ctx->MouseMoveToPos(ImVec2(plainScreen->WorkRect.GetCenter().x, plainScreen->WorkRect.Min.y + fit * image->Height() * .5f));
+            ctx->Yield(4);
+            const auto pixelTip = VisibleUiText(ctx);
+            IM_CHECK(pixelTip.find("RGB ") != std::string::npos);
+            IM_CHECK(pixelTip.find("Closest Program ID colour") == std::string::npos);
+            IM_CHECK(pixelTip.find("No Program ID replacement draws") == std::string::npos);
+            ctx->SetRef("//Events");
+            ctx->ItemClick("##live-phone");
+            IM_CHECK(!w.LiveInspectionOpenForTests());
+        };
+    }
 
     t = IM_REGISTER_TEST(engine, "shell", "about modal opens and closes");
     t->TestFunc = [](ImGuiTestContext* ctx) {

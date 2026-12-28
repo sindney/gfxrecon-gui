@@ -29,6 +29,7 @@
 #include <cstring>
 #include <ctime>
 #include <array>
+#include <algorithm>
 #include <vector>
 #include <cstddef>
 #include <string>
@@ -82,13 +83,40 @@ const GLfloat kDensityVertices[] = {
 const char* kDensityVertexSource = R"(#version 300 es
 in vec4 a_position;
 out vec2 v_uv;
-void main() { gl_Position = a_position; v_uv = a_position.xy * 0.5 + 0.5; }
+uniform vec4 u_clip[2];
+void main() { gl_Position = a_position * u_clip[1] + u_clip[0]; v_uv = a_position.xy * 0.5 + 0.5; }
 )";
 const char* kDensityFragmentSource = R"(#version 300 es
 precision mediump float;
 in vec2 v_uv;
 out vec4 color;
 void main() { color = vec4(v_uv, 0.2, 1.0); }
+)";
+
+constexpr size_t kPalettePrograms = 32;
+constexpr size_t kCoveragePrograms = 320;
+const GLfloat kPaletteQuad[] = {
+    -0.92f, -0.87f, 0, 0.92f, -0.87f, 0, 0.92f, 0.87f, 0,
+    -0.92f, -0.87f, 0, 0.92f, 0.87f, 0, -0.92f, 0.87f, 0,
+};
+const char* kPaletteVertexSource = R"(#version 300 es
+in vec4 a_position;
+uniform vec2 u_uv_scale;
+out vec2 v_uv1;
+out vec2 v_uv0;
+void main() {
+    gl_Position = a_position;
+    v_uv1 = a_position.yx * 0.5 + 0.5;
+    v_uv0 = (a_position.xy * 0.5 + 0.5) * u_uv_scale;
+}
+)";
+const char* kPaletteFragmentSource = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv1;
+in vec2 v_uv0;
+uniform float u_gain;
+out vec4 color;
+void main() { color = vec4(vec3(fract(v_uv0.x * 0.85 + v_uv1.x * 0.15)) * u_gain, 1.0); }
 )";
 
 struct Fixture {
@@ -101,6 +129,13 @@ struct Fixture {
     bool inspection_native_multi=false;
     bool inspection_pipeline=false;
     bool inspection_occluded=false;
+    bool inspection_astc=false;
+    bool inspection_texture_replace=false;
+    bool inspection_texture_batch = false;
+    GLuint batch_second_program = 0, batch_textures[2]{};
+    bool draw_fbo_fixture = false;
+    GLuint pass_fbos[2]{}, pass_textures[2]{};
+    GLint pass_uniform = -1;
     GLuint inspection_vertex_program=0,inspection_program_pipeline=0;
     GLuint inspection_commands=0,inspection_compute=0;
     void (*inspection_multi)(GLenum,const void*,GLsizei,GLsizei)=nullptr;
@@ -118,6 +153,10 @@ struct Fixture {
     GLuint vertex_buffer = 0;
     GLuint density_indices = 0;
     bool density = false, density_indexed = false;
+    bool palette = false;
+    bool inventory = false;
+    std::vector<GLuint> palette_programs;
+    GLuint inventory_indirect = 0;
     GLint position_attribute = -1;
     GLint phase_uniform = -1;
     GLint color_uniform = -1;
@@ -189,34 +228,40 @@ GLuint compile_shader(GLenum type, const char* source) {
     return shader;
 }
 
-#include "inspection.hpp"
-
-bool create_program(Fixture* fixture) {
-    GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, fixture->density ? kDensityVertexSource : kVertexShaderSource);
-    GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fixture->density ? kDensityFragmentSource : kFragmentShaderSource);
+GLuint link_program(const char* vertex, const char* fragment) {
+    GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex);
+    GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment);
     if (vertex_shader == 0 || fragment_shader == 0) {
         if (vertex_shader != 0) glDeleteShader(vertex_shader);
         if (fragment_shader != 0) glDeleteShader(fragment_shader);
-        return false;
+        return 0;
     }
 
-    fixture->program = glCreateProgram();
-    glAttachShader(fixture->program, vertex_shader);
-    glAttachShader(fixture->program, fragment_shader);
-    glBindAttribLocation(fixture->program, 0, "a_position");
-    glLinkProgram(fixture->program);
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vertex_shader);
+    glAttachShader(program, fragment_shader);
+    glBindAttribLocation(program, 0, "a_position");
+    glLinkProgram(program);
     GLint linked = GL_FALSE;
-    glGetProgramiv(fixture->program, GL_LINK_STATUS, &linked);
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (linked != GL_TRUE) {
         char log[512] = {};
         GLsizei length = 0;
-        glGetProgramInfoLog(fixture->program, sizeof(log) - 1, &length, log);
+        glGetProgramInfoLog(program, sizeof(log) - 1, &length, log);
         LOGE("Program link failed: %s", log);
-        glDeleteProgram(fixture->program);
-        fixture->program = 0;
+        glDeleteProgram(program);
+        program = 0;
     }
     glDeleteShader(vertex_shader);
     glDeleteShader(fragment_shader);
+    return program;
+}
+
+#include "inspection.hpp"
+
+bool create_program(Fixture* fixture) {
+    fixture->program = link_program(fixture->density ? kDensityVertexSource : kVertexShaderSource,
+                                    fixture->density ? kDensityFragmentSource : kFragmentShaderSource);
     if (fixture->program == 0) return false;
 
     fixture->position_attribute = glGetAttribLocation(fixture->program, "a_position");
@@ -244,7 +289,7 @@ bool initialize_egl(Fixture* fixture) {
 
     const EGLint config_attributes[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, (fixture->inspection || fixture->density) ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES2_BIT,
+        EGL_RENDERABLE_TYPE, (fixture->inspection || fixture->density || fixture->palette) ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES2_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
@@ -261,7 +306,7 @@ bool initialize_egl(Fixture* fixture) {
     }
 
     const EGLint context_attributes[] = {
-        EGL_CONTEXT_CLIENT_VERSION, (fixture->inspection || fixture->density) ? 3 : 2,
+        EGL_CONTEXT_CLIENT_VERSION, (fixture->inspection || fixture->density || fixture->palette) ? 3 : 2,
         EGL_NONE,
     };
     fixture->context = eglCreateContext(fixture->display, fixture->config,
@@ -327,11 +372,22 @@ void destroy_gl(Fixture* fixture) {
         fixture->program = 0;
         fixture->vertex_buffer = 0;
         fixture->density_indices = 0;
+        fixture->palette_programs.clear();
+        fixture->inventory_indirect = 0;
         return;
     }
     if (fixture->program != 0) {
         glDeleteProgram(fixture->program);
         fixture->program = 0;
+    }
+    for (auto& program : fixture->palette_programs) {
+        if (program) glDeleteProgram(program);
+        program = 0;
+    }
+    fixture->palette_programs.clear();
+    if (fixture->inventory_indirect) {
+        glDeleteBuffers(1, &fixture->inventory_indirect);
+        fixture->inventory_indirect = 0;
     }
     if(fixture->inspection)destroy_inspection(fixture);
     if (fixture->vertex_buffer != 0) {
@@ -363,12 +419,36 @@ bool initialize_gl(Fixture* fixture) {
          reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
          reinterpret_cast<const char*>(glGetString(GL_VERSION)));
     if(fixture->inspection)return initialize_inspection(fixture);
-    if (!create_program(fixture)) return false;
+    if (fixture->palette) {
+        fixture->palette_programs.resize(fixture->inventory ? kCoveragePrograms + 2 : kPalettePrograms);
+        constexpr GLfloat uvScales[][2] = {{1.0f, 1.0f}, {2.0f, 0.5f}, {0.75f, 1.5f}, {0.018f, 0.012f}, {0.0f, 0.0f}};
+        for (size_t slot = 0; slot < fixture->palette_programs.size(); ++slot) {
+            const auto label = !fixture->inventory ? "fixture slot " + std::to_string(slot + 1) :
+                slot == kCoveragePrograms ? "inventory one-shot" : slot > kCoveragePrograms ? "inventory bind-only" :
+                slot == 0 ? "inventory indirect" : "inventory slot " + std::to_string(slot + 1);
+            const auto source = std::string(kPaletteFragmentSource) + "// " + label + "\n";
+            const auto program = link_program(kPaletteVertexSource, source.c_str());
+            if (!program) return false;
+            fixture->palette_programs[slot] = program;
+            glUseProgram(program);
+            glUniform1f(glGetUniformLocation(program, "u_gain"), 0.8f);
+            const auto& uvScale = uvScales[slot < std::size(uvScales) ? slot : 0];
+            glUniform2fv(glGetUniformLocation(program, "u_uv_scale"), 1, uvScale);
+        }
+        fixture->position_attribute = 0;
+        if (fixture->inventory) {
+            const GLuint command[] = {6, 1, 0, 0};
+            glGenBuffers(1, &fixture->inventory_indirect);
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, fixture->inventory_indirect);
+            glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof command, command, GL_STATIC_DRAW);
+        }
+    } else if (!create_program(fixture)) return false;
 
     glGenBuffers(1, &fixture->vertex_buffer);
     glBindBuffer(GL_ARRAY_BUFFER, fixture->vertex_buffer);
-    glBufferData(GL_ARRAY_BUFFER, fixture->density ? sizeof(kDensityVertices) : sizeof(kTriangleVertices),
-                 fixture->density ? kDensityVertices : kTriangleVertices, GL_STATIC_DRAW);
+    if (fixture->palette) glBufferData(GL_ARRAY_BUFFER, sizeof kPaletteQuad, kPaletteQuad, GL_STATIC_DRAW);
+    else glBufferData(GL_ARRAY_BUFFER, fixture->density ? sizeof(kDensityVertices) : sizeof(kTriangleVertices),
+                      fixture->density ? kDensityVertices : kTriangleVertices, GL_STATIC_DRAW);
     if (fixture->density_indexed) {
         const GLushort indices[] = {0, 2, 1, 3, 5, 4};
         glGenBuffers(1, &fixture->density_indices);
@@ -377,7 +457,11 @@ bool initialize_gl(Fixture* fixture) {
     }
 
     // Deliberately explicit, easily recognizable state for capture inspection.
-    glUseProgram(fixture->program);
+    glUseProgram(fixture->palette ? fixture->palette_programs.front() : fixture->program);
+    if (fixture->density) {
+        const GLfloat clip[] = {0, 0, 0, 0, 1, 1, 1, 1};
+        glUniform4fv(glGetUniformLocation(fixture->program, "u_clip[0]"), 2, clip);
+    }
     glBindBuffer(GL_ARRAY_BUFFER, fixture->vertex_buffer);
     glEnableVertexAttribArray(static_cast<GLuint>(fixture->position_attribute));
     glVertexAttribPointer(static_cast<GLuint>(fixture->position_attribute), 3,
@@ -417,7 +501,7 @@ bool ensure_initialized(Fixture* fixture) {
     fixture->initialized = true;
     clock_gettime(CLOCK_MONOTONIC, &fixture->start_time);
     LOGI("Fixture ready: package=com.gfxrecon.glesfixture, drawing %d calls/frame",
-         fixture->inspection || fixture->density ? 1 : kDrawCallsPerFrame);
+         fixture->palette ? int(kPalettePrograms) : fixture->inspection || fixture->density ? 1 : kDrawCallsPerFrame);
     return true;
 }
 
@@ -430,15 +514,32 @@ void render_frame(Fixture* fixture) {
 
     const float phase = static_cast<float>(fixture->frame_count) * 0.035f;
     glViewport(0, 0, fixture->density ? 64 : fixture->width, fixture->density ? 64 : fixture->height);
-    glClearColor(fixture->density ? 0.04f : 0.04f + 0.025f * std::sin(phase * 0.5f), 0.06f, 0.11f, 1.0f);
+    glClearColor(fixture->density || fixture->palette ? 0.04f : 0.04f + 0.025f * std::sin(phase * 0.5f), 0.06f, 0.11f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    glUseProgram(fixture->program);
+    if (!fixture->palette) glUseProgram(fixture->program);
     glBindBuffer(GL_ARRAY_BUFFER, fixture->vertex_buffer);
     glEnableVertexAttribArray(static_cast<GLuint>(fixture->position_attribute));
     glVertexAttribPointer(static_cast<GLuint>(fixture->position_attribute), 3,
                           GL_FLOAT, GL_FALSE, 3 * sizeof(GLfloat), nullptr);
-    if (fixture->density) {
+    if (fixture->palette) {
+        if (fixture->inventory && fixture->frame_count == 0) {
+            glUseProgram(fixture->palette_programs[kCoveragePrograms]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            ++fixture->draw_count;
+        }
+        const int columns = fixture->inventory ? 20 : 8, rows = fixture->inventory ? 16 : 4;
+        const auto programs = fixture->inventory ? kCoveragePrograms : kPalettePrograms;
+        for (size_t slot = 0; slot < programs; ++slot) {
+            const int column = int(slot % columns), row = rows - 1 - int(slot / columns);
+            const int x = column * fixture->width / columns, y = row * fixture->height / rows;
+            glViewport(x, y, (column + 1) * fixture->width / columns - x, (row + 1) * fixture->height / rows - y);
+            glUseProgram(fixture->palette_programs[slot]);
+            if (fixture->inventory && slot == 0) glDrawArraysIndirect(GL_TRIANGLES, nullptr);
+            else glDrawArrays(GL_TRIANGLES, 0, 6);
+            ++fixture->draw_count;
+        }
+    } else if (fixture->density) {
         if (fixture->density_indexed) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr);
         else glDrawArrays(GL_TRIANGLES, 0, 6);
         ++fixture->draw_count;

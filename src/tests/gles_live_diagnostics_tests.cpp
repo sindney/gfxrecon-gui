@@ -2,6 +2,8 @@
 #include "capture/gles_capture.h"
 #include "core/artifacts.h"
 #include "core/gles_capability.h"
+#include "core/image_io.h"
+#include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -64,18 +66,21 @@ template <class F> std::string ExpectFailure(F function, const std::string& code
 struct FakeAgent {
     bool running = true;
     bool closed = false;            // true: the session was stopped or restored
-    bool protocol = true;           // false: the session journal says the agent has no live diagnostics
+    int protocol = kGlesLiveProtocol; // zero means the agent has no live diagnostics
     bool answer = true;             // false: the agent never answers
     bool truncateRules = false;      // emulate an older agent dropping the last rule
     bool reject = false;            // answer with ok:false and error_code
     std::string rejectCode = "invalid_rules", rejectMessage = "a rule is missing its view";
     bool screenshot = true;         // false: screencap returns nothing usable
+    std::string screenshotPng;
     bool malformedScreenshot = false;
     std::string lastControl;        // the JSON the host wrote to diag-control.json
+    std::string uploadBytes, uploadToken;
+    bool textureReplacement = false, wrongTextureAck = false;
     unsigned controls = 0, statusReads = 0, screenshots = 0, pidRequests = 0;
 
     Json Status(const std::string& requestId, const std::string& action) const {
-        Json status{{"schema", "gles-live-diagnostics-status/1"}, {"protocol_version", kGlesLiveProtocol}, {"request_id", requestId},
+        Json status{{"schema", "gles-live-diagnostics-status/1"}, {"protocol_version", protocol}, {"request_id", requestId},
             {"action", action}, {"ok", !reject}, {"error_code", reject ? rejectCode : ""}, {"error", reject ? rejectMessage : ""},
             {"generation", 3}, {"hook_profile", "live"}, {"draw_counts_available", false},
             {"draw_counts_reason", "the session's hook profile does not intercept draw calls"},
@@ -108,8 +113,10 @@ struct FakeDevice {
                 return agent->running ? ProcessResult{0, std::string(currentPid) + "\n"} : ProcessResult{0, ""};
             }
             if (words[0] == "true") return ProcessResult{0, ""};
+            if (words[0] == "run-as" && words[1] == kPackage && words[2] == "rm") return ProcessResult{0, ""};
             if (words[0] == "run-as" && words[1] == kPackage && words[2] == "sh" && words[3] == "-c") {
                 const auto& script = words[4];
+                if (script.find("upload_status=") != std::string::npos) return ProcessResult{0, agent->uploadToken};
                 if (script.rfind("printf ", 0) == 0 && script.find("diag-control.json") != std::string::npos) {
                     const auto arguments = ShellWords(script);
                     Require(arguments.size() > 2 && arguments[1] == "%s", "the control write uses a fixed printf format");
@@ -127,18 +134,37 @@ struct FakeDevice {
                     const auto action = control.at("action").get<std::string>();
                     auto status = agent->Status(control.at("request_id").get<std::string>(), action);
                     if (action == "apply" || action == "clear") status["rules"] = control.at("rules");
+                    if (action == "texture-apply") {
+                        using namespace gles_live::rules;
+                        const auto parsed = Parse(agent->lastControl, "gles-live-diagnostics/1", kGlesLiveProtocol);
+                        Require(parsed.valid && parsed.textures.size() == 1, "the fake agent received one valid upload");
+                        const auto& upload = parsed.textures.front();
+                        Require(upload.layout.Bytes() == agent->uploadBytes.size() &&
+                                upload.digest == Sha256Text(agent->uploadBytes), "the complete verified payload arrives before the texture control");
+                        status["texture_override"] = {{"identity", upload.target.identity}, {"uniform", upload.sampler},
+                            {"original_texture", upload.object}, {"sha256", agent->wrongTextureAck ? "wrong" : upload.digest}};
+                        status["texture_overrides"] = Json::array({status["texture_override"]});
+                    }
+                    if (action == "texture-clear") status["texture_override"] = nullptr;
                     if (agent->truncateRules && status["rules"].size() > 1) status["rules"].erase(1);
                     return ProcessResult{0, status.dump()};
                 }
             }
             throw std::runtime_error("Unexpected fake-device shell command: " + request.arguments[3]);
         }
+        if (type == "exec-in" && words[0] == "run-as" && words[1] == kPackage) {
+            const auto& script = words.at(4);
+            const auto marker = script.find("/diag-texture-");
+            Require(marker != std::string::npos && script.find(".upload-", marker) != std::string::npos, "texture upload is staged in the session");
+            agent->uploadToken = script.substr(script.find(".upload-", marker) + 8, 24);
+            agent->uploadBytes = ReadText(request.stdinFile);
+            return ProcessResult{0, ""};
+        }
         if (type == "exec-out" && words[0] == "screencap") {
             ++agent->screenshots;
             if (!agent->screenshot) return ProcessResult{1, ""};
-            WriteText(request.stdoutFile, agent->malformedScreenshot ? std::string(256, 'p') :
-                      "\x89PNG\r\n\x1a\n" + std::string(236, 'p') + std::string("\0\0\0\0IEND\xae\x42\x60\x82", 12));
-            return ProcessResult{0, ""};
+            Require(request.stdoutFile.empty(), "screen sample is kept in memory");
+            return ProcessResult{0, agent->malformedScreenshot ? std::string(256, 'p') : agent->screenshotPng};
         }
         throw std::runtime_error("Unexpected fake-device command: " + type + " " + request.arguments[3]);
     }
@@ -161,17 +187,20 @@ struct Fixture {
         std::filesystem::create_directories(job);
         device.agent = &agent;
         device.cancel = &cancel;
+        WritePng(job / "fixture.png", Image{1, 1, {17, 42, 92, 255}});
+        agent.screenshotPng = ReadText(job / "fixture.png");
+        std::filesystem::remove(job / "fixture.png");
         WriteJournal();
     }
     void WriteJournal() {
         AtomicJson(journal, {{"schema", kGlesJournalSchema}, {"serial", kSerial}, {"package", kPackage}, {"job_id", kJob},
             {"mode", "session"}, {"cleanup_state", agent.closed ? "restored" : "session_ready"}, {"restored", agent.closed}, {"pid", kPid},
             {"previous_debug_app", "null"}, {"owned_paths", Json::array()}, {"forward_port", 0}, {"captures", Json::array()},
-            {"hook_profile", "live"}, {"live_diagnostics", agent.protocol},
+            {"hook_profile", "live"}, {"live_diagnostics", agent.protocol != 0},
             {"agent_identity", {{"schema", kGlesAgentSchema}, {"backend", kGlesBackend}, {"api", kGlesApi},
                 {"serializer_version", kGlesSerializerVersion}, {"abi", "arm64-v8a"}, {"trace_version", kGlesTraceVersion},
                 {"agent_version", "1"}, {"binary_sha256", std::string(64, 'a')},
-                {"live_shader_diagnostics_protocol", agent.protocol ? kGlesLiveProtocol : 0}}}});
+                {"live_shader_diagnostics_protocol", agent.protocol}, {"live_texture_replacement_protocol", agent.textureReplacement ? 2 : 0}}}});
     }
     GlesLiveDiagnosticsOptions Options() const {
         GlesLiveDiagnosticsOptions options;
@@ -224,7 +253,7 @@ void RunScreenshot(Fixture& f) {
     auto options = f.Options();
     options.label = "solid-view";
     const auto shot = GlesLiveDiagnostics(f.adb, options, "screenshot");
-    Require(std::filesystem::is_regular_file(shot.screenshot) && std::filesystem::file_size(shot.screenshot) == 256,
+    Require(std::filesystem::is_regular_file(shot.screenshot) && ReadText(shot.screenshot) == f.agent.screenshotPng,
         "the screenshot image is written under the session directory");
     Require(shot.record.parent_path() == shot.screenshot.parent_path() && std::filesystem::is_regular_file(shot.record),
         "the record is written beside the image");
@@ -244,6 +273,40 @@ void RunScreenshot(Fixture& f) {
     f.agent.malformedScreenshot = false;
     const auto again = GlesLiveDiagnostics(f.adb, options, "screenshot");
     Require(std::filesystem::is_regular_file(again.screenshot), "the session keeps working after a failed screenshot");
+}
+
+void RunTextureReplacement(Fixture& f) {
+    auto options = f.Options();
+    options.identity = "12ffdf:17:0123456789abcdef";
+    options.textureSampler = "u_albedo";
+    options.textureObject = 21;
+    options.textureFile = f.job / "replacement.png";
+    WritePng(options.textureFile, Image{1, 2, {10, 20, 30, 255, 40, 50, 60, 255}});
+    const auto before = f.agent.pidRequests;
+    ExpectFailure([&] { GlesLiveDiagnostics(f.adb, options, "texture-apply"); }, "missing_capability");
+    Require(f.agent.pidRequests == before, "an older agent is rejected before upload");
+    f.agent.textureReplacement = true;
+    f.WriteJournal();
+    const auto png = GlesLiveDiagnostics(f.adb, options, "texture-apply");
+    Require(png.status.at("texture_override").at("original_texture") == 21 &&
+            f.agent.uploadBytes == std::string("\x28\x32\x3c\xff\x0a\x14\x1e\xff", 8),
+            "PNG upload is tightly packed RGBA8 in GL row order");
+    options.textureFile = f.job / "replacement.astc";
+    const std::string header("\x13\xab\xa1\x5c\x04\x04\x01\x04\0\0\x04\0\0\x01\0\0", 16);
+    const std::string block("\xfc\xfd\xff\xff\xff\xff\xff\xff\x21\x21\xb1\xb1\x44\x44\xff\xff", 16);
+    WriteText(options.textureFile, header + block);
+    GlesLiveDiagnostics(f.adb, options, "texture-apply");
+    Require(f.agent.uploadBytes == block && Json::parse(f.agent.lastControl).at("textures")[0].at("texture_astc") == 1,
+            "ASTC upload keeps the encoded blocks and reports the footprint separately");
+    f.agent.wrongTextureAck = true;
+    ExpectFailure([&] { GlesLiveDiagnostics(f.adb, options, "texture-apply"); }, "rule_ack_mismatch");
+    const auto controls = f.agent.controls;
+    WriteText(options.textureFile, header + block.substr(1));
+    ExpectFailure([&] { GlesLiveDiagnostics(f.adb, options, "texture-apply"); }, "usage");
+    Require(f.agent.controls == controls, "truncated ASTC never reaches the device");
+    const auto cleared = GlesLiveDiagnostics(f.adb, f.Options(), "texture-clear");
+    Require(cleared.status.at("texture_override").is_null() && cleared.status.at("rules").size() == 1,
+            "texture clear does not clear live shader rules");
 }
 
 void RunRefusals(const std::filesystem::path& root) {
@@ -273,10 +336,28 @@ void RunRefusals(const std::filesystem::path& root) {
     }
     {
         Fixture f(root);
-        f.agent.protocol = false;
+        f.agent.protocol = 0;
         f.WriteJournal();
         ExpectFailure([&] { GlesLiveDiagnostics(f.adb, f.Options(), "list"); }, "missing_capability");
         Require(f.agent.controls == 0 && f.agent.pidRequests == 0, "an unsupported agent is rejected before the device is contacted");
+        f.agent.protocol = 1;
+        f.WriteJournal();
+        ExpectFailure([&] { GlesLiveDiagnostics(f.adb, f.Options(), "list"); }, "missing_capability");
+        Require(f.agent.controls == 0 && f.agent.pidRequests == 0, "an older version is rejected before device contact");
+        f.agent.protocol = kGlesLiveProtocol;
+        f.WriteJournal();
+        auto apply = f.Options();
+        apply.rules = ParseGlesLiveRules(R"([{"view":"uv_density","all":true}])");
+        ExpectFailure([&] { GlesLiveDiagnostics(f.adb, apply, "apply"); }, "missing_capability");
+        Require(f.agent.controls == 0 && f.agent.pidRequests == 0, "an agent with the older UV heatmap does not receive a checkerboard request");
+        auto inspect = f.Options();
+        inspect.identity = "12ffdf:17:0123456789abcdef";
+        ExpectFailure([&] { GlesLiveDiagnostics(f.adb, inspect, "inspect"); }, "missing_capability");
+        Require(f.agent.controls == 0 && f.agent.pidRequests == 0, "an older agent without program inspection is rejected before device contact");
+        auto coverage = f.Options();
+        coverage.inventoryDrawn = true;
+        ExpectFailure([&] { GlesLiveDiagnostics(f.adb, coverage, "list"); }, "missing_capability");
+        Require(f.agent.controls == 0 && f.agent.pidRequests == 0, "an older agent cannot silently ignore an inventory filter");
     }
     {
         Fixture f(root);
@@ -327,6 +408,7 @@ void RunGlesLiveDiagnosticsTests(const std::filesystem::path& root) {
         Fixture f(directory);
         RunListApplyClear(f);
         RunScreenshot(f);
+        RunTextureReplacement(f);
     }
     RunRefusals(directory);
     std::filesystem::remove_all(directory);

@@ -109,32 +109,32 @@ echo "==> Compiling native_app_glue + main.cpp (aarch64, API 24)"
 # Fail early if the shared library depends on a runtime not packaged in the APK.
 echo "==> Checking native ELF"
 "${NDK_BIN}/llvm-readelf.exe" -h "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "Machine:.*AArch64" || {
+    grep "Machine:.*AArch64" >/dev/null || {
         echo "Native library is not AArch64" >&2
         exit 1
     }
 "${NDK_BIN}/llvm-readelf.exe" -d "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "libEGL.so" || {
+    grep -F "libEGL.so" >/dev/null || {
         echo "Native library does not link libEGL.so" >&2
         exit 1
     }
 "${NDK_BIN}/llvm-readelf.exe" -d "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "libGLESv2.so" || {
+    grep -F "libGLESv2.so" >/dev/null || {
         echo "Native library does not link libGLESv2.so" >&2
         exit 1
     }
 "${NDK_BIN}/llvm-nm.exe" -D "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "ANativeActivity_onCreate" || {
+    grep -F "ANativeActivity_onCreate" >/dev/null || {
         echo "NativeActivity entry point is missing" >&2
         exit 1
     }
 "${NDK_BIN}/llvm-nm.exe" -D "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "eglSwapBuffers" || {
+    grep -F "eglSwapBuffers" >/dev/null || {
         echo "Native library does not reference eglSwapBuffers" >&2
         exit 1
     }
 "${NDK_BIN}/llvm-nm.exe" -D "${LIB_ABI_DIR}/libgles_fixture.so" | \
-    grep -q "glDrawArrays" || {
+    grep -F "glDrawArrays" >/dev/null || {
         echo "Native library does not reference glDrawArrays" >&2
         exit 1
     }

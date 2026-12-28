@@ -13,6 +13,7 @@
 #include "../../thirdparty/apitrace-android/tools/gles_source_policy.hpp"
 #include "../../thirdparty/apitrace-android/tools/gles_hook_profile.hpp"
 #include "../../thirdparty/apitrace-android/tools/gles_live_rules.hpp"
+#include "../../thirdparty/apitrace-android/tools/gles_shader_interface.hpp"
 #include "platform/process.h"
 #include "../../thirdparty/apitrace/lib/trace/gfx_value_pool.hpp"
 #include <thread>
@@ -324,14 +325,17 @@ void RunGlesTests(const std::filesystem::path& root) {
         Require(Selects(live, "glGetString") && Selects(live, "glUseProgram") && Selects(live, "glUniform4fv") &&
                 !Selects(live, "glDrawElements") && !Selects(live, "eglSwapBuffers") && !Selects(live, "glClear"),
             "the live profile selects glGet*, glUseProgram and glUniform* only");
+        Require(FirstMissing(live, Requirements(true, false)) == "eglSwapBuffers", "the bind-only live profile cannot record");
         live.draws = true;
-        Require(Selects(live, "glDrawElements") && Selects(live, "glDrawElementsInstanced") && !Selects(live, "glDrawPixels"),
-            "draw interception adds exactly the draw entry points");
+        Require(Selects(live, "glDrawElements") && Selects(live, "glDrawElementsInstanced") &&
+                Selects(live, "glMultiDrawElementsIndirectEXT") && Selects(live, "eglSwapBuffersWithDamageKHR") &&
+                !Selects(live, "glDrawPixels"),
+            "coverage registers draw variants and frame boundaries without unrelated entry points");
         Require(!Selects(none, "glGetString") && !Selects(none, "glUseProgram"), "the none profile selects no GL entry point");
         Require(Selects(prefix, "glGetIntegerv") && !Selects(prefix, "glUniform1f") && !Selects(prefix, "glDrawElements"),
             "a diagnostic prefix list overrides the profile selection");
         Require(FirstMissing(full, Requirements(true, false)).empty(), "full coverage satisfies a recording session");
-        Require(FirstMissing(live, Requirements(true, false)) == "eglMakeCurrent", "the live profile cannot record");
+        Require(FirstMissing(live, Requirements(true, false)) == "eglMakeCurrent", "draw coverage does not enable recording in the live profile");
         Require(FirstMissing(live, Requirements(false, false)).empty(), "the live profile satisfies live diagnostics");
         live.draws = false;
         Require(FirstMissing(live, Requirements(false, true)) == "glDrawArrays", "a missing draw entry point is named");
@@ -365,10 +369,10 @@ void RunGlesTests(const std::filesystem::path& root) {
             atLimit += "{\"enabled\":true,\"view\":\"solid\",\"match\":\"rule-" + std::to_string(i) + "\"}";
         }
         const auto limit = parseRules(atLimit + "]");
-        Require(limit.valid && limit.rules.size() == kMaxRules && limit.rules.back().match == "rule-" + std::to_string(kMaxRules - 1), "the agent accepts its rule limit");
+        Require(limit.valid && limit.rules.size() == kMaxRules && limit.rules.back().match == "rule-31", "the agent accepts exactly 32 rules");
         const auto overLimit = parseRules(atLimit + R"(,{"enabled":false,"view":"tint"}])");
-        Require(!overLimit.valid && overLimit.errorCode == "invalid_rules" && overLimit.error == "a rule set is limited to " + std::to_string(kMaxRules) + " rules",
-            "the agent rejects a rule beyond the limit even when disabled");
+        Require(!overLimit.valid && overLimit.errorCode == "invalid_rules" && overLimit.error == "a rule set is limited to 32 rules",
+            "the agent rejects a 33rd rule even when disabled");
         Require(Parse(head + "clear\"}", kGlesLiveControlSchema, kGlesLiveProtocol).valid && Parse(head + "list\"}", kGlesLiveControlSchema, kGlesLiveProtocol).valid, "clear and list are accepted");
         const auto reject = [&](const std::string& json, const char* code) {
             const auto request = Parse(json, kGlesLiveControlSchema, kGlesLiveProtocol);
@@ -400,6 +404,17 @@ void RunGlesTests(const std::filesystem::path& root) {
                 "program IDs are decimal GLuints, including when the context is omitted");
         const auto quoted = Parse(head + "apply\",\"rules\":[{\"enabled\":true,\"view\":\"solid\",\"match\":\"\\\"source\\\"\"}]}", kGlesLiveControlSchema, kGlesLiveProtocol);
         Require(quoted.valid && quoted.rules.size() == 1 && quoted.rules[0].match == "\"source\"", "a key name inside a string value is not a field");
+        const auto inspect = Parse(head + R"(inspect","identity":"12ffdf:17:0123456789abcdef"})", kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(inspect.valid && inspect.programTarget.identityContext == 0x12ffdf && inspect.programTarget.identityProgram == 17,
+                "inspect requires and parses the full live program identity");
+        reject(head + R"(inspect","identity":"17:0123456789abcdef"})", "invalid_request");
+        const auto tint = parseRules(R"([{"enabled":true,"view":"tint","all":true,"color":"#Ff9900","strength":0}])");
+        Require(tint.valid && tint.rules[0].color == 0xff9900 && tint.rules[0].strength == 0 &&
+                FormatColor(tint.rules[0].color) == "#ff9900", "numeric tint values are normalized");
+        reject(applyHead + R"([{"view":"tint","all":true,"strength":"0.5"}]})", "invalid_rules");
+        reject(applyHead + R"json([{"view":"solid","all":true,"color":"vec3(1)"}]})json", "invalid_rules");
+        reject(applyHead + R"([{"view":"solid","all":true,"fragment_source":"void main(){}"}]})", "shader_source_not_supported");
+        reject(applyHead + R"([{"view":"custom","all":true,"fragment_source":"void main(){}"}]})", "invalid_rules");
     }
     {
         // Host validation of a rule-set file, before anything contacts the device.
@@ -431,6 +446,76 @@ void RunGlesTests(const std::filesystem::path& root) {
                 rejects(R"([{"view":"program_id","all":true,"color_slot":1}])") &&
                 rejects(R"([{"view":"program_id","identity":"17:0123456789abcdef","color_slot":1}])"),
                 "palette attribution requires full identities and distinct slots, never all programs");
+        Json batch = Json::array();
+        for (size_t slot = 1; slot <= gfx::gles_live::rules::kProgramIdColors; ++slot)
+            batch.push_back({{"view", "program_id"}, {"identity", "12ffdf:" + std::to_string(slot) + ":0123456789abcdef"}, {"color_slot", slot}});
+        const auto wide = gfx::gles_live::rules::Parse(GlesLiveRequestJson("wide", "apply", ParseGlesLiveRules(batch.dump())).dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(wide.valid && wide.rules.size() == 32 && wide.rules.back().colorSlot == 32, "all 32 palette slots round-trip in order");
+        batch.back()["color_slot"] = 33;
+        Require(rejects(batch.dump()) && rejects(R"([{"view":"uv","all":true,"color":"#ff0000"}])") &&
+                rejects(R"([{"view":"tint","all":true,"strength":1.25}])"), "invalid palette, color and strength are rejected on the host");
+        const std::string glsl = "#version 310 es\n// {, \"source\": \"example\" }\nvoid main() {}\n";
+        Json custom = {{"view", "custom"}, {"identity", "12ffdf:17:0123456789abcdef"}, {"fragment_source", glsl}};
+        const auto customRequest = GlesLiveRequestJson("custom", "apply", ParseGlesLiveRules(Json::array({custom}).dump()));
+        const auto customRule = gfx::gles_live::rules::Parse(customRequest.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(customRule.valid && *customRule.rules[0].fragmentSource == glsl, "GLSL escapes and property names survive a custom stage round trip");
+        custom["inherit_inputs"] = true;
+        const auto inherited = GlesLiveRequestJson("inherit", "apply", ParseGlesLiveRules(Json::array({custom}).dump()));
+        const auto inheritance = gfx::gles_live::rules::Parse(inherited.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(inheritance.valid && inheritance.rules[0].inheritInputs, "Fragment input inheritance round-trips");
+        Json invalid = inherited;
+        invalid["rules"][0]["inherit_inputs"] = "true";
+        Require(rejects(invalid["rules"].dump()) &&
+                !gfx::gles_live::rules::Parse(invalid.dump(), kGlesLiveControlSchema, kGlesLiveProtocol).valid,
+                "Both peers reject a string used as the inheritance flag");
+        invalid = inherited;
+        invalid["rules"][0].erase("fragment_source");
+        invalid["rules"][0]["vertex_source"] = glsl;
+        Require(rejects(invalid["rules"].dump()) &&
+                !gfx::gles_live::rules::Parse(invalid.dump(), kGlesLiveControlSchema, kGlesLiveProtocol).valid,
+                "Both peers reject inheritance on a vertex override");
+        const auto uvRules = ParseGlesLiveRules(R"([{"view":"uv_density","all":true},{"view":"uv_density","all":true,"scale":128}])");
+        const auto checker = GlesLiveRequestJson("checker", "apply", uvRules);
+        const auto checkerRequest = gfx::gles_live::rules::Parse(checker.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        const auto scoped = ParseGlesLiveRules(R"([{"view":"uv_density","all":true,"draw_fbo":0},{"view":"uv_density","all":true,"draw_fbo":52}])");
+        auto scopeRequest = GlesLiveRequestJson("draw-framebuffer", "apply", scoped);
+        const auto scopeRules = gfx::gles_live::rules::Parse(scopeRequest.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(scopeRules.valid && scopeRules.rules[0].drawFbo == 0 && scopeRules.rules[1].drawFbo == 52,
+                "Default framebuffer zero and nonzero draw scope survive the wire round trip");
+        for (const Json& invalidFbo : {Json(-1), Json(4294967296ull), Json("52"), Json(2.5), Json()}) {
+            scopeRequest["rules"][0]["draw_fbo"] = invalidFbo;
+            Require(rejects(scopeRequest["rules"].dump()) &&
+                    !gfx::gles_live::rules::Parse(scopeRequest.dump(), kGlesLiveControlSchema, kGlesLiveProtocol).valid,
+                    "Both peers reject an invalid framebuffer selector");
+        }
+        auto inventory = GlesLiveRequestJson("inventory", "list", {});
+        inventory["inventory_drawn"] = true;
+        inventory["inventory_unlisted"] = true;
+        inventory["inventory_frames"] = 60;
+        inventory["inventory_limit"] = 128;
+        const auto query = gfx::gles_live::rules::Parse(inventory.dump(), kGlesLiveControlSchema, kGlesLiveProtocol);
+        Require(query.valid && query.inventoryDrawn && query.inventoryUnlisted &&
+                query.inventoryFrames == 60 && query.inventoryLimit == 128, "Inventory filters survive the wire round trip");
+        inventory["inventory_cursor"] = "previous.128";
+        Require(!gfx::gles_live::rules::Parse(inventory.dump(), kGlesLiveControlSchema, kGlesLiveProtocol).valid,
+                "A page cursor cannot be combined with a new sample");
+        Require(checkerRequest.valid && checkerRequest.rules[0].autoScale && !checkerRequest.rules[1].autoScale &&
+                checkerRequest.rules[1].scale == 128, "Only a checker rule without an explicit scale requests adaptation");
+        using gfx::gles_live::shader_interface::Parse;
+        const auto outputs = Parse(R"(#version 320 es
+            /* out vec4 ignored; */ layout(location = 2) centroid out highp vec2 tex[3];
+            flat out int instance_id; out vec2 a, b[4];
+            void fn(out vec3 arg) { arg = vec3(0); }
+            #if FEATURE
+            out vec4 color;
+            #endif
+        )", "out");
+        Require(outputs.varyings.size() == 5 && outputs.varyings[0].location == 2 &&
+                outputs.varyings[0].arraySize == 3 && outputs.varyings[0].centroid &&
+                outputs.varyings[1].interpolation == "flat" && outputs.varyings[3].arraySize == 4 &&
+                outputs.varyings[4].conditional, "Retained varying declarations report types and qualifiers without guessing locations");
+        custom["vertex_source"] = glsl;
+        Require(rejects(Json::array({custom}).dump()), "a custom rule may replace exactly one stage");
         const auto request = GlesLiveRequestJson("r1", "apply", parsed);
         Require(request.at("schema") == kGlesLiveControlSchema && request.at("protocol_version") == kGlesLiveProtocol &&
                 request.at("request_id") == "r1" && request.at("action") == "apply" && request.at("rules").size() == 2,

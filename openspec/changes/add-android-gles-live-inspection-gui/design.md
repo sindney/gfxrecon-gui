@@ -1,0 +1,53 @@
+## Context
+
+The Dear ImGui inspector already starts and stops on-demand Android GLES capture sessions (`src/gui/capture_window.cpp`). Its capture dialog has finite live diagnostics actions, while the main Events, Shaders and Image panels are driven by a capture document. The CLI and GUI share `gfxrecon_core`; `GlesLiveDiagnostics` already validates the session journal, device, PID, and agent capabilities, and supports inventory, inspection, replacement, status, and saved screenshots. Its agent requests share one device channel, and `apply` replaces a whole ordered rule set. The finite screenshot action writes a PNG and receipt; it is not a preview transport.
+
+## Goals / Non-Goals
+
+**Goals:** Inspect a running Android GLES session from the main workspace, locate where a program contributes visible rendering, and preview its shaders and sampled texture inputs. Reuse existing panel surfaces and widgets without changing offline inspection semantics. Verify the workflow in the installed game as well as on a deterministic fixture.
+
+**Non-Goals:** New capture or injection mechanisms, automatic replay, replacing the device display with a captured or replayed image, exact draw/mesh attribution from a program, synchronized screen and sampler samples, or GUI controls for texture replacement, profiling, or triangle density. Do not change the game, engine, APK, or its default launch arguments.
+
+## Decisions
+
+### Keep live data separate in the existing workspace
+
+Add a Live Inspection entry point to the ready GLES capture controls and an Open Live Session entry point for a CLI-created job directory or `device-journal.json`. Share journal validation and `GlesLiveDiagnostics` rather than reimplementing the protocol or spawning the CLI. Resolve the device from the validated journal rather than falling back to the first attached device. Opening a borrowed session only attaches the UI; closing it detaches. GUI-started capture sessions retain the existing explicit Capture and End Session controls. Keep the existing capture-dialog actions (including Save Screenshot with receipt, bulk rules and narrow-profile diagnostics); don't feed live state through offline capture selection or caches.
+
+Reuse the existing dock layout, table/filter controls, shader editor widget and ImageViewer rendering primitives. Use a live-specific Events model, shader toolbar and Inputs sidebar in those docks: no captured event indices, pipeline replay actions, or replay image tabs in live mode. Keep live jobs out of the capture job state machine so refresh never masquerades as Recording. Serialize finite agent control requests through a single worker per session, prioritizing user actions over background refresh. Tag replies with session, selection and request revisions; cancel or discard obsolete reads on switch or close. After device loss, mark the last images and metadata stale and disable mutations until the same session and PID are revalidated, or a new session is opened. A dedicated app or a fake capture document would either duplicate the inspector or misrepresent live data.
+
+### Browse an inventory snapshot and inspect on selection
+
+Use the observed-draw inventory (`inventoryDrawn` and cursor) with full draw interception. Page through a single snapshot as needed; don't start a fresh list while following a previous cursor. Show progress or an incomplete/error state; restart expired snapshots explicitly. Default to session-wide coverage, with optional recent-draw filtering and search. Use full context/program/digest identity for actionable rows, preserve history and non-interactive unresolved or retired rows, and keep selection across refresh only when the same identity is still present. This is all observed programs, not all linked GL objects or only those on the first page. Session profiles without paged draw coverage must not claim a complete program list.
+
+Use `inspect` to load original retained GLSL and reflected data for the resolved selection. Keep original source separate from the draft and the submitted edit. Use the shared built-in view list (including Solid and UV Checker) and the existing one-stage custom rule contract rather than introducing a desktop GLSL compiler. Report unsupported source, interface mismatches, and driver logs inline. Confirm visibility with draw evidence for the requested identity and accepted generation, not global replacement counters. Retain the draft on failure. Do not route edits through `Workspace::GlesLiveAction` as-is: it currently captures `rules` but does not populate `options.rules`.
+
+### Scope and guard persistent edits
+
+Initially manage one GUI-owned applied edit per session. Insert its exact-identity rule ahead of the existing rules so broader rules still affect other programs. Use an agent-side compare-and-set on the expected persistent rule generation for Apply and Revert, with a separately advertised capability. Record the accepted generation and replaced rule set; revert only if that generation is still current, otherwise report a conflict and reload instead of clearing or restoring an older snapshot. Do not claim ownership of an externally changed generation. Scope drafts and applied state to the session; switching selection must not retarget an applied edit. Existing CLI and capture-dialog applies without an expected generation keep their current contract. A host status/read followed by an unconditional apply is insufficient because clients may race between requests.
+
+### Time Locate from an actual replaced draw
+
+Provide a separate capability-gated highlight request and status record (request ID, identity, optional framebuffer, pending/active/terminal state, and failure reason). Try to bind a temporary Solid program only for matching intercepted draws, using the existing replacement compiler, compatibility checks, and draw-scoped save/restore. Restore the program that would otherwise have been used for that draw, including an already-active persistent replacement; do not bypass texture overrides. Revalidate the original identity and optional observed framebuffer. Use a bounded arming window (initially five seconds); after the first highlighted draw, enforce the three-second deadline with an agent monotonic clock and check expiry on the draw path even if the host disappears. Any in-flight draw admitted before the deadline may finish; later draws must use the persistent path. Reap the temporary GL program in its owning context and expose terminal status even when no more matching draws arrive. A successful persistent rule mutation or session stop invalidates the pulse; do not restore a snapshot of persistent rules. Prevent concurrent pulses.
+
+For pending/active Locate, make Shaders read-only and disable Apply, Revert, and another Locate. Boost screen sampling within the existing rate limit and read pulse status independently of image frames, unlocking only on terminal status or invalidation of the session. Explain that programs can draw many objects and framebuffer selection limits the target pass, not a single draw. Using a GUI timer around `apply` and `clear` would include build time, clobber prior rules, and leave the highlight active if the host went away.
+
+### Show a bounded screen feed and lazy inputs
+
+Use the serial-pinned ADB device-display acquisition behind the screenshot feature as a shared read-only helper, not repeated calls to `live-screenshot`. Run a separate latest-only preview worker with one in-flight sample, bounded bytes/decode size and timeouts, no agent request-file writes, and no PNG/receipt accumulation. Publish only validated decoded frames; upload/display via the existing ImageViewer path on the GUI thread. Start with a 2 Hz target while visible, pause when the workspace is hidden or detached, and give capture lifecycle actions priority. Measure effective cadence on the Xiaomi and confirm multiple usable frames within a Locate window; use a capped faster sampling path if necessary rather than silently letting Locate finish off-screen. Label the display **Live device screen**, with sample age or stale/unavailable state. Keep explicitly saved screenshots on the existing evidence path.
+
+Put sampler name/type/unit, original texture object/target, and available level metadata on the right in Inputs. List metadata first; lazily load visible or explicitly requested thumbnails through the existing single-sampler `inspect` readback (base subresource, up to 512 px), one readback at a time with a bounded cache. Match each result to the current session, program, sampler, and sampled object, and invalidate on binding changes. Use managed scratch storage for disposable readbacks, not a new permanent file per UI refresh. Show unsupported or unbound status per binding. Label these as sampled original inputs from a matching draw, separate from the screen sample. A full-resolution batch for every selection would stall rendering and imply a shared sample that the protocol does not provide.
+
+## Risks / Trade-offs
+
+- **Screen capture or texture readback slows rendering** → Throttle screen refresh, coalesce jobs, defer thumbnails during Locate or capture, and record cadence, responsiveness, and readback timings on real hardware. Don't fall back to replay.
+- **Program binaries, retired identities or offscreen/composited draws** → Keep inventory entries and explicit unavailable reasons. Start acceptance with source retention, choose a currently visible target, and use a current observed FBO only if needed. Do not hardcode GL object names from an earlier launch.
+- **UAM startup can stall before the GUI is involved** → Use the existing private launcher with the default `-WithAutoTest -opengl` startup and full login budget. Confirm Farmland loaded and gameplay frames advance, not just that a splash animates. If the loading-widget marker is absent, require post-map match readiness plus advancing game frames and a known scene program before declaring readiness. Keep launcher failures distinct from GUI results. Non-default flags or the binary-cache opt-out are not substitutes for the requested default-startup run.
+
+## Migration Plan
+
+Ship the new host and agent capabilities together. Compatible older sessions may retain supported read-only inspection; disable Locate or generation-checked shader edits when their required capability is missing, with an explanation. Don't upgrade or reinject an active borrowed session. Offline capture inspection, older capture sessions, and existing CLI actions continue unchanged.
+
+## Open Questions
+
+None blocking implementation. Measure the effective live-feed cadence and thumbnail readback cost during fixture and game acceptance before fixing final refresh defaults.

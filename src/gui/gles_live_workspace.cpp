@@ -972,6 +972,7 @@ void Workspace::DrawGlesLiveEvents() {
     // The footer is the separator and the program count; problems are dialogs, not lines.
     const int footerLines = 2;
     const float footer = ImGui::GetTextLineHeightWithSpacing() * (footerLines - 1) + 2 * ImGui::GetStyle().ItemSpacing.y;
+    live.visible.clear();
     // Every column has a title. The long context:program:digest is not shown: the Colour column
     // carries the Program ID swatch, and the whole identity is the row tooltip.
     const float pad = ImGui::GetStyle().CellPadding.x * 2;
@@ -1069,6 +1070,11 @@ void Workspace::DrawGlesLiveEvents() {
                 const float cell = ImGui::GetTextLineHeight();
                 const bool clicked = ImGui::Selectable("##live-program-row", live.selected == identity,
                     ImGuiSelectableFlags_SpanAllColumns, ImVec2(0, cell));
+                // The identity is not drawn, but automation still addresses a row by it.
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+                if (GImGui->TestEngineHookItems)
+                    ImGuiTestEngineHook_ItemInfo(GImGui, ImGui::GetItemID(), identity.c_str(), ImGuiItemStatusFlags_None);
+#endif
                 const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride);
                 const int hoveredColumn = hovered ? ImGui::TableGetHoveredColumn() : -1;
                 auto* draw = ImGui::GetWindowDrawList();
@@ -1206,6 +1212,7 @@ void Workspace::DrawGlesLiveEvents() {
     if (live.connected && live.session && !live.session->observedDraws)
         ReportProblem("Live session", "A complete observed-draw inventory requires full hooks and paged coverage support.", "live-no-draws");
     else if (live.connected && !live.inventoryError.empty()) ReportProblem("Live session", "Incomplete snapshot: " + live.inventoryError, "live-inventory");
+    for (size_t i = 0; i < filtered.size(); ++i) live.visible.push_back(rows[filtered[i]].value("identity", ""));
     ImGui::End();
 }
 

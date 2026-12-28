@@ -463,6 +463,7 @@ endif()
 add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_tests.cpp src/tests/cache_tests.cpp src/tests/pipeline_cache_tests.cpp src/tests/optimizer_tests.cpp src/tests/device_tests.cpp src/tests/mesh_tests.cpp src/tests/live_capture_tests.cpp src/tests/replay_performance_tests.cpp src/tests/dump_feasibility.cpp
     src/tests/capture_save_tests.cpp src/shaders/syntax.cpp
     src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/gles_cli_tests.cpp src/tests/gles_fake_device_tests.cpp src/tests/gles_live_diagnostics_tests.cpp src/tests/replay_cli_tests.cpp
+    src/tests/gles_live_session_tests.cpp
     src/tests/gpu_measurement_tests.cpp src/tests/measurement_telemetry_tests.cpp
     src/tests/perf_session_tests.cpp src/tests/gpu_counter_tests.cpp src/tests/performance_series_tests.cpp
     src/tests/image_display_tests.cpp src/tests/image_display_outline_tests.cpp
@@ -500,6 +501,61 @@ if(MSVC)
 endif()
 add_test(NAME ui_auto COMMAND gfxrecon_gui_tests --test)
 set_tests_properties(ui_auto PROPERTIES TIMEOUT 300 WORKING_DIRECTORY "$<TARGET_FILE_DIR:gfxrecon_gui_tests>")
+
+# Standalone scheduler tests: header-only worker, no device, ADB or agent.
+add_executable(gfxrecon_gles_live_worker_tests src/tests/gles_live_worker_tests.cpp)
+target_include_directories(gfxrecon_gles_live_worker_tests PRIVATE src)
+target_link_libraries(gfxrecon_gles_live_worker_tests PRIVATE Threads::Threads)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_live_worker_tests PRIVATE /utf-8 /Zc:__cplusplus)
+endif()
+add_test(NAME gles_live_worker COMMAND gfxrecon_gles_live_worker_tests)
+set_tests_properties(gles_live_worker PROPERTIES TIMEOUT 120)
+
+# Standalone device-screen acquisition tests: fake ADB transport, no device and no ADB binary.
+add_executable(gfxrecon_gles_device_screen_tests src/tests/gles_device_screen_tests.cpp)
+target_include_directories(gfxrecon_gles_device_screen_tests PRIVATE src thirdparty/json/include)
+target_link_libraries(gfxrecon_gles_device_screen_tests PRIVATE gfxrecon_core)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_device_screen_tests PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gfxrecon_gles_device_screen_tests PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME gles_device_screen COMMAND gfxrecon_gles_device_screen_tests)
+set_tests_properties(gles_device_screen PROPERTIES TIMEOUT 120)
+
+add_executable(gfxrecon_gles_live_thumbnail_tests src/tests/gles_live_thumbnail_tests.cpp)
+target_include_directories(gfxrecon_gles_live_thumbnail_tests PRIVATE src thirdparty/json/include)
+target_link_libraries(gfxrecon_gles_live_thumbnail_tests PRIVATE gfxrecon_core)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_live_thumbnail_tests PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gfxrecon_gles_live_thumbnail_tests PRIVATE NOMINMAX)
+endif()
+add_test(NAME gles_live_thumbnail COMMAND gfxrecon_gles_live_thumbnail_tests)
+
+add_executable(gfxrecon_gles_live_overlay_tests thirdparty/apitrace-android/tools/gles_live_overlay_tests.cpp)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_live_overlay_tests PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gfxrecon_gles_live_overlay_tests PRIVATE NOMINMAX)
+endif()
+add_test(NAME gles_live_overlay COMMAND gfxrecon_gles_live_overlay_tests)
+
+# Device-free base-pass Program ID scoping: pure scope selection plus the agent's own parser.
+add_executable(gfxrecon_gles_live_scene_scope_tests src/tests/gles_live_scene_scope_tests.cpp)
+target_include_directories(gfxrecon_gles_live_scene_scope_tests PRIVATE src thirdparty/json/include)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_live_scene_scope_tests PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gfxrecon_gles_live_scene_scope_tests PRIVATE NOMINMAX)
+endif()
+add_test(NAME gles_live_scene_scope COMMAND gfxrecon_gles_live_scene_scope_tests)
+
+add_executable(gfxrecon_gles_live_stream_tests src/tests/gles_live_stream_tests.cpp)
+target_include_directories(gfxrecon_gles_live_stream_tests PRIVATE src thirdparty/json/include)
+target_link_libraries(gfxrecon_gles_live_stream_tests PRIVATE gfxrecon_core)
+if(MSVC)
+    target_compile_options(gfxrecon_gles_live_stream_tests PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(gfxrecon_gles_live_stream_tests PRIVATE NOMINMAX)
+endif()
+add_test(NAME gles_live_stream COMMAND gfxrecon_gles_live_stream_tests)
 
 # --- Install -------------------------------------------------------------------
 install(TARGETS gfxrecon_gui RUNTIME DESTINATION . BUNDLE DESTINATION .)
