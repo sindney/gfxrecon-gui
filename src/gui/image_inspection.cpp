@@ -20,6 +20,12 @@ std::string ImageBinding(const ResourceArtifact& asset){const auto& m=asset.meta
         if(api=="opengl"&&m.contains("cubeFace"))label+=" | face "+std::to_string(Number(m,"cubeFace"));
         return label;
     }
+    if(api=="d3d12" && m.value("category","")=="input"){
+        auto label=m.value("stage",std::string("shader"))+" root "+std::to_string(Number(m,"root_parameter"));
+        if(m.contains("descriptor_range"))label+=" range "+std::to_string(Number(m,"descriptor_range"));
+        if(m.contains("descriptor_index"))label+=" ["+std::to_string(Number(m,"descriptor_index"))+"]";
+        return label;
+    }
     if(m.value("category","")=="input")return m.value("stage",std::string("shader"))+" s"+std::to_string(Number(m,"set"))+" b"+std::to_string(Number(m,"binding"))+"["+std::to_string(Number(m,"arrayIndex"))+"]";
     return m.value("aspect",std::string("Output"))+" "+std::to_string(Number(m,"location"));
 }
@@ -139,6 +145,10 @@ void Workspace::DrawImages(){
     {
     RefreshOverlay refresh(Refreshing("Image"));
     const std::function<void()> drawVisualizationToolbar = [this]{
+        if (capture_ && capture_->IsD3D12()) {
+            ImGui::TextDisabled("D3D12 visualization modes unavailable");
+            return;
+        }
         const bool drawSelected=capture_&&selectedExecution_>=0&&selectedEvent_<capture_->events.size()&&capture_->events[selectedEvent_].name.rfind("vkCmdDraw",0)==0;
         const float selectorWidth = ImGui::GetFontSize()*5;
         const bool glDrawSelected=capture_&&capture_->IsGlTrace()&&selectedExecution_>=0&&selectedEvent_<capture_->events.size()&&capture_->events[selectedEvent_].name.find("Draw")!=std::string::npos;

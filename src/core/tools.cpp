@@ -39,6 +39,24 @@ std::string ResolveAstcenc(const std::filesystem::path& bundled) {
 #endif
     return FindExecutablePath("astcenc");
 }
+// The two D3D12 keys name directories, never executables. An empty value means
+// "not configured" and nothing on PATH is substituted for it.
+bool D3D12DirectoryReady(const std::string& name, const std::string& path) {
+    if (path.empty()) return false;
+    const auto directory = std::filesystem::u8path(path);
+    if (!std::filesystem::is_directory(directory)) return false;
+    if (name == "d3d12_tools") {
+#ifdef _WIN32
+        const std::string suffix = ".exe";
+#else
+        const std::string suffix;
+#endif
+        return std::filesystem::is_regular_file(directory / ("gfxrecon-replay" + suffix));
+    }
+    return std::filesystem::is_regular_file(directory / "d3d12.dll") &&
+        std::filesystem::is_regular_file(directory / "dxgi.dll") &&
+        std::filesystem::is_regular_file(directory / "d3d12_capture.dll");
+}
 } // namespace
 ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::path& exeDir) {
     ToolMap tools;
@@ -70,6 +88,17 @@ ToolMap ResolveTools(const std::filesystem::path& dir, const std::filesystem::pa
     tools["astcenc"] = ResolveAstcenc(bundled);
     tools["layer"] = hasBundle ? (bundled / "layer").u8string() : "";
     tools["validation_layer"] = hasBundle ? (bundled / "validation").u8string() : "";
+    // The D3D12 tool set is resolved only from a configured directory: a bundled
+    // tools/d3d12 directory, local-tools.json, then <settings>/gfxrecon_tools.json.
+    // An empty value means "not configured"; nothing on PATH is substituted for it.
+    tools["d3d12_tools"] = "";
+    tools["d3d12_capture"] = "";
+    if (hasBundle) {
+        const std::pair<const char*, std::filesystem::path> directories[] = {
+            {"d3d12_tools", bundled / "d3d12"}, {"d3d12_capture", bundled / "d3d12" / "capture"}};
+        for (const auto& [key, directory] : directories)
+            if (std::filesystem::is_directory(directory)) tools[key] = directory.u8string();
+    }
     tools["replay_apk"] = hasBundle ? (bundled / "android/replay-debug.apk").u8string() : "";
     tools["test_apk"] = hasBundle ? (bundled / "android/test_launcher-debug.apk").u8string() : "";
     tools["gpu_counter_producer"] = hasBundle ? (bundled / "android/gpu-counter-producer").u8string() : "";
@@ -109,6 +138,7 @@ std::map<std::string, bool> ToolAvailability(const ToolMap& tools) {
     std::map<std::string, bool> ready;
     for (const auto& [name, path] : tools) {
         const auto file = std::filesystem::u8path(path);
+        if (name == "d3d12_tools" || name == "d3d12_capture") { ready[name] = D3D12DirectoryReady(name, path); continue; }
         if (name == "validation_layer") { ready[name] = std::filesystem::is_regular_file(file / "VkLayer_khronos_validation.json"); continue; }
         ready[name] = !path.empty() && (name == "layer" ? std::filesystem::is_regular_file(file / "VkLayer_gfxreconstruct.json") :
             name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" ||
@@ -121,6 +151,13 @@ std::map<std::string, std::string> ProbeToolVersions(const ToolMap& tools, std::
     std::map<std::string, std::string> versions;
     for (const auto& [name, path] : tools) {
         if (cancel && cancel->load()) break;
+        if (name == "d3d12_tools" || name == "d3d12_capture") {
+            // Directories are never executed; the D3D12 capability probe does the real check.
+            ready[name] = D3D12DirectoryReady(name, path);
+            versions[name] = ready[name] ? "Directory present; D3D12 capability is verified by the D3D12 probe" :
+                path.empty() ? "Not configured" : "Directory or required files missing";
+            continue;
+        }
         if (name == "layer" || name == "validation_layer" || name == "replay_apk" || name == "test_apk" || name == "gpu_counter_producer" || name == "artifact_transport" || name == "gles_agent" || name == "gles_retrace" || name == "desktop_gl_wrapper") {
             ready[name] = std::filesystem::is_regular_file(std::filesystem::u8path(path) / (name == "layer" ? "VkLayer_gfxreconstruct.json" : ""));
             if (name == "validation_layer") ready[name] = std::filesystem::is_regular_file(std::filesystem::u8path(path) / "VkLayer_khronos_validation.json");

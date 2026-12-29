@@ -1,5 +1,6 @@
 #include "gui/workspace.h"
 #include "platform/dialogs.h"
+#include "core/d3d12_capability.h"
 #include "core/log.h"
 
 #include <misc/cpp/imgui_stdlib.h>
@@ -24,8 +25,69 @@ bool Workspace::DesktopOpenGlCapture() const {
 #ifdef __APPLE__
     return captureMode_ == 1;
 #else
-    return captureMode_ == 1 && captureDesktopGl_;
+    return captureMode_ == 1 && captureDesktopApi_ == 1;
 #endif
+}
+bool Workspace::DesktopD3D12Capture() const {
+#ifdef _WIN32
+    return captureMode_ == 1 && captureDesktopApi_ == 2;
+#else
+    return false;
+#endif
+}
+LiveCaptureState Workspace::D3D12LiveState() const {
+    LiveCaptureState state;
+    if (d3d12Ending_) {
+        state.phase = LivePhase::Stopping;
+        state.commandPending = state.endingSession = true;
+        state.detail = "Closing the application and restoring staged libraries";
+        state.captures = completedCaptures_;
+        return state;
+    }
+    const auto& dx = d3d12State_;
+    switch (dx.phase) {
+    case D3D12Phase::Starting: state.phase = LivePhase::Starting; break;
+    case D3D12Phase::Armed: state.phase = LivePhase::Armed; break;
+    case D3D12Phase::Triggering: state.phase = LivePhase::Triggering; break;
+    case D3D12Phase::Recording: state.phase = LivePhase::Recording; break;
+    case D3D12Phase::Ended: state.phase = dx.pendingRestoration.empty() ? LivePhase::Ended : LivePhase::Failed; break;
+    case D3D12Phase::Failed: state.phase = LivePhase::Failed; break;
+    }
+    state.commandPending = d3d12Action_ != D3D12Action::None || d3d12TriggerPending_;
+    state.detail = dx.pendingRestoration.empty() ? dx.detail : dx.pendingRestoration;
+    state.gameRunning = dx.running;
+    state.launcherPid = dx.pid;
+    for (const auto& capture : dx.captures) state.captures.push_back(capture.path);
+    return state;
+}
+bool Workspace::CaptureSessionActive() const {
+    if (d3d12Capture_) return CaptureTargetLocked();
+    return (liveCapture_ && liveCapture_->Active()) || glesSession_.has_value();
+}
+void Workspace::EndCaptureSession(bool closeGame) {
+    if (d3d12Capture_) {
+        if (Busy() || d3d12Ending_) return;
+        completedCaptures_ = D3D12LiveState().captures;
+        d3d12Ending_ = true;
+        d3d12Action_ = D3D12Action::End;
+    } else if (liveCapture_) liveCapture_->End(closeGame);
+    else if (glesSession_) EndGlesCaptureGui(closeGame);
+}
+void Workspace::StopCaptureRecording() {
+    if (d3d12Capture_ && !d3d12Ending_) d3d12Action_ = D3D12Action::Stop;
+    else if (liveCapture_) liveCapture_->StopCapture();
+}
+D3D12SessionOptions Workspace::D3D12Options() const {
+    D3D12SessionOptions options;
+    options.directory = captureSession_;
+    options.sessionsRoot = sessionsDir_;
+    options.libraryDirectory = std::filesystem::u8path(tools_.at("d3d12_capture"));
+    options.process.executable = std::filesystem::absolute(std::filesystem::u8path(captureExecutable_)).u8string();
+    options.process.arguments = SplitProcessArguments(windowsArguments_);
+    options.process.workingDirectory = captureWorkingDirectory_;
+    options.burstFrames = captureStyle_ == 0 ? static_cast<uint32_t>(captureLength_) : 0;
+    options.frames = captureFrames_;
+    return options;
 }
 void Workspace::SelectCaptureDevice(bool first){
     if(CaptureTargetLocked()||(!first&&captureMode_==1)||DesktopOpenGlCapture())return;
@@ -77,15 +139,15 @@ void Workspace::CheckCaptureSetup(bool launchAfter) {
     captureLaunchPending_=captureResumeLaunch_=launchAfter;captureSetupReady_=false;captureError_.clear();
     const auto fail=[&](const std::string& issue,const std::string& message){captureSetupIssue_=issue;captureError_=message;captureRepairOpen_=true;captureLaunchPending_=false;};
     const bool gles=captureMode_==0&&captureApi_==1;
-    const bool desktopGl=DesktopOpenGlCapture();
-    if(!gles&&!desktopGl&&!ToolAvailable("convert")){fail("tools","Configure the capture converter in Settings.");return;}
+    const bool desktopGl=DesktopOpenGlCapture(), d3d12=DesktopD3D12Capture();
+    if(!gles&&!desktopGl&&!d3d12&&!ToolAvailable("convert")){fail("tools","Configure the capture converter in Settings.");return;}
     if(captureMode_==0&&!ToolAvailable("adb")){fail("tools","Configure Android Platform-Tools (adb) in Settings.");return;}
     if(gles&&(!ToolAvailable("gles_agent")||!ToolAvailable("apitrace"))){fail("tools","Configure gles_agent and apitrace in Settings > Tools and devices.");return;}
     if(desktopGl&&!ToolAvailable("apitrace")){fail("tools","Configure desktop apitrace in Settings > Tools and devices.");return;}
     if(!desktopGl&&(captureStyle_==0||(gles&&captureStyle_==2))&&(captureLength_<1||captureLength_>1000000)){fail("options","Choose 1 to 1,000,000 frames in recording options.");return;}
     if(!desktopGl&&!gles&&captureStyle_==2)try{ValidateCaptureFrames(captureFrames_);}catch(const std::exception& e){fail("options",e.what());return;}
     const auto tools=tools_;const auto serial=captureSerial_,package=capturePackage_,executable=captureExecutable_;const auto mode=captureMode_,api=captureApi_;
-    Start("Checking capture setup",[this,tools,serial,package,executable,mode,api,launchAfter,desktopGl]{
+    Start("Checking capture setup",[this,tools,serial,package,executable,mode,api,launchAfter,desktopGl,d3d12]{
         WorkspaceResult r;r.captureProbe=true;r.captureSetupIssue="tools";
         try{
             if(mode==0){
@@ -107,6 +169,13 @@ void Workspace::CheckCaptureSetup(bool launchAfter) {
                     if(package.empty()||package.find('.')==std::string::npos||package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._")!=std::string::npos)
                         throw std::runtime_error("Choose a valid Android package.");
                     adb.Shell({"run-as",package,"id"});
+                }
+            }else if(d3d12){
+                const auto capability = ProbeD3D12Capability(tools, &cancel_);
+                if (!capability.available) throw std::runtime_error(capability.reason);
+                if (launchAfter && !std::filesystem::is_regular_file(std::filesystem::u8path(executable))) {
+                    r.captureSetupIssue = "target";
+                    throw std::runtime_error("Choose an existing D3D12 executable.");
                 }
             }else if(desktopGl){
                 if(launchAfter){r.captureSetupIssue="target";ResolveOpenGlApplication(std::filesystem::u8path(executable));}
@@ -144,12 +213,27 @@ void Workspace::StartCapture() {
     if (!desktopGl && captureStyle_ != 2) { StartLiveCapture(); return; }
     if (HasUnsavedEdits()) { status_ = "Export or revert shader edits before starting a new capture."; return; }
     if (Busy()) return;
+    d3d12Capture_.reset();
     liveCapture_.reset(); glesSession_.reset(); liveCaptureDetail_.clear();
     captureInProgress_ = true; captureError_.clear();
     completedCaptures_.clear();
     SetCaptureProgress("Preparing capture");
     captureSession_ = Session(sessionsDir_);
     const auto session = captureSession_;
+    if (DesktopD3D12Capture()) {
+        auto options = D3D12Options();
+        options.progress = [this](const std::string& phase) { SetCaptureProgress(phase); };
+        Start("Capturing Direct3D 12 application", [this, options] {
+            const auto captured = CaptureD3D12Scheduled(options, &cancel_);
+            WorkspaceResult result;
+            for (const auto& capture : captured.captures) result.completedCaptures.push_back(capture.path);
+            result.captureRuntimeError = captured.failure;
+            if (result.captureRuntimeError.empty() && !captured.restore.restored) result.captureRuntimeError = captured.restore.reason;
+            result.message = result.captureRuntimeError.empty() ? "D3D12 capture complete. Select a capture to open." : result.captureRuntimeError;
+            return result;
+        }, JobKind::Capture);
+        return;
+    }
     const auto tools = tools_; const auto serial = captureSerial_;
     const auto package = capturePackage_, arguments = captureArguments_, frames = captureFrames_;
     const auto executable = captureExecutable_, working = captureWorkingDirectory_, windowsArgs = windowsArguments_;
@@ -202,8 +286,19 @@ void Workspace::StartLiveCapture() {
     if (Busy() || HasUnsavedEdits()) { status_ = "Finish the current operation or export/revert shader edits first."; return; }
     if (CaptureSessionActive()) return;
     if (captureStyle_ == 0 && (captureLength_ < 1 || captureLength_ > 1000000)) { captureError_ = "Choose 1 to 1,000,000 frames per trigger."; return; }
+    d3d12Capture_.reset();
     liveCapture_.reset(); glesSession_.reset(); captureSession_ = Session(sessionsDir_); captureError_.clear();
     completedCaptures_.clear();
+    if (DesktopD3D12Capture()) {
+        auto options = D3D12Options();
+        Start("Arming D3D12 capture session", [options] {
+            WorkspaceResult result;
+            result.d3d12Session = std::make_shared<D3D12CaptureSession>(options);
+            result.message = "D3D12 session is launching; no frames are recorded until triggered.";
+            return result;
+        }, JobKind::Capture);
+        return;
+    }
     if (captureMode_ == 0 && captureApi_ == 1) {
         const auto tools = tools_; const auto serial = captureSerial_;
         const auto package = capturePackage_, arguments = captureArguments_;
@@ -328,6 +423,54 @@ void Workspace::EndGlesCaptureGui(bool closeGame) {
     }, JobKind::Capture);
 }
 void Workspace::PollLiveCapture() {
+    if (d3d12Capture_) {
+        if (d3d12Poll_.valid() && d3d12Poll_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            d3d12TriggerPending_ = false;
+            try { d3d12State_ = d3d12Poll_.get(); }
+            catch (const std::exception& error) {
+                d3d12State_.phase = D3D12Phase::Failed;
+                d3d12State_.detail = error.what();
+            }
+            if (d3d12State_.phase == D3D12Phase::Ended || d3d12State_.phase == D3D12Phase::Failed) {
+                d3d12Ending_ = false;
+                d3d12Action_ = D3D12Action::None;
+            }
+        }
+        const auto state = D3D12LiveState();
+        if (state.detail != liveCaptureDetail_) {
+            liveCaptureDetail_ = state.detail;
+            if (state.phase == LivePhase::Failed) {
+                captureError_ = state.detail;
+                captureSetupIssue_ = "runtime";
+                captureResumeLaunch_ = false;
+                ReportProblem("D3D12 capture failed", state.detail);
+            }
+            const auto indicator = state.phase == LivePhase::Failed ? PanelState::Failed :
+                state.phase == LivePhase::Armed || state.phase == LivePhase::Ended ? PanelState::Inactive : PanelState::Running;
+            panelStatuses_["Console"] = {indicator, state.detail};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const bool terminal = d3d12State_.phase == D3D12Phase::Ended || d3d12State_.phase == D3D12Phase::Failed;
+        if (!d3d12Poll_.valid() && (d3d12Action_ != D3D12Action::None || (!terminal && now >= d3d12NextPoll_))) {
+            const auto action = d3d12Action_;
+            d3d12Action_ = D3D12Action::None;
+            d3d12TriggerPending_ = action == D3D12Action::Capture;
+            d3d12NextPoll_ = now + std::chrono::milliseconds(40);
+            d3d12Poll_ = std::async(std::launch::async, [session = d3d12Capture_, action] {
+                if (action == D3D12Action::End) {
+                    const auto restore = session->End(true);
+                    auto result = session->State();
+                    if (!restore.restored) result.pendingRestoration = restore.reason;
+                    return result;
+                }
+                if (action == D3D12Action::Capture) session->Capture();
+                if (action == D3D12Action::Stop) session->StopCapture();
+                session->Poll();
+                return session->State();
+            });
+        }
+        return;
+    }
     if(!liveCapture_)return;const auto state=liveCapture_->State();
     const bool running=state.phase==LivePhase::Starting||state.phase==LivePhase::Triggering||state.phase==LivePhase::Recording||state.phase==LivePhase::Stopping||state.phase==LivePhase::Retrieving;
     if(state.detail!=liveCaptureDetail_){

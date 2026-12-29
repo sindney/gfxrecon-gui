@@ -285,15 +285,74 @@ void ConvertApitraceToJsonl(const std::string& apitraceExe, const std::string& i
     std::filesystem::remove(dumpFile, ec);
 }
 } // namespace
+bool DetectD3D12Capture(const std::filesystem::path& file, const std::atomic_bool* cancel) {
+    if (cancel && cancel->load()) throw std::runtime_error("Import cancelled");
+    std::ifstream input(file, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("Cannot open GFXR capture: " + file.u8string());
+    const auto length = input.tellg();
+    auto invalid = [](const char* detail) { return std::runtime_error(std::string("Invalid GFXR capture: ") + detail); };
+    if (length < 16) throw invalid("truncated file header");
+    input.seekg(0);
+    auto read = [&](unsigned char* bytes, size_t size) {
+        if (!input.read(reinterpret_cast<char*>(bytes), size)) throw invalid("truncated block stream");
+    };
+    auto littleEndian = [](const unsigned char* bytes, size_t size) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < size; ++i) value |= uint64_t(bytes[i]) << (i * 8);
+        return value;
+    };
+    unsigned char header[16];
+    read(header, sizeof(header));
+    if (littleEndian(header, 4) != 0x52584647) throw invalid("unrecognized file signature");
+    if (littleEndian(header + 4, 4) != 0 || littleEndian(header + 8, 4) > 1) throw invalid("unsupported file format version");
+    const auto options = littleEndian(header + 12, 4);
+    const auto end = static_cast<uint64_t>(length);
+    uint64_t position = sizeof(header) + options * 8;
+    if (position > end) throw invalid("truncated file options");
+    while (position < end) {
+        if (cancel && cancel->load()) throw std::runtime_error("Import cancelled");
+        unsigned char block[12];
+        if (end - position < sizeof(block)) throw invalid("truncated block header");
+        input.seekg(static_cast<std::streamoff>(position));
+        read(block, sizeof(block));
+        position += sizeof(block);
+        const auto size = littleEndian(block, 8), type = littleEndian(block + 8, 4);
+        if (size > end - position) throw invalid("block extends beyond the input file");
+        const auto baseType = type & 0x7fffffff;
+        if (baseType == 4 || baseType == 6) {
+            const auto minimum = 12u + (baseType == 6 ? 8u : 0u) + (type & 0x80000000 ? 8u : 0u);
+            if (size < minimum) throw invalid("truncated API call header");
+            unsigned char id[4];
+            read(id, sizeof(id));
+            const auto family = littleEndian(id, sizeof(id)) >> 16;
+            if (family == 2 || family == 3) return true;
+            if (family == 1) return false;
+        }
+        position += size;
+    }
+    return false;
+}
+
 ImportResult ImportCapture(const std::filesystem::path& file, const std::filesystem::path& cacheRoot,
                            const std::map<std::string, std::string>& tools, const std::atomic_bool* cancel) {
     ImportResult result;
     if (!std::filesystem::is_regular_file(file)) throw std::runtime_error("Capture file does not exist: " + file.u8string());
     std::string identity = "jsonl";
-    const auto convert = Tool(tools, "convert"), extract = Tool(tools, "extract"), apitrace = Tool(tools, "apitrace");
+    auto convert = Tool(tools, "convert"), extract = Tool(tools, "extract");
+    const auto apitrace = Tool(tools, "apitrace");
+    const bool d3d12 = file.extension() == ".gfxr" && DetectD3D12Capture(file, cancel);
     if (file.extension() == ".gfxr") {
+        if (d3d12) {
+            const auto directory = std::filesystem::u8path(Tool(tools, "d3d12_tools"));
+            const auto converter = directory / "gfxrecon-convert.exe";
+            const auto extractor = directory / "gfxrecon-extract.exe";
+            if (directory.empty() || !std::filesystem::is_regular_file(converter))
+                throw std::runtime_error("missing_tool: Configure the D3D12-enabled converter in d3d12_tools to open this capture.");
+            convert = converter.u8string();
+            extract = std::filesystem::is_regular_file(extractor) ? extractor.u8string() : "";
+        }
         if (convert.empty()) throw std::runtime_error("Configure gfxrecon-convert in Settings > Tools and devices to open .gfxr files.");
-        identity = CachedSha256File(std::filesystem::u8path(FindExecutablePath(convert)), cancel).substr(0, 16);
+        identity = (d3d12 ? "d3d12-" : "") + CachedSha256File(std::filesystem::u8path(FindExecutablePath(convert)), cancel).substr(0, 16);
         identity += "-" + (std::filesystem::is_regular_file(std::filesystem::u8path(extract)) ?
             CachedSha256File(std::filesystem::u8path(extract), cancel).substr(0, 16) : std::string("noextract"));
     } else if (file.extension() == ".trace") {
@@ -322,7 +381,7 @@ ImportResult ImportCapture(const std::filesystem::path& file, const std::filesys
         } else if (file.extension() == ".trace") {
             ConvertApitraceToJsonl(FindExecutablePath(apitrace), FindExecutablePath(Tool(tools,"gles_index")), file, jsonl, sourceHash,cancel);
         } else std::filesystem::copy_file(file, jsonl);
-        return ReadCapture(jsonl, cancel);
+        return ReadCapture(jsonl, cancel, d3d12);
     }, cancel);
     result.directory = cached.directory; result.capture = cached.capture; result.cacheHit = cached.hit;
     result.capture->fingerprint = cached.fingerprint;

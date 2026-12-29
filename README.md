@@ -4,7 +4,7 @@
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D4.svg)
 ![MacOS](https://img.shields.io/badge/platform-MacOS-brightgreen.svg)
 
-A Vulkan and Android OpenGL ES capture inspector for Windows and macOS, with a
+A Vulkan and Android OpenGL ES / OpenGL / D3D12 capture inspector for Windows and macOS, with a
 desktop GUI and JSON CLI. Inspect draws, images, buffers and meshes, and replay
 supported shader edits.
 
@@ -31,6 +31,7 @@ afterward.
 | Recovery | Retry a job; completed outputs remain usable | A lost remote context can require reconnecting and reopening the capture |
 | Repeated inspection | More startup and capture-loading work; often slower | Keeps the capture loaded and amortizes setup across requests |
 | Script and agent interface | Packaged JSON CLI over the same core as the GUI | CLI commands and scripting APIs are available; custom analysis needs its own automation layer |
+| Live inspection | With injection, suppoprt live replacment of shader/texture/buffers. | Not supported |
 
 Our CLI needs neither an open inspector GUI nor an MCP bridge. RenderDoc
 automation is possible too: it provides `renderdoccmd` and
@@ -59,15 +60,6 @@ Extract the release for your platform:
 
 The GUI and CLI share these locations. Use `--settings-dir DIR` to choose another
 location. macOS test packages are ad-hoc signed and not notarized.
-
-1. Open **File > Samples > Indexed cube (mesh)**.
-2. Select a submitted draw in **Events**.
-3. Use **Image** for attachments, **Mesh** for geometry, and **Pipeline** for bindings.
-4. Open a shader, enable **Edit**, then **Compile** and **Apply**.
-5. **Reset shader** restores the captured shader and replays automatically.
-
-The bundled triangle, cube and indirect-triangle captures work without a phone.
-Android Vulkan replay needs a compatible, authorized, unlocked device and the replay APK.
 
 On macOS, local GPU replay needs a Vulkan runtime. Install the
 [LunarG Vulkan SDK for macOS](https://vulkan.lunarg.com/sdk/home#mac), then
@@ -144,32 +136,21 @@ for three seconds from the first highlighted draw on updated agents; older
 agents with Locate support show a continuous highlight. The optional sampled
 framebuffer narrows the pass, not the object.
 
-On updated agents, choose the observed **base-pass framebuffer** in Events
-before starting **Program ID**. The list shows depth-tested, depth-writing
-color draws as a clue; the framebuffer number alone does not identify the
-base pass. The palette colors up to 32 recent programs in the selected
-framebuffer and context only, without recoloring their other passes. Starting
-Program ID turns off Auto Solid and reverts its edit first. Stop Program ID to
-remove the palette immediately, or detach and let the 15-second lease expire.
-The palette itself does not change persistent shader rules or texture overrides.
-The game’s post-processing can change how a palette color appears on screen.
-
 **Image** embeds the video-only live device display from the bundled scrcpy
 adapter. No external window, separate scrcpy install, or periodic screenshot
-is used. **Inputs**
-shows original bindings sampled on a matching draw and automatically loads
-thumbnails for visible supported rows, one at a time. A changed binding does
-not reuse the old thumbnail. The sampler name and thumbnail stay visible;
-hover the row for binding metadata and readback status. Failed readbacks back
-off and retry automatically. Device samples and bindings are not synchronized, and
-neither is an offline replay result. Use **Capture > Live shader diagnostics >
-Save screenshot** for an Inspector-started session, or CLI `live-screenshot`
-for a borrowed session, to save a display sample and rule receipt.
+is used.
 
-## TODO
+**Inputs** shows original bindings sampled on a matching draw and automatically loads
+thumbnails for visible supported rows, one at a time.
 
-- [ ] Complete [standalone state reconstruction](openspec/changes/android-gles-portable-state/proposal.md)
-  for general Android OpenGL ES capture windows and enable repeated compact captures.
+## Direct3D 12 on Windows
+
+Capture a desktop application from the GUI or `capture desktop --api d3d12`,
+then open the resulting `.gfxr` for local frame replay and selected-draw
+resource readback. Pipeline and shader inspection are read-only. Mesh preview
+uses input buffers; it does not evaluate DXIL or visualize post-vertex geometry.
+See the [build guide](docs/BUILD.md#direct3d-12-capture-and-replay-windows-x64)
+and the [CLI guide](docs/CLI.md#direct3d-12-inspection) for setup and limitations.
 
 ## CLI
 
@@ -233,3 +214,9 @@ See the [build guide](docs/BUILD.md) for executable locations, replay tools,
 Android prerequisites, and app/CLI ZIP packaging for Windows and macOS.
 Licensed under [MIT](LICENSE). Third-party components retain their own licenses;
 see [licenses](licenses).
+
+## TODO
+
+- [ ] Complete [standalone state reconstruction](openspec/changes/android-gles-portable-state/proposal.md)
+  for general Android OpenGL ES capture windows and enable repeated compact captures.
+- [ ] Support live inspection for Vulkan as well.

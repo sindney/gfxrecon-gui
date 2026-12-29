@@ -241,8 +241,11 @@ Json ExportCapture(const Capture& capture, const std::filesystem::path& source, 
         }
     }
     std::vector<uint64_t> first(capture.frames + 1, 0), last(capture.frames + 1, 0), events(capture.frames + 1, 0), draws(capture.frames + 1, 0);
-    for (const auto& e : capture.events) { const auto f = std::min<size_t>(e.frame, capture.frames); if (!first[f]) first[f] = e.block; last[f] = e.block; ++events[f]; }
-    for (const auto& x : capture.executions) ++draws[std::min<size_t>(x.frame, capture.frames)];
+    for (const auto& e : capture.events) {
+        if (capture.IsD3D12() && e.frame > capture.frames) continue;
+        const auto f = std::min<size_t>(e.frame, capture.frames); if (!first[f]) first[f] = e.block; last[f] = e.block; ++events[f];
+    }
+    for (const auto& x : capture.executions) if (!capture.IsD3D12() || x.frame <= capture.frames) ++draws[std::min<size_t>(x.frame, capture.frames)];
     const auto mapping = capture.header.value("inspector_application_frames", Json::object());
     for (uint32_t f = 1; f <= capture.frames; ++f) {
         Json item{{"frame", f}, {"first_block", first[f]}, {"last_block", last[f]}, {"events", events[f]}, {"executions", draws[f]}, {"path", FrameDirectory(f) + "/frame.json"}};
@@ -294,7 +297,26 @@ Json ExportPass(const Capture& capture, const DumpIndex& index, const FramePasse
     return result;
 }
 Json ExportDraw(const Capture& capture, const DumpIndex& index, size_t execution) {
-    const auto& x = capture.executions.at(execution); const auto& event = capture.events.at(x.event); const auto& location = index.draws.at(execution);
+    const auto& x = capture.executions.at(execution); const auto& event = capture.events.at(x.event);
+    if (capture.IsD3D12()) {
+        Json result{{"schema", kSchema}, {"api", "d3d12"}, {"frame", x.frame}, {"block", event.block}, {"execution", execution},
+                    {"call", ExportEvent(capture, x.event)}, {"submit", x.submit}, {"command_list", event.commandBuffer},
+                    {"recording_begin", x.begin}, {"generation", x.generation}, {"invocation_path", x.invocationPath},
+                    {"readback_available", x.d3d12Dump.has_value()}};
+        if (x.d3d12State) {
+            result["state"] = *x.d3d12State;
+            result["pipeline"] = x.d3d12State->value("pipeline", uint64_t{0});
+        }
+        if (event.drawCounts) {
+            const auto& count = *event.drawCounts;
+            result["geometry"] = {{"elements_per_instance", count.elements}, {"instances", count.instances}, {"indexed", count.indexed},
+                                  {"triangles", count.triangles ? Json(*count.triangles) : Json{}}};
+        }
+        if (x.d3d12Dump) result["selector"] = capture.DumpRequest(execution);
+        else result["unavailable"] = x.unavailable;
+        return result;
+    }
+    const auto& location = index.draws.at(execution);
     Json args = Json::object();
     try { args = capture.ReadEvent(x.event)["function"].value("args", Json::object()); } catch (...) {}
     const bool dispatch = Starts(event.name, "vkCmdDispatch");
@@ -357,7 +379,8 @@ Json ExportEvent(const Capture& capture, size_t index, std::istream* stream) {
     if (!event.label.empty()) result["label"] = event.label;
     if (event.draw) result["draw"] = true;
     const auto record = ReadRecord(capture, index, stream);
-    for (const char* kind : {"function", "meta"}) if (record.contains(kind)) {
+    if (event.receiver) result["object"] = {{"handle", event.receiver}, {"type", event.receiverType}};
+    for (const char* kind : {"function", "method", "meta"}) if (record.contains(kind)) {
         result["args"] = record[kind].value("args", Json::object());
         if (record[kind].contains("return")) result["return"] = record[kind]["return"];
         return result;

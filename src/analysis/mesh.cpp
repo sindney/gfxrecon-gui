@@ -1,4 +1,6 @@
 #include "analysis/mesh.h"
+#include "analysis/d3d12_resources.h"
+#include <charconv>
 #include "shaders/metadata.h"
 #include "core/artifacts.h"
 #include <spirv_glsl.hpp>
@@ -240,6 +242,126 @@ static MeshData DecodeMeshData(const Capture& capture, size_t occurrence, const 
         PostShader(mesh, binary, draw, directory, stage->entry);
     } catch (const std::exception& error) { mesh.postDiagnostic = error.what(); }
     mesh.provenance = "Input bytes read back by replay; post-VS positions evaluated locally in OpenGL. Device-specific floating-point behavior may differ.";
+    return mesh;
+}
+MeshData ReadD3D12MeshData(const Capture& capture,size_t occurrence,const std::vector<ResourceArtifact>& resources,
+                           uint32_t instance,const std::atomic_bool* cancel) {
+    const auto& execution=capture.executions.at(occurrence);
+    const auto& event=capture.events.at(execution.event);
+    MeshData mesh;mesh.block=event.block;mesh.submit=execution.submit;mesh.instance=instance;
+    mesh.provenance="Recorded D3D12 input layout and post-draw buffer readback; input space only.";
+    mesh.postDiagnostic="Post-vertex evaluation is unavailable for D3D12.";
+    try {
+        const bool indexed=event.name=="DrawIndexedInstanced";
+        if(event.name=="ExecuteIndirect")throw std::runtime_error("Indirect geometry and counts require command argument readback.");
+        if(!indexed&&event.name!="DrawInstanced")throw std::runtime_error("This D3D12 execution has no direct vertex input.");
+        if(!execution.d3d12State)throw std::runtime_error("No recorded D3D12 input state.");
+        const auto& state=*execution.d3d12State;
+        mesh.pipeline=Number(state,"pipeline");
+        const auto& info=capture.pipelineInfo.at(mesh.pipeline);
+        const auto layout=info.value("InputLayout",Json::object()).value("pInputElementDescs",Json::array());
+        if(!layout.is_array()||layout.size()>32)throw std::runtime_error("Invalid or unavailable D3D12 input layout");
+        mesh.parameters=capture.ReadEvent(execution.event).at("method").at("args");
+        mesh.topology=state.value("topology",std::string{});
+        const auto topology=mesh.topology=="D3D_PRIMITIVE_TOPOLOGY_POINTLIST"?0u:mesh.topology=="D3D_PRIMITIVE_TOPOLOGY_LINELIST"?1u:
+            mesh.topology=="D3D_PRIMITIVE_TOPOLOGY_LINESTRIP"?2u:mesh.topology=="D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST"?3u:
+            mesh.topology=="D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP"?4u:UINT32_MAX;
+        if(topology==UINT32_MAX)throw std::runtime_error("Unsupported D3D12 topology: "+mesh.topology);
+        const auto count=Number(mesh.parameters,indexed?"IndexCountPerInstance":"VertexCountPerInstance");
+        if(!count||count>kMaxVertices)throw std::runtime_error("D3D12 draw is empty or exceeds the input geometry preview limit");
+        const auto instances=Number(mesh.parameters,"InstanceCount");
+        mesh.firstInstance=static_cast<uint32_t>(Number(mesh.parameters,"StartInstanceLocation"));
+        if(instance>=instances)throw std::runtime_error("Selected instance is outside the draw");
+        auto address=[](const Json& view){
+            const auto& value=view.at("BufferLocation");
+            if(value.is_number_unsigned()||value.is_number_integer())return value.get<uint64_t>();
+            const auto text=value.get<std::string>();uint64_t n=0;
+            if(text.rfind("0x",0)!=0)throw std::runtime_error("Invalid D3D12 GPU address");
+            const auto parsed=std::from_chars(text.data()+2,text.data()+text.size(),n,16);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size())throw std::runtime_error("Invalid D3D12 GPU address");
+            return n;
+        };
+        auto read=[&](const char* role,const Json& view,uint32_t slot){
+            const auto gpu=address(view),size=Number(view,"SizeInBytes");
+            const ResourceArtifact* found=nullptr;
+            for(const auto& a:resources)if(a.role==role && Number(a.metadata,"buffer_location")==gpu &&
+                    a.size==size && (!a.metadata.contains("vertexBufferBinding")||Number(a.metadata,"vertexBufferBinding")==slot)){
+                if(found)throw std::runtime_error("Ambiguous D3D12 buffer view");
+                found=&a;
+            }
+            if(!found||found->size>64*1024*1024)throw std::runtime_error("Missing or oversized readback for "+std::string(role)+" slot "+std::to_string(slot));
+            return Bytes(found->file.parent_path(),{{"file",found->file.filename().u8string()}});
+        };
+        std::vector<uint32_t> segments{0};
+        if(indexed){
+            const auto& view=state.at("index_buffer");
+            const auto format=view.value("Format",std::string{});
+            const uint64_t width=format=="DXGI_FORMAT_R16_UINT"?2:format=="DXGI_FORMAT_R32_UINT"?4:0;
+            if(!width)throw std::runtime_error("Unsupported D3D12 index format: "+format);
+            const auto bytes=read("indexBuffer",view,0);
+            const auto first=Number(mesh.parameters,"StartIndexLocation");
+            const auto base=mesh.parameters.value("BaseVertexLocation",int64_t(0));
+            if(first>bytes.size()/width||count>bytes.size()/width-first)throw std::runtime_error("Index dump does not cover the selected D3D12 draw");
+            const auto restart=info.value("IBStripCutValue",std::string{});
+            for(uint64_t i=0;i<count;++i){
+                uint32_t id=0;std::memcpy(&id,bytes.data()+(first+i)*width,width);
+                if((topology==2||topology==4)&&((id==0xffff&&width==2&&restart=="D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF")||
+                   (id==UINT32_MAX&&width==4&&restart=="D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF"))){segments.push_back(0);continue;}
+                const auto vertex=int64_t(id)+base;
+                if(vertex<0||vertex>UINT32_MAX)throw std::runtime_error("D3D12 base vertex is outside the input range");
+                mesh.vertexIds.push_back(static_cast<uint32_t>(vertex));++segments.back();
+            }
+        }else{
+            const auto first=Number(mesh.parameters,"StartVertexLocation");
+            if(first>UINT32_MAX-count+1)throw std::runtime_error("D3D12 first vertex overflows the input range");
+            for(uint64_t i=0;i<count;++i)mesh.vertexIds.push_back(static_cast<uint32_t>(first+i));
+            segments.back()=static_cast<uint32_t>(count);
+        }
+        mesh.primitiveIndices=BuildMeshPrimitives(topology,segments,mesh.primitiveSize);
+        if(mesh.primitiveSize==3)mesh.parameters["submitted_triangles"]=uint64_t(mesh.primitiveIndices.size()/3)*instances;
+        bool position=false;
+        std::map<uint32_t,std::vector<uint8_t>> buffers;
+        std::map<uint32_t,uint64_t> nextOffsets;
+        uint32_t nextAttribute=1;
+        for(const auto& item:layout){
+            std::string semantic=item.value("SemanticName",std::string{});
+            for(auto& c:semantic)if(c>='a'&&c<='z')c=static_cast<char>(c-'a'+'A');
+            const auto format=item.value("Format",std::string{});
+            const auto slot=static_cast<uint32_t>(Number(item,"InputSlot"));
+            const bool isPosition=semantic=="POSITION"&&Number(item,"SemanticIndex")==0;
+            try {
+                const auto element=DescribeDxgiElement(format);
+                if(!element.bytes)throw std::runtime_error("Unsupported vertex format "+format);
+                auto offset=Number(item,"AlignedByteOffset");
+                if(offset==UINT32_MAX||item.value("AlignedByteOffset",Json{})=="D3D12_APPEND_ALIGNED_ELEMENT")offset=nextOffsets[slot];
+                nextOffsets[slot]=offset+element.bytes;
+                const auto& view=state.at("vertex_buffers").at(std::to_string(slot));
+                const auto stride=Number(view,"StrideInBytes");
+                if(!stride||offset>stride||element.bytes>stride-offset)throw std::runtime_error("Invalid vertex stride or element offset");
+                if(!buffers.count(slot))buffers.emplace(slot,read("vertexBuffer",view,slot));
+                const auto& bytes=buffers.at(slot);
+                const bool perInstance=item.value("InputSlotClass",std::string{})=="D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA";
+                const auto step=Number(item,"InstanceDataStepRate");
+                MeshAttribute attribute;
+                attribute.location=isPosition?0:nextAttribute++;
+                attribute.binding=slot;
+                attribute.format=format;
+                for(auto vertex:mesh.vertexIds){
+                    if(cancel&&cancel->load())throw std::runtime_error("D3D12 mesh readback cancelled");
+                    const auto id=perInstance?uint64_t(mesh.firstInstance)+(step?instance/step:0):vertex;
+                    if(id>(UINT64_MAX-offset)/stride)throw std::runtime_error("Vertex byte offset overflow");
+                    const auto at=id*stride+offset;
+                    if(at>bytes.size()||element.bytes>bytes.size()-at)throw std::runtime_error("Vertex dump does not cover the selected draw");
+                    attribute.values.push_back(DecodeDxgiElement(bytes.data()+at,format));
+                }
+                position|=isPosition;
+                mesh.attributes.push_back(std::move(attribute));
+            }catch(const std::exception& error){if(cancel&&cancel->load())throw;mesh.diagnostic+=semantic+": "+error.what()+"\n";}
+        }
+        mesh.inputPositionUnavailable=!position;
+        if(!position){mesh.diagnostic+="No readable POSITION0 input; no substitute position is used.";}
+        else std::stable_sort(mesh.attributes.begin(),mesh.attributes.end(),[](const auto& a,const auto& b){return a.location<b.location;});
+    }catch(const std::exception& error){if(cancel&&cancel->load())throw;mesh.diagnostic=error.what();}
     return mesh;
 }
 bool SupportsMeshDraw(const std::string& command){

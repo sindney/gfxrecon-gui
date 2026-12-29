@@ -12,6 +12,7 @@
 #include "capture/gles_live_stream.h"
 #include "capture/gles_live_thumbnail.h"
 #include "core/image_io.h"
+#include "capture/d3d12_session.h"
 #include "capture/live_capture.h"
 #include "capture/save_capture.h"
 #include <TextEditor.h>
@@ -97,9 +98,10 @@ struct WorkspaceResult {
     std::optional<ResourceArtifact> mipResource;
     bool captureSetupReady = false;
     bool captureProbe = false;
-    std::string captureSetupIssue, captureSetupError;
+    std::string captureSetupIssue, captureSetupError, captureRuntimeError;
     bool deferReplay = false;
     std::shared_ptr<LiveCaptureSession> liveSession;
+    std::shared_ptr<D3D12Session> d3d12Session;
     std::shared_ptr<MeshData> mesh;
     std::string meshError;
     std::map<std::string, bool> toolReady;
@@ -188,6 +190,18 @@ public:
     void ClearPerformanceFixture() { perfFixture_ = false; perfResult_ = Json(); perfCapabilities_ = Json(); }
     void ConfigurePerformanceCaptureForTests(std::shared_ptr<Capture> capture, uint32_t frame, const std::string& serial);
     void ConfigureReplayFixture(const std::string& path){tools_["replay"]=path;RefreshToolAvailability();}
+    std::string ConfigureD3D12ToolFixture(const std::string& path) {
+        auto previous = tools_["d3d12_tools"]; tools_["d3d12_tools"] = path; RefreshToolAvailability(); return previous;
+    }
+    const std::string& CaptureErrorForTests() const { return captureError_; }
+    void ClearD3D12CaptureForTests() {
+        if(capture_&&capture_->IsD3D12()){
+            capture_.reset(); ++selectionGeneration_; selectedEvent_=0; selectedExecution_=-1;
+            pendingFrame_=0; pendingDraw_=false; InvalidateDrawResources(); mesh_.Release(); image_.Release();
+            shader_={};glsl_.clear();assembly_.clear();shaderMetadata_.clear();shaderEditLimitation_.clear();editor_.SetText("");
+            filterDirty_=true;
+        }
+    }
     void StartFrameReplayForTests(bool fresh=false){ReplayFrame(false,false,0,false,false,false,false,fresh);}
     void SetReplayDevicesForTests(std::vector<AndroidDevice> devices){devices_=std::move(devices);}
     void ConfigureArtifactTransportFixture(const std::string& path){tools_["artifact_transport"]=path;}
@@ -197,7 +211,7 @@ public:
         captureSerial_.clear();captureStyle_=0;captureLength_=3;captureSetupReady_=false;captureError_.clear();
         captureDiscoverPending_=captureInspectPending_=captureLaunchPending_=false;
     }
-    void ClearCaptureUiFixture(){captureUiFixture_=false;captureStateFixture_.reset();devices_.clear();deviceInfo_.reset();androidSerial_.clear();captureSerial_.clear();captureError_.clear();captureRepairOpen_=false;}
+    void ClearCaptureUiFixture(){captureUiFixture_=false;captureStateFixture_.reset();devices_.clear();deviceInfo_.reset();androidSerial_.clear();captureSerial_.clear();captureError_.clear();captureRepairOpen_=false;captureDiscoverPending_=captureInspectPending_=captureLaunchPending_=captureResumeLaunch_=false;captureSelectFirst_=false;}
     void SetCaptureUiStateForTests(std::optional<LiveCaptureState> state){captureStateFixture_=std::move(state);}
     const std::string& CaptureSerialForTests()const{return captureSerial_;}
     const std::string& ReplaySerialForTests()const{return androidSerial_;}
@@ -262,11 +276,9 @@ public:
     const ResourcePage& SelectedBuffer()const{return resourcePage_;}
     const Json& SelectedObject()const{return objectDetails_;}
     const MeshViewer& Mesh() const { return mesh_; }
-    bool CaptureSessionActive() const { return (liveCapture_ && liveCapture_->Active()) || glesSession_.has_value(); }
-    void EndCaptureSession(bool closeGame = false) {
-        if (liveCapture_) liveCapture_->End(closeGame);
-        else if (glesSession_) EndGlesCaptureGui(closeGame);
-    }
+    bool CaptureSessionActive() const;
+    void EndCaptureSession(bool closeGame = false);
+    void StopCaptureRecording();
     std::optional<LiveCaptureState> LiveState() const {
 #ifdef IMGUI_TEMPLATE_TESTS
         if(captureUiFixture_)return captureStateFixture_;
@@ -283,6 +295,7 @@ public:
             s.captures = completedCaptures_;
             return s;
         }
+        if (d3d12Capture_) return D3D12LiveState();
         return liveCapture_ ? std::optional<LiveCaptureState>(liveCapture_->State()) : std::nullopt;
     }
 private:
@@ -377,6 +390,9 @@ private:
     void SelectCaptureDevice(bool first=false);
     bool CaptureTargetLocked() const;
     bool DesktopOpenGlCapture() const;
+    bool DesktopD3D12Capture() const;
+    LiveCaptureState D3D12LiveState() const;
+    D3D12SessionOptions D3D12Options() const;
     void DrawCaptureDevice();
     void DrawCaptureSetup();
     void DrawCaptureEnvironment();
@@ -472,7 +488,7 @@ private:
     bool hasComparison_ = false;
     ReplayMode replayMode_ = ReplayMode::Automatic;
     bool optimizeReplay_ = true;
-    bool validationReplay_ = false;
+    bool validationReplay_ = false, d3d12ValidationReplay_ = false;
     bool phoneScreenOff_ = false;
     bool fullDrawReplay_ = false;
     std::string memoryTranslation_ = "default";
@@ -506,6 +522,14 @@ private:
     std::vector<std::filesystem::path> completedCaptures_;
     std::map<std::filesystem::path,std::filesystem::path> savedCaptures_;
     std::shared_ptr<LiveCaptureSession> liveCapture_;
+    std::shared_ptr<D3D12Session> d3d12Capture_;
+    D3D12SessionState d3d12State_;
+    std::future<D3D12SessionState> d3d12Poll_;
+    std::chrono::steady_clock::time_point d3d12NextPoll_{};
+    enum class D3D12Action { None, Capture, Stop, End };
+    D3D12Action d3d12Action_ = D3D12Action::None;
+    bool d3d12TriggerPending_ = false;
+    bool d3d12Ending_ = false;
     std::optional<GlesSessionResult> glesSession_;
     struct GlesInspection {
         std::filesystem::path path;
@@ -593,7 +617,7 @@ private:
     int captureLength_ = 3;
     std::string liveCaptureDetail_;
     int captureMode_ = 0;
-    bool captureDesktopGl_ = false;
+    int captureDesktopApi_ = 0; // Vulkan, OpenGL, D3D12
     std::string capturePackage_, captureArguments_, captureFrames_ = "1-3";
     std::string captureExecutable_, captureWorkingDirectory_, windowsArguments_;
     std::vector<std::filesystem::path> recoveries_,displayRecoveries_;

@@ -54,19 +54,39 @@ void WriteCaptureIndex(const Capture& c, const std::filesystem::path& file, cons
     out.Document(c.header); out.Notes(c.limitations);
     std::unordered_map<const Json*, uint64_t> ids;
     std::vector<std::shared_ptr<const Json>> states;
-    for (const auto& event : c.events) if (event.state && !ids.count(event.state.get())) { ids[event.state.get()] = states.size() + 1; states.push_back(event.state); }
+    const auto addState = [&](const std::shared_ptr<const Json>& state) {
+        if (state && !ids.count(state.get())) { ids[state.get()] = states.size() + 1; states.push_back(state); }
+    };
+    for (const auto& event : c.events) addState(event.state);
+    for (const auto& execution : c.executions) addState(execution.d3d12State);
     out.Number<uint64_t>(states.size()); for (const auto& state : states) out.Document(*state);
     out.Number<uint64_t>(c.events.size());
     for (const auto& event : c.events) {
         out.Number(event.block); out.Number(event.offset); out.Number(event.thread); out.Number(event.commandBuffer); out.Number(event.pipeline);
         out.Number(event.frame); out.Number<uint8_t>(event.draw); out.String(event.name); out.String(event.label); out.Ids(event.objects);
         out.Number<uint64_t>(event.state ? ids.at(event.state.get()) : 0);
+        if (c.IsD3D12()) {
+            out.Number(event.receiver); out.String(event.receiverType);
+            out.Number<uint8_t>(event.drawCounts.has_value());
+            if (event.drawCounts) {
+                out.Number(event.drawCounts->elements); out.Number(event.drawCounts->instances); out.Number<uint8_t>(event.drawCounts->indexed);
+                out.Number<uint8_t>(event.drawCounts->triangles.has_value());
+                if (event.drawCounts->triangles) out.Number(*event.drawCounts->triangles);
+            }
+        }
     }
     out.Number<uint64_t>(c.executions.size());
     for (const auto& execution : c.executions) {
         out.Number<uint64_t>(execution.event); out.Number(execution.submit); out.Number(execution.begin); out.Number(execution.generation); out.Number(execution.frame);
         out.Number<uint8_t>(execution.primary); out.Number<uint8_t>(execution.valid); out.String(execution.unavailable);
         out.Ids(execution.renderScope); out.Ids(execution.invocationPath); out.Document(execution.descriptorValues); out.Document(execution.renderTargets); out.Notes(execution.notes);
+        if (c.IsD3D12()) {
+            out.Number<uint64_t>(execution.d3d12State ? ids.at(execution.d3d12State.get()) : 0);
+            out.Number<uint8_t>(execution.d3d12Dump.has_value());
+            if (const auto& d = execution.d3d12Dump) {
+                out.Number(d->submit); out.Number(d->list); out.Number(d->draw); out.Number(d->backendDrawBlock);
+            }
+        }
         out.Number<uint64_t>(execution.invocations.size());
         for (const auto& invocation : execution.invocations) {
             out.Number(invocation.commandBuffer); out.Number(invocation.begin); out.Number(invocation.generation); out.Number(invocation.execute); out.Number(invocation.ordinal);
@@ -102,13 +122,30 @@ std::shared_ptr<Capture> ReadCaptureIndex(const std::filesystem::path& jsonl, co
         e.commandBuffer = in.Number<uint64_t>(); e.pipeline = in.Number<uint64_t>(); e.frame = in.Number<uint32_t>(); e.draw = in.Number<uint8_t>() != 0;
         e.name = in.String(); e.label = in.String(); e.objects = in.Ids(); const auto state = in.Number<uint64_t>();
         if (state >= states.size() || e.offset >= jsonlSize || (!c->events.empty() && e.block <= c->events.back().block)) throw std::runtime_error("Invalid cached event identity");
-        e.state = states[static_cast<size_t>(state)]; c->events.push_back(std::move(e));
+        e.state = states[static_cast<size_t>(state)];
+        if (c->IsD3D12()) {
+            e.receiver = in.Number<uint64_t>(); e.receiverType = in.String();
+            if (in.Number<uint8_t>()) {
+                DrawCounts counts;
+                counts.elements = in.Number<uint64_t>(); counts.instances = in.Number<uint32_t>(); counts.indexed = in.Number<uint8_t>() != 0;
+                if (in.Number<uint8_t>()) counts.triangles = in.Number<uint64_t>();
+                e.drawCounts = counts;
+            }
+        }
+        c->events.push_back(std::move(e));
     }
     count = in.Count(8); c->executions.reserve(static_cast<size_t>(count));
     for (uint64_t n = 0; n < count; ++n) {
         Execution e; e.event = static_cast<size_t>(in.Number<uint64_t>()); e.submit = in.Number<uint64_t>(); e.begin = in.Number<uint64_t>();
         e.generation = in.Number<uint64_t>(); e.frame = in.Number<uint32_t>(); e.primary = in.Number<uint8_t>() != 0; e.valid = in.Number<uint8_t>() != 0; e.unavailable = in.String();
         e.renderScope = in.Ids(); e.invocationPath = in.Ids(); e.descriptorValues = in.Document(); e.renderTargets = in.Document(); e.notes = in.Notes();
+        if (c->IsD3D12()) {
+            const auto state = in.Number<uint64_t>();
+            if (state >= states.size()) throw std::runtime_error("Invalid cached D3D12 execution state");
+            e.d3d12State = states[static_cast<size_t>(state)];
+            if (in.Number<uint8_t>()) e.d3d12Dump = D3D12DumpSelector{
+                in.Number<uint32_t>(), in.Number<uint32_t>(), in.Number<uint32_t>(), in.Number<uint64_t>()};
+        }
         const auto contexts = in.Count(44); if (contexts > 32 || e.event >= c->events.size()) throw std::runtime_error("Invalid cached invocation");
         for (uint64_t j = 0; j < contexts; ++j) {
             Invocation i; i.commandBuffer = in.Number<uint64_t>(); i.begin = in.Number<uint64_t>(); i.generation = in.Number<uint64_t>(); i.execute = in.Number<uint64_t>();

@@ -1,4 +1,6 @@
 #include "analysis/capture.h"
+#include "analysis/import.h"
+#include "analysis/index.h"
 #include "analysis/mesh.h"
 #include "analysis/image_orientation.h"
 #include "analysis/image_display.h"
@@ -17,8 +19,11 @@
 #include "platform/android_display.h"
 #include "capture/gles_capture.h"
 #include "capture/capture.h"
+#include "cli/cli.h"
 #include "core/artifacts.h"
 #include "core/image_io.h"
+#include "core/tools.h"
+#include "core/d3d12_capability.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -52,6 +57,12 @@ void RunDeviceTests(const std::filesystem::path& root);
 void RunAndroidCaptureTests(const std::filesystem::path& root);
 void RunMeshTests(const std::filesystem::path& root);
 void RunLiveCaptureTests(const std::string&,const std::string&,const std::string&,const std::string&,const std::filesystem::path&);
+void RunD3D12ValidationTests();
+void RunD3D12ResourceTests(const std::filesystem::path& root);
+void RunD3D12MeshTests(const std::filesystem::path& root);
+void RunD3D12CaptureTests(const std::filesystem::path& root);
+void RunD3D12SessionTests(const std::filesystem::path& root);
+void RunD3D12DesktopCliTests(const std::filesystem::path& root, const std::string& self);
 void BenchmarkIndex(const std::filesystem::path& root);
 void RunExportTests(const std::filesystem::path& root);
 void RunImageDecodeTests(const std::filesystem::path& root);
@@ -161,6 +172,165 @@ void MetadataTests(const std::filesystem::path& dir) {
     try { gfx::ReadShaderMetadata(words); } catch (...) { rejected = true; }
     CHECK(rejected);
 }
+void D3D12IndexTests(const std::filesystem::path& dir, const std::string& self) {
+    namespace fs = std::filesystem;
+    using gfx::Json;
+    const auto root = dir / "d3d12-index";
+    fs::create_directories(root);
+    const auto fixture = root / "fixture.gfxr";
+    const auto put = [](std::ostream& out, uint64_t value, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) out.put(static_cast<char>(value >> (8 * i)));
+    };
+    const auto raw = [&](uint32_t type, uint32_t family, uint64_t size, uint64_t actual = 0) {
+        std::ofstream out(fixture, std::ios::binary);
+        out.write("GFXR", 4); put(out, 0, 4); put(out, 1, 4); put(out, 1, 4); put(out, 1, 4); put(out, 1, 4);
+        put(out, 0, 8); put(out, 5, 4);
+        put(out, size, 8); put(out, type, 4); put(out, (family << 16) | 0x1000, 4);
+        for (uint64_t n = 4; n < (actual ? actual : size); ++n) out.put(0);
+    };
+    raw(4, 3, 12); CHECK(gfx::DetectD3D12Capture(fixture));
+    raw(0x80000004, 2, 20); CHECK(gfx::DetectD3D12Capture(fixture));
+    raw(0x80000006, 3, 28); CHECK(gfx::DetectD3D12Capture(fixture));
+    raw(4, 1, 12); CHECK(!gfx::DetectD3D12Capture(fixture));
+    raw(0x80000006, 3, 12);
+    try { (void)gfx::DetectD3D12Capture(fixture); CHECK(false); }
+    catch (const std::exception& e) { CHECK(std::string(e.what()).find("truncated API call header") != std::string::npos); }
+    raw(4, 3, UINT64_MAX, 12);
+    try { (void)gfx::DetectD3D12Capture(fixture); CHECK(false); }
+    catch (const std::exception& e) { CHECK(std::string(e.what()).find("beyond the input file") != std::string::npos); }
+    raw(0x80000006, 2, 28);
+    std::atomic_bool cancel{true};
+    try { (void)gfx::DetectD3D12Capture(fixture, &cancel); CHECK(false); }
+    catch (const std::exception& e) { CHECK(std::string(e.what()).find("cancelled") != std::string::npos); }
+
+    constexpr uint64_t main = 9007199254740993ull, bundle = 22, queue = 33;
+    const auto jsonl = root / "fixture.jsonl";
+    {
+        std::ofstream out(jsonl);
+        auto line = [&](const Json& j) { out << j.dump() << '\n'; };
+        uint64_t block = 0;
+        auto method = [&](const char* type, uint64_t handle, const char* name, const Json& args = Json::object(), bool success = false) {
+            Json call{{"object", {{"type", type}, {"handle", handle}}}, {"thread", 7}, {"name", name}, {"args", args}};
+            if (success) call["return"] = "S_OK";
+            line({{"index", ++block}, {"method", call}});
+        };
+        auto list = [&](uint64_t id, const char* name, const Json& args = Json::object()) { method("ID3D12GraphicsCommandList", id, name, args); };
+        auto start = [&](uint64_t id, uint64_t pso) { method("ID3D12Device", 11, "CreateCommandList", {{"ppCommandList", id}, {"pInitialState", pso}}, true); };
+        const Json draw{{"VertexCountPerInstance", 6}, {"InstanceCount", 2}, {"StartVertexLocation", 1}};
+        line({{"header", {{"source-path", "fixture.gfxr"}}}});
+        line({{"state", {{"marker_type", "BeginMarker"}, {"frame_number", 42}}}});
+        method("ID3D12Device", 11, "CreateGraphicsPipelineState", {{"ppPipelineState", 77}, {"pDesc", {{"VS", {{"BytecodeLength", 128}}}, {"PS", {{"BytecodeLength", 256}}}}}}, true);
+        start(bundle, 77); list(bundle, "DrawInstanced", draw); list(bundle, "DrawInstanced", draw); list(bundle, "Close");
+        start(main, 77);
+        method("ID3D12Object", main, "SetName", {{"Name", "main list"}}, true);
+        list(main, "IASetPrimitiveTopology", {{"PrimitiveTopology", "D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST"}});
+        list(main, "OMSetRenderTargets", {{"pRenderTargetDescriptors", {{{"heap_id", 19}, {"index", 5}}}}});
+        list(main, "ExecuteBundle", {{"pCommandList", bundle}});
+        list(main, "DispatchMesh", {{"ThreadGroupCountX", 1}});
+        list(main, "OMSetRenderTargets", {{"pRenderTargetDescriptors", {{{"heap_id", 19}, {"index", 6}}}}});
+        list(main, "DrawInstanced", draw); list(main, "Close");
+        line({{"state", {{"marker_type", "EndMarker"}, {"frame_number", 42}}}});
+        method("ID3D12CommandQueue", queue, "ExecuteCommandLists", {{"NumCommandLists", 2}, {"ppCommandLists", {main, main}}});
+        method("ID3D12CommandQueue", queue, "ExecuteCommandLists", {{"NumCommandLists", 1}, {"ppCommandLists", {main}}});
+        method("ID3D12GraphicsCommandList", main, "Reset", {{"pInitialState", 88}}, true);
+        list(main, "DrawInstanced", draw); list(main, "Close");
+        method("ID3D12CommandQueue", queue, "ExecuteCommandLists", {{"NumCommandLists", 1}, {"ppCommandLists", {main}}});
+        line({{"frame", {{"marker_type", "EndMarker"}, {"frame_number", 42}}}});
+        method("ID3D12GraphicsCommandList", main, "Reset", {{"pInitialState", 99}}, true);
+        list(main, "DrawInstanced", draw);
+    }
+    const auto verify = [&](const gfx::Capture& c) {
+        CHECK(c.IsD3D12() && c.frames == 1 && c.executions.size() == 13);
+        CHECK(c.objects.at(main).name == "main list");
+        CHECK(c.pipelines.at(77).size() == 2);
+        CHECK(c.ModuleEditLimitation(0).find("D3D12") != std::string::npos);
+        const auto first = c.DumpRequest(0), sibling = c.DumpRequest(1), later = c.DumpRequest(3);
+        CHECK(first.at("draw_call") == 0 && sibling.at("draw_call") == 1 && later.at("draw_call") == 2);
+        CHECK(first.at("block_index") == sibling.at("block_index") && first.at("recorded_block_index") != sibling.at("recorded_block_index"));
+        CHECK(c.executions[0].invocationPath == std::vector<uint64_t>({main, bundle}));
+        CHECK(c.executions[2].unavailable.find("does not count") != std::string::npos);
+        CHECK(c.DumpRequest(4).at("command") == 1 && c.DumpRequest(8).at("submit") == 1);
+        CHECK(c.DumpRequest(12).at("submit") == 2 && c.executions[12].generation == 2);
+        CHECK(c.executions.front().d3d12State->at("render_targets")[0]["index"] == 5);
+        CHECK(c.executions[3].d3d12State->at("render_targets")[0]["index"] == 6);
+        CHECK(c.executions.back().d3d12State->at("pipeline") == 88 && !c.executions.back().d3d12State->contains("render_targets"));
+        CHECK(c.events.at(c.executions[3].event).receiver == main && c.events.at(c.executions[3].event).drawCounts->triangles == 4);
+        CHECK(c.events.back().draw && std::none_of(c.executions.begin(), c.executions.end(), [&](const auto& e) { return e.event == c.events.size() - 1; }));
+    };
+    const auto capture = gfx::ReadCapture(jsonl, nullptr, true);
+    CHECK(capture->IsD3D12());
+    CHECK(gfx::D3D12ShaderExtension("VS") == ".vso" && gfx::D3D12ShaderExtension("PS") == ".pso" &&
+          gfx::D3D12ShaderExtension("CS") == ".cso" && gfx::D3D12ShaderExtension("unknown").empty());
+    verify(*capture);
+    const auto bin = root / "index.bin";
+    gfx::WriteCaptureIndex(*capture, bin);
+    verify(*gfx::ReadCaptureIndex(jsonl, bin));
+    { std::fstream old(bin, std::ios::binary | std::ios::out | std::ios::in); old.seekp(8); put(old, gfx::kIndexSchema - 1, 4); }
+    try { (void)gfx::ReadCaptureIndex(jsonl, bin); CHECK(false); }
+    catch (const std::exception& e) { CHECK(std::string(e.what()).find("Unsupported index schema") != std::string::npos); }
+#ifdef _WIN32
+    const auto tools = root / "tools";
+    fs::create_directories(tools);
+    const auto converter = tools / "gfxrecon-convert.exe";
+    fs::copy_file(fs::u8path(self), converter);
+    fs::copy_file(jsonl, root / "converter-fixture.jsonl");
+    const gfx::ToolMap configured{{"d3d12_tools", tools.u8string()}};
+    auto opened = gfx::ImportCapture(fixture, root / "cache", configured);
+    CHECK(!opened.cacheHit); verify(*opened.capture);
+    CHECK(gfx::ImportCapture(fixture, root / "cache", configured).cacheHit);
+    { std::ofstream mod(converter, std::ios::binary | std::ios::app); mod << "changed tool identity"; }
+    const auto changed = gfx::ImportCapture(fixture, root / "cache", configured);
+    CHECK(!changed.cacheHit && changed.directory != opened.directory); verify(*changed.capture);
+    const auto replay = tools / "gfxrecon-replay.exe";
+    fs::copy_file(fs::u8path(self), replay);
+    fs::create_directories(tools / "D3D12");
+    { std::ofstream out(tools / "D3D12" / "D3D12Core.dll"); out << "test runtime"; }
+    const auto toolConfig = root / "tools.json";
+    { std::ofstream out(toolConfig); out << Json(configured).dump(); }
+    const auto settings = root / "settings";
+    const auto invoke = [&](std::vector<std::string> args) {
+        args.insert(args.end(), {"--capture", fixture.u8string(), "--settings-dir", settings.u8string(), "--tools", toolConfig.u8string(), "--quiet"});
+        std::ostringstream out;
+        std::atomic_bool stopped{false};
+        const auto exit = gfx::cli::Main(args, out, stopped);
+        return std::make_pair(exit, Json::parse(out.str()));
+    };
+    const auto [frameExit, frame] = invoke({"replay", "frame", "--frame", "1"});
+    CHECK(frameExit == 0 && frame.at("result").contains("image_png") && frame.at("result")["cache_hit"] == false);
+    const auto manifestPath = fs::u8path(frame.at("result").at("manifest").get<std::string>());
+    std::ifstream manifestInput(manifestPath);
+    const auto manifest = Json::parse(manifestInput);
+    CHECK(manifest["api"] == "d3d12" && manifest["agility_runtime_present"] == true && manifest["validation_requested"] == false);
+    CHECK(manifest["artifacts"].size() >= 2 && manifest["backend_sha256"] == gfx::Sha256File(replay));
+    const auto [repeatExit, repeat] = invoke({"replay", "frame", "--frame", "1"});
+    CHECK(repeatExit == 0 && repeat.at("result")["manifest"] != frame.at("result")["manifest"] && !repeat.at("result")["cache_hit"].get<bool>());
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"replay", "frame", "--frame", "1", "--target", "android"},
+             {"replay", "frame", "--frame", "1", "--memory-translation", "default"},
+             {"replay", "frame", "--frame", "1", "--swapchain", "virtual"},
+             {"replay", "frame", "--frame", "1", "--override", "77=missing.spv"},
+             {"perf", "--frames", "1"}, {"index", "build"}, {"dump", "--out", (root / "dump").u8string()},
+             {"shader", "export", "77", "--out", (root / "shader").u8string()}}) {
+        const auto [exit, error] = invoke(args);
+        if (exit != 4 || error.at("error").value("code", "") != "unsupported_capability")
+            throw std::runtime_error("Unexpected D3D12 rejection: " + error.dump());
+    }
+    const auto [vizExit, viz] = invoke({"replay", "draw", "--execution", "0", "--visualize", "wireframe"});
+    CHECK(vizExit == 4 && viz.at("error")["code"] == "visualization_unsupported");
+    const auto [drawExit, draw] = invoke({"draw", "--execution", "1"});
+    CHECK(drawExit == 0 && draw.at("result").at("selector")["draw_call"] == 1);
+    const auto [readExit, read] = invoke({"replay", "draw", "--execution", "0", "--full"});
+    if(readExit)throw std::runtime_error("D3D12 fixture replay failed: "+read.dump());
+    CHECK(read.at("result").at("outputs").size()==1 && read.at("result").contains("image_png"));
+    const auto [badExit,bad]=invoke({"replay","draw","--execution","1"});
+    CHECK(badExit!=0 && bad.at("error").at("message").get<std::string>().find("selector did not match")!=std::string::npos);
+    CHECK(!fs::exists(root / "dump") && !fs::exists(root / "shader"));
+#else
+    (void)self;
+#endif
+    std::cout << "D3D12 import, indexing and selector checks passed\n";
+}
+
 void CaptureTests(const std::filesystem::path& dir) {
     const auto file = dir / "fixture.jsonl";
     {
@@ -275,6 +445,207 @@ void CaptureControlTests() {
     CHECK(gfx::PlanRestore("old", "target", "another-session") == gfx::RestoreDecision::Conflict);
     CHECK(gfx::PlanRestore("", "1-3", "1-3") == gfx::RestoreDecision::Restore);
     CHECK(gfx::SplitProcessArguments("triangle --name \"a b\" \"$(x);&\"") == std::vector<std::string>({"triangle", "--name", "a b", "$(x);&"}));
+}
+void ToolResolutionTests(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    const auto root = dir / "tool-resolution", settings = root / "settings", exeDir = root / "app", bundle = exeDir / "tools";
+    fs::remove_all(root);
+    fs::create_directories(settings);
+    fs::create_directories(exeDir);
+    // ResolveTools reads local-tools.json from the working directory first. The
+    // scope ends before the scratch directory is removed.
+    struct WorkingDirectory {
+        fs::path previous;
+        explicit WorkingDirectory(const fs::path& next) : previous(fs::current_path()) { fs::current_path(next); }
+        ~WorkingDirectory() { std::error_code ignored; fs::current_path(previous, ignored); }
+    };
+    gfx::ToolMap tools;
+    {
+        WorkingDirectory working(root);
+#ifdef _WIN32
+        const std::string suffix = ".exe";
+#else
+        const std::string suffix;
+#endif
+        auto save = [](const fs::path& file, const std::string& text) { std::ofstream out(file, std::ios::binary); out << text; };
+
+        // Absent: nothing configured anywhere, and nothing on PATH is substituted.
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools").empty() && tools.at("d3d12_capture").empty());
+        auto ready = gfx::ToolAvailability(tools);
+        CHECK(!ready.at("d3d12_tools") && !ready.at("d3d12_capture"));
+
+        // Local: local-tools.json in the working directory.
+        save(root / "local-tools.json", R"({"d3d12_tools":"C:/local/tools","d3d12_capture":"C:/local/capture"})");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools") == "C:/local/tools" && tools.at("d3d12_capture") == "C:/local/capture");
+
+        // Settings: <settings>/gfxrecon_tools.json takes precedence over local-tools.json.
+        save(settings / "gfxrecon_tools.json", R"({"d3d12_tools":"C:/settings/tools","d3d12_capture":"C:/settings/capture"})");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools") == "C:/settings/tools" && tools.at("d3d12_capture") == "C:/settings/capture");
+
+        // An empty saved value means not configured; it does not fall back to local-tools.json.
+        save(settings / "gfxrecon_tools.json", R"({"d3d12_tools":"","d3d12_capture":""})");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools").empty() && tools.at("d3d12_capture").empty());
+        // Only the two keys are probed; every other entry would launch a real tool.
+        std::map<std::string, bool> probed;
+        gfx::ToolMap d3d12Only{{"d3d12_tools", tools.at("d3d12_tools")}, {"d3d12_capture", tools.at("d3d12_capture")}};
+        const auto versions = gfx::ProbeToolVersions(d3d12Only, probed);
+        CHECK(versions.at("d3d12_tools") == "Not configured" && versions.at("d3d12_capture") == "Not configured");
+        CHECK(!probed.at("d3d12_tools") && !probed.at("d3d12_capture"));
+
+        // Bundled: tools/d3d12 and tools/d3d12/capture beside the executable, with no
+        // saved value to override them.
+        fs::remove(settings / "gfxrecon_tools.json");
+        fs::create_directories(bundle / "d3d12" / "capture");
+        save(bundle / ("gfxrecon-convert" + suffix), "bundle");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools") == (bundle / "d3d12").u8string());
+        CHECK(tools.at("d3d12_capture") == (bundle / "d3d12" / "capture").u8string());
+
+        // Settings still override a bundled directory, and a missing bundled directory stays empty.
+        save(settings / "gfxrecon_tools.json", R"({"d3d12_tools":"C:/settings/tools"})");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools") == "C:/settings/tools");
+        CHECK(tools.at("d3d12_capture") == (bundle / "d3d12" / "capture").u8string());
+        fs::remove_all(bundle / "d3d12");
+        save(settings / "gfxrecon_tools.json", "{}");
+        tools = gfx::ResolveTools(settings, exeDir);
+        CHECK(tools.at("d3d12_tools").empty() && tools.at("d3d12_capture").empty());
+
+        // Availability is a directory check: the tool directory needs its replay binary and
+        // the capture directory needs the three libraries; a directory is never executed.
+        const auto toolDirectory = root / "configured-tools", captureDirectory = root / "configured-capture";
+        fs::create_directories(toolDirectory / "D3D12");
+        fs::create_directories(captureDirectory);
+        d3d12Only["d3d12_tools"] = toolDirectory.u8string();
+        d3d12Only["d3d12_capture"] = captureDirectory.u8string();
+        ready = gfx::ToolAvailability(d3d12Only);
+        CHECK(!ready.at("d3d12_tools") && !ready.at("d3d12_capture"));
+        save(toolDirectory / ("gfxrecon-replay" + suffix), "replay");
+        for (const auto* library : {"d3d12.dll", "dxgi.dll", "d3d12_capture.dll"}) save(captureDirectory / library, "library");
+        ready = gfx::ToolAvailability(d3d12Only);
+        CHECK(ready.at("d3d12_tools") && ready.at("d3d12_capture"));
+        probed.clear();
+        gfx::ProbeToolVersions(d3d12Only, probed);
+        CHECK(probed.at("d3d12_tools") && probed.at("d3d12_capture"));
+        fs::remove(captureDirectory / "dxgi.dll");
+        ready = gfx::ToolAvailability(d3d12Only);
+        CHECK(ready.at("d3d12_tools") && !ready.at("d3d12_capture"));
+        d3d12Only["d3d12_tools"] = (root / "missing").u8string();
+        CHECK(!gfx::ToolAvailability(d3d12Only).at("d3d12_tools"));
+    }
+    fs::remove_all(root);
+}
+void D3D12CapabilityTests(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    const auto root = dir / "d3d12-capability";
+    fs::remove_all(root);
+    const auto tools = root / "tools", capture = root / "capture";
+    fs::create_directories(tools / "D3D12");
+    fs::create_directories(capture);
+    auto save = [](const fs::path& file, const std::string& text) { std::ofstream out(file, std::ios::binary); out << text; };
+    // A minimal PE header whose machine type is x64 (0x8664) or x86 (0x014c).
+    auto library = [&](const fs::path& file, uint16_t machine) {
+        std::string bytes(0x86, '\0');
+        bytes[0] = 'M'; bytes[1] = 'Z'; bytes[0x3c] = 0x80;
+        bytes.replace(0x80, 4, std::string("PE\0\0", 4));
+        bytes[0x84] = static_cast<char>(machine & 0xff); bytes[0x85] = static_cast<char>(machine >> 8);
+        save(file, bytes);
+    };
+#ifdef _WIN32
+    const std::string replayName = "gfxrecon-replay.exe";
+#else
+    const std::string replayName = "gfxrecon-replay";
+#endif
+    const std::string d3d12Version = "gfxrecon-replay version info:\n  GFXReconstruct Version 1.0.5-dev Release\n  D3D12 SDK Version 619\n  Vulkan Header Version 1.4.363\n";
+    const std::string vulkanVersion = "gfxrecon-replay version info:\n  GFXReconstruct Version 1.0.5-dev Release\n  Vulkan Header Version 1.4.363\n";
+
+    gfx::D3D12ProbeInput input;
+    input.windowsX64 = true;
+    input.toolsDirectory = tools.u8string();
+    input.captureDirectory = capture.u8string();
+    input.replayVersionKnown = true;
+    input.replayVersion = d3d12Version;
+
+    // Not configured at all.
+    gfx::D3D12ProbeInput bare;
+    bare.windowsX64 = true;
+    auto capability = gfx::EvaluateD3D12Capability(bare);
+    CHECK(capability.supported && !capability.available && capability.code == "missing_tool" && !capability.reason.empty());
+
+    // Non-Windows host.
+    bare.windowsX64 = false;
+    capability = gfx::EvaluateD3D12Capability(bare);
+    CHECK(!capability.supported && !capability.available && capability.code == "unsupported_platform" && !capability.reason.empty());
+    auto json = gfx::D3D12CapabilityJson(capability);
+    CHECK(json["supported"] == false && json["code"] == "unsupported_platform" && json.contains("reason") && !json.contains("tools"));
+
+    // Configured directories, but nothing built yet.
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(capability.supported && !capability.available && capability.code == "missing_tool" &&
+          capability.reason.find(replayName) != std::string::npos);
+    save(tools / replayName, "placeholder");
+
+    // Replay binary present but unable to report its features.
+    auto silent = input;
+    silent.replayVersionKnown = false;
+    silent.replayVersionError = "exited 1";
+    capability = gfx::EvaluateD3D12Capability(silent);
+    CHECK(!capability.available && capability.code == "missing_tool" && capability.reason.find("exited 1") != std::string::npos);
+
+    // The Vulkan build in the D3D12 slot: it lists no D3D12 feature line.
+    auto vulkan = input;
+    vulkan.replayVersion = vulkanVersion;
+    capability = gfx::EvaluateD3D12Capability(vulkan);
+    CHECK(capability.supported && !capability.available && capability.code == "missing_tool" &&
+          capability.reason.find("D3D12") != std::string::npos);
+
+    // Agility SDK runtime missing beside the replay binary.
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(!capability.available && capability.code == "missing_tool" && capability.reason.find("D3D12Core.dll") != std::string::npos);
+    save(tools / "D3D12" / "D3D12Core.dll", "runtime");
+
+    // Capture libraries missing.
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(!capability.available && capability.code == "missing_tool" && capability.reason.find("d3d12.dll") != std::string::npos);
+    for (const auto* name : {"d3d12.dll", "dxgi.dll", "d3d12_capture.dll"}) library(capture / name, 0x8664);
+
+    // Available: paths are reported.
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(capability.supported && capability.available && capability.code == "available" && capability.reason.empty());
+    CHECK(capability.replay == tools / replayName && capability.agilityRuntime == tools / "D3D12" / "D3D12Core.dll");
+    json = gfx::D3D12CapabilityJson(capability);
+    CHECK(json["supported"] == true && json["available"] == true && json["code"] == "available" && !json.contains("reason"));
+    CHECK(json["tools"] == tools.u8string() && json["capture"] == capture.u8string());
+
+    // A capture library that is not x64.
+    library(capture / "dxgi.dll", 0x014c);
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(!capability.available && capability.code == "missing_tool" && capability.reason.find("not x64") != std::string::npos);
+    library(capture / "dxgi.dll", 0x8664);
+
+    // A file that is not a PE image at all is not x64 either.
+    save(capture / "d3d12_capture.dll", "not a library");
+    capability = gfx::EvaluateD3D12Capability(input);
+    CHECK(!capability.available && capability.reason.find("not x64") != std::string::npos);
+    library(capture / "d3d12_capture.dll", 0x8664);
+
+    // The real probe: unconfigured keys report missing_tool without launching anything.
+    capability = gfx::ProbeD3D12Capability(gfx::ToolMap{});
+    CHECK(!capability.available && capability.code == "missing_tool");
+#if defined(_WIN32) && defined(_WIN64)
+    CHECK(capability.supported);
+    // The placeholder binary cannot report features, so the probe reports that instead of throwing.
+    gfx::ToolMap configured{{"d3d12_tools", tools.u8string()}, {"d3d12_capture", capture.u8string()}};
+    capability = gfx::ProbeD3D12Capability(configured);
+    CHECK(capability.supported && !capability.available && capability.code == "missing_tool" && !capability.reason.empty());
+#else
+    CHECK(!capability.supported && capability.code == "unsupported_platform");
+#endif
+    fs::remove_all(root);
 }
 void BinaryTransferTest(const std::string& self, const std::filesystem::path& dir) {
     const std::string bytes(9 * 1024 * 1024 + 7, '\xA5');
@@ -495,6 +866,12 @@ int main(int argc, char** argv) {
     argc = wideCount; argv = pointers.data();
 #endif
     if (const auto fixture = ProcessServiceFixture(argc, argv); fixture >= 0) return fixture;
+    // Stands in for `gfxrecon-replay --version` in the D3D12 tool fixtures.
+    if (argc == 2 && std::string(argv[1]) == "--version") {
+        std::puts("gfxrecon-replay version info:\n  GFXReconstruct Version 1.0.5-dev (fixture) Release\n"
+                  "  D3D12 SDK Version 619\n  Vulkan Header Version 1.4.363");
+        return 0;
+    }
     if(argc==3 && std::getenv("GFXRECON_GUI_TEST_OPTIMIZER") && std::filesystem::is_regular_file(std::filesystem::u8path(argv[1]))) {
         const std::string mode=std::getenv("GFXRECON_GUI_TEST_OPTIMIZER");
         if(const auto count=std::getenv("GFXRECON_GUI_TEST_OPTIMIZER_COUNTER")){std::ofstream out(std::filesystem::u8path(count),std::ios::app);out<<'x';}
@@ -684,6 +1061,38 @@ int main(int argc, char** argv) {
             return result.Success() ? 0 : 1;
         } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     }
+    if (argc >= 2 && std::filesystem::path(argv[0]).filename() == "gfxrecon-replay.exe" &&
+        std::string(argv[1]) == "--no-debug-popup") {
+        try {
+            const std::vector<std::string> args(argv + 1, argv + argc);
+            if(args.size()==9 && args[4]=="--dump-resources" && args[6]=="--dump-resources-dir"){
+                const auto dir=std::filesystem::u8path(args[7]);
+                const bool sibling=args[5]=="0,0,1";
+                CHECK(sibling||args[5]=="0,0,0");
+                // Deliberately echo the first child's triple for both requests.
+                const auto draw=std::filesystem::u8path(args.back()).stem().u8string();
+                std::ofstream raw(dir/"color.bin",std::ios::binary);const unsigned char pixel[]{100,20,30,255};
+                raw.write(reinterpret_cast<const char*>(pixel),sizeof(pixel));raw.close();
+                gfx::Json resource{{"res_id",1},{"format","DXGI_FORMAT_R8G8B8A8_UNORM"},{"width",1},{"height",1},{"depth",1},{"row_pitch",4},{"attachment_slot",0},
+                    {"subs",gfx::Json::array({{{"file","color.bin"},{"index",0},{"size",4},{"offset",0}}})}};
+                gfx::Json doc=gfx::Json::array({{{"header",{{"dumpResourcesOptions",{{"submit","0"},{"command","0"},{"draw_call","0"}}}}}},
+                    {{"draw_call",{{"block_index",10},{"execute_block_index",15},{"render_target_views",gfx::Json::array({resource})}}}}});
+                std::ofstream out(dir/(draw+"_dr.json"));out<<doc.dump();return out?0:1;
+            }
+            CHECK(args.size() == 13 && args[1] == "--sync" && args[2] == "--quit-after-frame" && args[4] == "--screenshots" &&
+                  args[6] == "--screenshot-format" && args[7] == "bmp" && args[8] == "--screenshot-dir" && args[10] == "--screenshot-prefix");
+            gfx::WriteBmp(std::filesystem::u8path(args[9]) / (args[11] + "_frame_" + args[5] + ".bmp"), {1, 1, {10, 20, 30, 255}});
+            return 0;
+        } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    }
+    if (argc == 6 && std::string(argv[1]) == "--format" && std::string(argv[2]) == "jsonl" &&
+        std::string(argv[3]) == "--output" && std::filesystem::path(argv[0]).filename() == "gfxrecon-convert.exe") {
+        try {
+            std::filesystem::copy_file(std::filesystem::u8path(argv[5]).parent_path() / "converter-fixture.jsonl",
+                                       std::filesystem::u8path(argv[4]));
+            return 0;
+        } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    }
     if (argc > 1 && std::string(argv[1]) == "--echo") {
         const auto env = std::getenv("GFX_GUI_TEST_VALUE");
         std::string value = env ? env : "";
@@ -748,6 +1157,25 @@ int main(int argc, char** argv) {
             gfx::tests::RelationCliTests(dir);
             std::filesystem::remove(dir); std::cout << "Capture relation checks passed\n"; return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--d3d12-resource-tests") {
+            gfx::tests::RunD3D12ResourceTests(dir);
+            gfx::tests::RunD3D12MeshTests(dir);
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--d3d12-index-tests") {
+            D3D12IndexTests(dir, std::filesystem::absolute(argv[0]).u8string());
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--d3d12-tests") {
+            gfx::tests::RunD3D12ValidationTests();
+            gfx::tests::RunD3D12CaptureTests(dir);
+            gfx::tests::RunD3D12SessionTests(dir);
+            gfx::tests::RunD3D12DesktopCliTests(dir, std::filesystem::absolute(argv[0]).u8string());
+            std::filesystem::remove_all(dir);
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--process-service-tests") {
             ProcessServiceTests(std::filesystem::absolute(argv[0]).u8string(), dir);
             std::filesystem::remove(dir); std::cout << "Process child-service policy checks passed\n"; return 0;
@@ -786,7 +1214,7 @@ int main(int argc, char** argv) {
         clockwise.Rotate(-1);CHECK(clockwise.turns==3);clockwise.Rotate();CHECK(clockwise.turns==0);
         CHECK(gfx::DescribeAndroidReplayExit("ApplicationExitInfo #0: reason=3 (LOW_MEMORY)").find("memory")!=std::string::npos);
         CHECK(gfx::DescribeAndroidReplayExit("ApplicationExitInfo #0: reason=2 (SIGNALED) ApplicationExitInfo #1: reason=3 (LOW_MEMORY)").find("memory")==std::string::npos);
-        SyntaxTests(); MetadataTests(dir); CaptureTests(dir); ReplayTargetTests(); CaptureControlTests(); ProcessTests(std::filesystem::absolute(argv[0]).u8string(), dir);
+        SyntaxTests(); MetadataTests(dir); CaptureTests(dir); ReplayTargetTests(); CaptureControlTests(); ToolResolutionTests(dir); D3D12CapabilityTests(dir); ProcessTests(std::filesystem::absolute(argv[0]).u8string(), dir);
         BinaryTransferTest(std::filesystem::absolute(argv[0]).u8string(), dir);
         ResourceTests(dir); ReplayIdentityTests(dir);
         gfx::tests::RunAnalysisTests(dir);
@@ -815,7 +1243,14 @@ int main(int argc, char** argv) {
         gfx::tests::RelationCacheTests(dir);
         gfx::tests::RelationQueryTests(dir);
         gfx::tests::RelationCliTests(dir);
+        D3D12IndexTests(dir, std::filesystem::absolute(argv[0]).u8string());
         gfx::tests::RunReplayCliTests(dir);
+        gfx::tests::RunD3D12ResourceTests(dir);
+        gfx::tests::RunD3D12MeshTests(dir);
+        gfx::tests::RunD3D12ValidationTests();
+        gfx::tests::RunD3D12CaptureTests(dir);
+        gfx::tests::RunD3D12SessionTests(dir);
+        gfx::tests::RunD3D12DesktopCliTests(dir, std::filesystem::absolute(argv[0]).u8string());
         std::filesystem::remove(dir / "fixture.jsonl"); std::filesystem::remove_all(dir);
         std::cout << "Core checks passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

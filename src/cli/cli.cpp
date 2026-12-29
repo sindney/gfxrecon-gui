@@ -34,13 +34,26 @@ std::string ToolPath(const Context& context, const std::string& name) {
 }
 ImportResult OpenCapture(const Context& context, const std::filesystem::path& capture) {
     if (!std::filesystem::is_regular_file(capture)) throw CliError(kFailed, "capture_not_found", "Capture file does not exist: " + capture.u8string(), {{"capture", capture.u8string()}});
-    if (capture.extension() == ".gfxr" && ToolPath(context, "convert").empty()) throw MissingTool("convert", "Configure gfxrecon-convert to open .gfxr captures.");
+    if (capture.extension() == ".gfxr") {
+        if (DetectD3D12Capture(capture, context.cancel)) {
+            const auto directory = std::filesystem::u8path(ToolPath(context, "d3d12_tools"));
+            if (directory.empty() || !std::filesystem::is_regular_file(directory / "gfxrecon-convert.exe"))
+                throw MissingTool("d3d12_tools", "Configure the D3D12-enabled gfxrecon-convert to open this capture.");
+        } else if (ToolPath(context, "convert").empty()) throw MissingTool("convert", "Configure gfxrecon-convert to open .gfxr captures.");
+    }
     context.Progress("Opening " + capture.u8string());
     auto result = ImportCapture(std::filesystem::absolute(capture), context.CaptureCache(), context.tools, context.cancel);
     context.Progress(result.message);
     return result;
 }
 ReplayTarget ResolveTarget(const Context& context, const Capture& capture) {
+    if (capture.IsD3D12()) {
+        if (context.target == "android") throw CliError(kMissingTool, "unsupported_capability", "D3D12 replay is local Windows only; no Android device was contacted.");
+        const auto directory = std::filesystem::u8path(ToolPath(context, "d3d12_tools"));
+        if (directory.empty() || !std::filesystem::is_regular_file(directory / "gfxrecon-replay.exe"))
+            throw MissingTool("d3d12_tools", "Configure a D3D12-enabled replay tool set.");
+        return {};
+    }
     const auto mode = context.target == "local" ? ReplayMode::Local : context.target == "android" ? ReplayMode::Android : ReplayMode::Automatic;
     if (mode == ReplayMode::Local || (mode == ReplayMode::Automatic && !capture.android)) {
         if (ToolPath(context, "replay").empty()) throw MissingTool("replay", "Configure the local gfxrecon-replay executable or choose an Android target.");
@@ -142,7 +155,10 @@ Parsed Parse(const std::vector<std::string>& argv) {
     }
     for (const auto& option : command.options) {
         if (option.required && !parsed.args.Has(option.name)) throw Usage("'" + command.Name() + "' requires --" + option.name + " " + option.value);
-        if (!option.defaultValue.empty() && !parsed.args.Has(option.name)) parsed.args.values[option.name] = {option.defaultValue};
+        if (!option.defaultValue.empty() && !parsed.args.Has(option.name)) {
+            parsed.args.values[option.name] = {option.defaultValue};
+            parsed.args.defaulted.insert(option.name);
+        }
     }
     size_t required = 0; bool variadic = false;
     for (const auto& name : command.positional) {
@@ -258,6 +274,8 @@ std::pair<int, Json> ErrorJson(const std::exception_ptr& error) {
     catch (const std::exception& e) {
         const std::string text = e.what();
         auto has = [&](const char* needle) { return text.find(needle) != std::string::npos; };
+        for (const std::string code : {"unsupported_capability", "missing_tool"})
+            if (text.rfind(code + ": ", 0) == 0) return {kMissingTool, {{"code", code}, {"message", text.substr(code.size() + 2)}}};
         if (has("cancelled") || has("Cancelled")) return {kCancelled, {{"code", "cancelled"}, {"message", text}}};
         if (has("timed out") || has("timeout")) return {kCancelled, {{"code", "timeout"}, {"message", text}}};
         if (has("unauthorized")) return {kHumanAction, {{"code", "authorize_device"}, {"message", text}, {"detail", {{"human_action", "authorize_device"}}}}};

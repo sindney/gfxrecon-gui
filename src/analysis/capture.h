@@ -32,6 +32,8 @@ struct Event {
     std::shared_ptr<const Json> state;
     std::vector<uint64_t> objects;
     std::optional<DrawCounts> drawCounts;
+    uint64_t receiver = 0;
+    std::string receiverType;
 };
 struct ShaderStage {
     uint64_t module = 0;
@@ -51,6 +53,10 @@ struct Invocation {
     std::vector<uint64_t> renderScope;
     Json renderTargets;
 };
+struct D3D12DumpSelector {
+    uint32_t submit = 0, list = 0, draw = 0;
+    uint64_t backendDrawBlock = 0;
+};
 struct Execution {
     size_t event = 0;
     uint64_t submit = 0;
@@ -66,6 +72,8 @@ struct Execution {
     Json descriptorValues;
     Json renderTargets;
     std::vector<std::string> notes;
+    std::optional<D3D12DumpSelector> d3d12Dump;
+    std::shared_ptr<const Json> d3d12State;
     Json DumpRequest() const;
 };
 struct Capture {
@@ -74,6 +82,7 @@ struct Capture {
     Json header = Json::object();
     bool IsGles() const { return header.is_object() && header.value("api", std::string{}) == "gles"; }
     bool IsDesktopGl() const { return header.is_object() && header.value("api", std::string{}) == "opengl"; }
+    bool IsD3D12() const { return header.is_object() && header.value("api", std::string{}) == "d3d12"; }
     bool IsGlTrace() const { return IsGles() || IsDesktopGl(); }
     std::vector<Event> events;
     std::vector<Execution> executions;
@@ -89,7 +98,8 @@ struct Capture {
     std::string SearchText(size_t event) const;
     std::string ModuleEditLimitation(uint64_t module) const;
 };
+std::string D3D12ShaderExtension(std::string_view stage);
 bool IsGlFrameBoundary(std::string_view name);
 std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& jsonl,
-                                    const std::atomic_bool* cancel = nullptr);
+                                    const std::atomic_bool* cancel = nullptr, bool d3d12 = false);
 } // namespace gfx

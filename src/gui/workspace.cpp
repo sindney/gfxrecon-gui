@@ -88,7 +88,7 @@ void Workspace::Init(const std::filesystem::path& dir) {
             androidSerial_ = saved.value("android_serial", std::string{});
             captureMode_ = saved.value("capture_mode", 0) == 1 ? 1 : 0;
             captureApi_ = saved.value("capture_api", 0) == 1 ? 1 : 0;
-            captureDesktopGl_ = saved.value("capture_desktop_gl", false);
+            captureDesktopApi_ = std::clamp(saved.value("capture_desktop_api", saved.value("capture_desktop_gl", false) ? 1 : 0), 0, 2);
             glesFullHistory_ = saved.value("gles_full_history", true);
             glesRetainShaderSources_ = saved.value("gles_retain_shader_sources",true);
             glesProgramCache_=saved.value("gles_program_cache",true);glesCompilerWorkers_=saved.value("gles_compiler_workers",8)==4?4:8;
@@ -136,7 +136,7 @@ void Workspace::SaveConfiguration() const {
     WriteText(settingsDir_ / "gfxrecon_tools.json", Json(tools_).dump(2));
     WriteText(settingsDir_ / "gfxrecon_preferences.json", Json{{"replay_mode", static_cast<int>(replayMode_)}, {"android_serial", androidSerial_}, {"optimize_replay",optimizeReplay_},{"validation_replay",validationReplay_},{"phone_screen_off",phoneScreenOff_},
         {"full_draw_replay",fullDrawReplay_}, {"memory_translation", memoryTranslation_},
-        {"capture_mode", captureMode_}, {"capture_api", captureApi_}, {"capture_desktop_gl", captureDesktopGl_},
+        {"capture_mode", captureMode_}, {"capture_api", captureApi_}, {"capture_desktop_api", captureDesktopApi_},
         {"capture_package", capturePackage_}, {"capture_arguments", captureArguments_},
         {"gles_full_history", glesFullHistory_}, {"gles_retain_shader_sources",glesRetainShaderSources_},
         {"gles_history_disk_mib", glesHistoryMiB_}, {"gles_history_time_seconds", glesHistorySeconds_},
@@ -170,6 +170,8 @@ void Workspace::Shutdown() {
     cancel_ = true;
     if (job_.valid()) { try { auto pending = job_.get(); pending.liveSession.reset(); } catch (...) {} }
     liveCapture_.reset();
+    if (d3d12Poll_.valid()) { try { (void)d3d12Poll_.get(); } catch (...) {} }
+    d3d12Capture_.reset();
     if (glesSession_) {
         try {
             const auto it = tools_.find("adb");
@@ -386,7 +388,7 @@ void Workspace::Poll() {
             if(validationReport_.is_object()&&validationReport_.value("status",std::string{})=="running")validationReport_={{"status","unavailable"},{"enabled",false},{"message",result.message}};
         }
         if(result.failed){if(!result.validationReport.is_null()){validationReport_=std::move(result.validationReport);resourceTab_=2;resourceTabRequest_=true;focusResources_=true;}status_=result.message;jobFailed_=true;CompleteOperation(PanelState::Failed,status_);LOGE("replay")<<status_;if(!result.unlockRequired)ReportProblem(jobName_,status_);return;}
-        if (result.drawPreview && !validationReplay_ && !(capture_ && capture_->IsGlTrace())) { CacheInspection(result); displayedInspectionKey_ = result.inspectionCacheKey; }
+        if (result.drawPreview && !validationReplay_ && !(capture_ && (capture_->IsGlTrace() || capture_->IsD3D12()))) { CacheInspection(result); displayedInspectionKey_ = result.inspectionCacheKey; }
         if (result.capture) {
             mesh_.Release(); meshGeneration_ = meshRequestGeneration_ = 0; meshInstance_ = 0;
             focusFrames_ = !captureInProgress_;
@@ -396,7 +398,7 @@ void Workspace::Poll() {
             capture_ = std::move(result.capture);
             glesWarmupPending_=capture_->IsGles();
             perfCapabilities_ = Json(); perfResult_ = Json(); perfValidationError_.clear(); perfPlotCache_.clear();
-            panelStatuses_["Perf"] = {PanelState::Inactive, "Capture changed; probe GPU performance capabilities."};
+            panelStatuses_["Perf"] = {PanelState::Inactive, capture_->IsD3D12() ? "Performance and GPU counters are unavailable for D3D12." : "Capture changed; probe GPU performance capabilities."};
             session_ = result.session;
             selectedEvent_ = 0; frame_ = 1; inspectedPipeline_ = 0;drawVisualization_=0;preferredGlVisualization_=0;
             displayedDraw_ = -1; pendingDraw_ = false;
@@ -443,6 +445,17 @@ void Workspace::Poll() {
             captureError_.clear();
         }
         if (result.liveSession) { liveCapture_ = std::move(result.liveSession); }
+        if (result.d3d12Session) {
+            d3d12Capture_ = std::move(result.d3d12Session);
+            d3d12State_ = d3d12Capture_->State();
+            d3d12NextPoll_ = {};
+        }
+        if (!result.captureRuntimeError.empty()) {
+            captureError_ = result.captureRuntimeError;
+            captureSetupIssue_ = "runtime";
+            captureResumeLaunch_ = false;
+            ReportProblem("Capture failed", captureError_);
+        }
         if (result.glesSession) { glesSession_ = std::move(result.glesSession); glesHistoryConsumed_ = false; glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveImage_.clear(); glesLiveRecord_.clear(); glesLiveSelection_.clear(); }
         if (result.glesSession && result.glesSession->liveDiagnostics) openLaunchedLiveSession_ = true;
         if (result.glesSessionEnded) { glesSession_.reset(); glesLiveStatus_ = Json(); glesLiveMessage_.clear(); glesLiveSelection_.clear(); }
@@ -452,7 +465,7 @@ void Workspace::Poll() {
             glesLiveRecord_ = std::move(result.glesLiveRecord);
             if (!result.glesLiveMessage.empty()) glesLiveMessage_ = std::move(result.glesLiveMessage);
         }
-        if (!result.replayImage.empty() && !result.meshPreview && (!result.drawPreview || (capture_ && capture_->IsGlTrace()))) {
+        if (!result.replayImage.empty() && !result.meshPreview && (!result.drawPreview || (capture_ && (capture_->IsGlTrace() || capture_->IsD3D12())))) {
             LoadReplayImage(result.replayImage, result.resources, result.depthPreview);
         }
         if(!result.indirectParameters.is_null())indirectParameters_=std::move(result.indirectParameters);
@@ -556,7 +569,8 @@ void Workspace::Poll() {
         else if(!result.text.empty()){LOGI("tools")<<result.text;}
         status_ = result.message;
         if(validationErrors){resourceTab_=2;resourceTabRequest_=true;focusResources_=true;}
-        CompleteOperation(validationErrors?PanelState::Failed:PanelState::Success, status_);
+        if (!result.captureRuntimeError.empty()) jobFailed_ = true;
+        CompleteOperation(validationErrors || !result.captureRuntimeError.empty() ? PanelState::Failed : PanelState::Success, status_);
         if(result.inspection&&result.drawPreview&&!diagnosticResources_.empty()&&
             !diagnosticResources_.count(drawVisualization_)&&!diagnosticErrors_.count(drawVisualization_)){
             pendingDraw_=true;previewPaused_=false;drawRequestedAt_=std::chrono::steady_clock::now();
@@ -673,6 +687,23 @@ void Workspace::SelectExecution(size_t index, bool preview) {
     selectedExecution_ = static_cast<int>(index);
     revealExecution_ = true;
     revealPipeline_=true;
+    if (capture_->IsD3D12()) {
+        if (preview) {
+            InvalidateDrawResources();
+            image_.Release();
+            mesh_.Release();meshGeneration_=0;meshInstance_=0;
+            imageView_ = 1;
+            const auto& selected=capture_->executions[index];
+            if(selected.d3d12Dump && capture_->source.extension()==".gfxr" && !CaptureSessionActive() && ToolAvailable("d3d12_tools")){
+                pendingDraw_=true;drawRequestedAt_=std::chrono::steady_clock::now();pendingFrame_=0;
+                executionStatuses_[index]={PanelState::Running,"Queued D3D12 draw readback"};
+            }else{
+                status_=selected.unavailable.empty()?"D3D12 readback requires the replay tool and original capture.":selected.unavailable;
+                executionStatuses_[index]={PanelState::Inactive,status_};
+            }
+        }
+        return;
+    }
     if (preview && capture_->IsGlTrace()) {
         image_.Release(); InvalidateDrawResources();
         drawVisualization_ = capture_->events[selectedEvent_].name.find("Draw") != std::string::npos ? preferredGlVisualization_ : 0;
@@ -773,6 +804,41 @@ void Workspace::ShowShaderDocument(const WorkspaceResult& document,bool focus){
             if(focus){focusShader_=true;resourceTab_=0;resourceTabRequest_=true;}
 }
 void Workspace::LoadShader(const ShaderStage& stage) {
+    if (capture_ && capture_->IsD3D12()) {
+        if (Busy() || HasUnsavedEdits()) return;
+        const auto path = session_ / "shaders" / ("sh" + std::to_string(stage.module) + D3D12ShaderExtension(stage.stage));
+        const auto generation = selectionGeneration_;
+        const auto limitation = capture_->ModuleEditLimitation(stage.module);
+        Start("Reading D3D12 shader bytecode", [this, path, stage, generation, limitation] {
+            WorkspaceResult result;
+            result.shader = true; result.shaderInfo = stage; result.selectionGeneration = generation;
+            result.shaderEditLimitation = limitation;
+            Json metadata{{"pipeline_state", stage.module}, {"stage", stage.stage}, {"editable", false}};
+            if (!std::filesystem::is_regular_file(path) || D3D12ShaderExtension(stage.stage).empty()) {
+                metadata["unavailable"] = "This shader stage was not extracted by the pinned backend.";
+                result.message = metadata["unavailable"].get<std::string>();
+            } else {
+                result.shaderPath = path.u8string();
+                metadata["bytes"] = std::filesystem::file_size(path);
+                metadata["sha256"] = Sha256File(path, &cancel_);
+                std::ifstream stream(path, std::ios::binary);
+                unsigned char buffer[512]; stream.read(reinterpret_cast<char*>(buffer), sizeof(buffer));
+                const auto count = static_cast<size_t>(stream.gcount());
+                metadata["container"] = count >= 4 && std::memcmp(buffer, "DXBC", 4) == 0 ? "DXBC container" : "unidentified bytecode";
+                constexpr char hex[] = "0123456789abcdef";
+                std::string preview;
+                for (size_t i = 0; i < count; ++i) {
+                    preview += hex[buffer[i] >> 4]; preview += hex[buffer[i] & 15]; preview += (i % 16 == 15) ? '\n' : ' ';
+                }
+                metadata["hex_preview"] = preview;
+                result.assembly = preview;
+                result.message = "Read-only captured D3D12 shader bytecode.";
+            }
+            result.shaderMetadata = metadata.dump(2);
+            return result;
+        }, JobKind::Shader);
+        return;
+    }
     if(capture_&&capture_->IsGlTrace()){
         glesShaderStage_=inspection::StageName(stage.stage);glesShaderDocumentKey_.clear();focusShader_=true;return;
     }
@@ -1045,6 +1111,50 @@ void Workspace::ReplayGlesFrame(uint32_t requestedFrame, int execution,const Jso
 }
 void Workspace::ReplayFrame(bool dump, bool revert, uint32_t requestedFrame, bool thumbnailOnly, bool meshPreview, bool drawPreview, bool descriptorImages, bool fresh) {
     if (!capture_ || capture_->source.extension() != ".gfxr") { status_ = "Replay requires the original .gfxr capture."; return; }
+    if (capture_->IsD3D12()) {
+        const auto capture = capture_;
+        const auto tools = tools_;
+        const auto execution=selectedExecution_;
+        const auto frame = requestedFrame ? requestedFrame : dump&&execution>=0 ? capture->executions.at(execution).frame : static_cast<uint32_t>(std::max(1, frame_));
+        const auto generation = selectionGeneration_;
+        if (revert) { status_ = "Shader overrides are unavailable for D3D12 captures."; return; }
+        if (dump && (execution<0 || !capture->executions.at(execution).d3d12Dump)) { status_="Select an addressable D3D12 execution for readback.";return; }
+        const auto selector=dump?capture->DumpRequest(static_cast<size_t>(execution)):Json{};
+        const auto instance=meshInstance_;
+        const auto validate=d3d12ValidationReplay_;
+        Start(dump?"Reading D3D12 draw resources":"Rendering D3D12 frame " + std::to_string(frame),
+              [this, capture, tools, frame, generation, thumbnailOnly, dump, execution, selector, instance, validate] {
+            ReplayRequest request;
+            request.capture = capture->source; request.expectedCaptureHash = capture->fingerprint;
+            request.output = NewSession(sessionsDir_); request.frame = frame; request.d3d12 = true;
+            request.timeout = std::chrono::minutes(5);request.dump=selector;request.validation=validate;
+            WorkspaceResult result;result.selectionGeneration=generation;
+            ReplayResult replay;
+            try{replay=ReplayCapture(request, {}, tools, &cancel_);}
+            catch(const std::exception& error){
+                if(!validate||cancel_.load())throw;
+                std::ifstream in(request.output/"validation.json");
+                if(!in)throw;
+                result.validationReport=Json::parse(in);result.failed=true;result.message=error.what();return result;
+            }
+            result.replayResult=true;result.replayFrame=frame;result.replayImage=replay.image;
+            result.replayTarget=replay.target;result.thumbnailOnly=thumbnailOnly;
+            result.validationReport=replay.validationReport;
+            if(dump){
+                result.drawPreview=true;result.dumpExecution=execution;
+                result.inspection=true;
+                result.dumpBlock=capture->events.at(capture->executions.at(execution).event).block;
+                result.descriptorImages=true;
+                result.mesh=std::make_shared<MeshData>(ReadD3D12MeshData(*capture,execution,replay.resources,instance,&cancel_));
+                result.mesh->target=replay.target;
+                result.resources=std::move(replay.resources);
+            }
+            result.message=dump?"D3D12 selected-draw resources ready":"D3D12 frame " + std::to_string(frame) + " rendered on " + replay.target;
+            return result;
+        }, dump?JobKind::Dump:JobKind::Replay, dump?0:frame);
+        if(dump&&Busy()&&jobName_=="Reading D3D12 draw resources")jobExecution_=execution;
+        return;
+    }
     const auto capture = capture_;
     const auto tools = tools_;
     const auto mode = replayMode_;
@@ -1324,6 +1434,25 @@ void Workspace::DrawShader() {
     if (focusShader_) { ImGui::SetNextWindowFocus(); focusShader_ = false; }
     const bool visible = ImGui::Begin("Shader");
     if (!visible) { ImGui::End(); return; }
+    if (capture_ && capture_->IsD3D12()) {
+        ImGui::TextWrapped("%s", capture_->ModuleEditLimitation(0).c_str());
+        if (!shaderMetadata_.empty() && shaderEditLimitation_ == capture_->ModuleEditLimitation(0)) {
+            const auto metadata=Json::parse(shaderMetadata_,nullptr,false);
+            if(metadata.is_object()){
+                ImGui::Text("PSO %llu | %s",static_cast<unsigned long long>(metadata.value("pipeline_state",uint64_t{0})),metadata.value("stage","").c_str());
+                if(metadata.contains("unavailable"))ImGui::TextWrapped("%s",metadata.value("unavailable","").c_str());
+                else{
+                    ImGui::Text("%llu bytes | %s",static_cast<unsigned long long>(metadata.value("bytes",uint64_t{0})),metadata.value("container","").c_str());
+                    ImGui::TextWrapped("SHA-256: %s",metadata.value("sha256","").c_str());
+                    ImGui::SeparatorText("Captured bytes (first 512 bytes)");
+                    ImGui::TextUnformatted(assembly_.c_str());
+                }
+            }
+        }
+        else ImGui::TextDisabled("Select a stage in Pipeline to inspect captured bytecode.");
+        ImGui::End();
+        return;
+    }
     if (glsl_.empty() && assembly_.empty() && shaderMetadata_.empty()) {
         { RefreshOverlay refresh(Refreshing("Shader"));
         ImGui::TextWrapped("%s",selectedExecution_>=0&&ExecutionState(selectedExecution_)==PanelState::Running?"Fetching selected draw shaders...":"Select a shader stage or open a .spv / GLSL / .spvasm file."); }
@@ -1512,6 +1641,7 @@ void Workspace::RefreshDevices() {
     });
 }
 std::string Workspace::ReplayDeviceLabel() const {
+    if(capture_ && capture_->IsD3D12()) return "Local Windows (Direct3D 12)";
     if(capture_ && capture_->IsDesktopGl()) return "Local OpenGL";
     if(replayMode_==ReplayMode::Local)return LocalReplayLabel();
     const bool android = replayMode_ == ReplayMode::Android || (capture_ && (capture_->IsGles() || capture_->android));
@@ -1546,6 +1676,13 @@ void Workspace::ClearReplayViews(){
     validationReport_=Json();perfValidationError_.clear();
 }
 void Workspace::DrawReplaySettings(){
+    if (capture_ && capture_->IsD3D12()) {
+        ImGui::TextDisabled("Vulkan optimization and Android replay options do not apply to D3D12.");
+        ImGui::BeginDisabled(Busy()||CaptureSessionActive());
+        ImGui::Checkbox("Direct3D debug validation",&d3d12ValidationReplay_);
+        ImGui::EndDisabled();
+        return;
+    }
     ImGui::BeginDisabled(Busy()||CaptureSessionActive());
     bool changed=ImGui::Checkbox("Optimize replay copy",&optimizeReplay_);
     ImGui::SetItemTooltip("Remove unused initialization and pipelines in a cached replay copy. Original capture and inspection data are preserved.");
@@ -1564,7 +1701,7 @@ GlesReplayOptions Workspace::GlesReplaySettings() const {GlesReplayOptions optio
 void Workspace::DrawReplayDeviceDialog(){
     if(openReplayDevice_){
         ImGui::OpenPopup("Replay device");openReplayDevice_=false;
-        if(!Busy()&&ToolAvailable("adb"))RefreshDevices();
+        if(!Busy()&&!(capture_&&capture_->IsD3D12())&&ToolAvailable("adb"))RefreshDevices();
     }
     const auto* viewport=ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->GetCenter(),ImGuiCond_Appearing,ImVec2(.5f,.5f));
@@ -1574,6 +1711,12 @@ void Workspace::DrawReplayDeviceDialog(){
     bool open=true;
     if(!ImGui::BeginPopupModal("Replay device",&open,ImGuiWindowFlags_NoDocking|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoSavedSettings))return;
     ImGui::TextWrapped("Selected: %s",ReplayDeviceLabel().c_str());
+    if (capture_ && capture_->IsD3D12()) {
+        ImGui::TextWrapped("D3D12 captures replay on the local Windows host. Android replay is unavailable.");
+        if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
     ImGui::Separator();
     ImGui::BeginDisabled(Busy()||CaptureSessionActive());
     if(ImGui::Selectable("Automatic (based on capture)",replayMode_==ReplayMode::Automatic,ImGuiSelectableFlags_NoAutoClosePopups))SetReplayDevice(ReplayMode::Automatic,androidSerial_);

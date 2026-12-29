@@ -2736,6 +2736,88 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
     };
 
 #ifdef _WIN32
+    t = IM_REGISTER_TEST(engine, "capture", "Windows desktop API selector includes D3D12");
+    t->UserData = app;
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        auto& workspace = static_cast<App*>(ctx->Test->UserData)->Workspace();
+        workspace.SetCaptureUiFixture({});
+        workspace.RequestCapture();
+        ctx->Yield(3);
+        CaptureTargetAction(ctx, workspace, "Local Windows");
+        for (const auto* api : {"OpenGL (apitrace)", "Direct3D 12 (GFXReconstruct)", "Vulkan (GFXReconstruct)"}) {
+            IM_CHECK(ComboDiscovered(ctx, "##desktop-capture-api", api));
+            ctx->SetRef("//Capture application");
+        }
+        IM_CHECK(ComboDiscovered(ctx, "##desktop-capture-api", "Direct3D 12 (GFXReconstruct)"));
+        ctx->SetRef("//Capture application");
+        const auto previous = workspace.ConfigureD3D12ToolFixture("");
+        ctx->ItemClick("Probe");
+        WaitForWorkspace(ctx, workspace);
+        const auto error = workspace.CaptureErrorForTests();
+        workspace.ConfigureD3D12ToolFixture(previous);
+        ctx->SetRef("//Capture setup");
+        if (ctx->ItemExists("Cancel")) ctx->ItemClick("Cancel");
+        ctx->SetRef("//Capture application");
+        IM_CHECK(error.find("d3d12_tools") != std::string::npos);
+        CloseCaptureControls(ctx);
+        workspace.ClearCaptureUiFixture();
+    };
+
+    t = IM_REGISTER_TEST(engine, "capture", "D3D12 finalized capture opens read only");
+    t->UserData=app;
+    t->TestFunc=[](ImGuiTestContext* ctx){
+        namespace fs=std::filesystem;
+        auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();
+        struct Reset { gfx::Workspace& owner; ~Reset(){owner.ClearCaptureUiFixture();owner.ClearD3D12CaptureForTests();} } reset{w};
+        const auto file=fs::temp_directory_path()/ ("d3d12-gui-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".jsonl");
+        struct Cleanup{fs::path file;~Cleanup(){std::error_code e;fs::remove(file,e);}} cleanup{file};
+        {std::ofstream out(file);out<<R"({"header":{"api":"d3d12"}}
+{"index":1,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateGraphicsPipelineState","args":{"ppPipelineState":77,"pDesc":{"VS":{"BytecodeLength":32}}}}}
+{"index":2,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateCommandList","args":{"ppCommandList":2,"pInitialState":77}}}
+{"index":3,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"DrawInstanced","args":{"VertexCountPerInstance":3,"InstanceCount":1}}}
+{"index":4,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"Close"}}
+{"index":5,"method":{"object":{"type":"ID3D12CommandQueue","handle":5},"name":"ExecuteCommandLists","args":{"NumCommandLists":1,"ppCommandLists":[2]}}}
+{"frame":{"marker_type":"EndMarker","frame_number":1}}
+)";}
+        gfx::LiveCaptureState finished;finished.phase=gfx::LivePhase::Ended;finished.captures={file};
+        w.SetCaptureUiFixture({},finished);w.RequestCapture();ctx->Yield(3);
+        ctx->SetRef("//Capture application");ctx->ItemClick("**/Open");WaitForWorkspace(ctx,w);
+        w.ClearCaptureUiFixture();
+        IM_CHECK(w.CurrentCapture()&&w.CurrentCapture()->IsD3D12());
+        IM_CHECK_EQ(w.CurrentCapture()->executions.size(),1u);
+        IM_CHECK(w.ReplayDeviceLabel().find("Direct3D 12")!=std::string::npos);
+        ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
+        IM_CHECK(ctx->ItemExists("**/View VS bytecode"));
+        ctx->ItemClick("**/View VS bytecode");WaitForWorkspace(ctx,w);
+        ImGui::SetWindowFocus("Shader");ctx->Yield(3);ctx->SetRef("//Shader");
+        IM_CHECK(w.Editor().IsReadOnly()&&!ctx->ItemExists("Edit")&&!ctx->ItemExists("Apply"));
+        IM_CHECK(VisibleUiText(ctx).find("Shader editing and replacement are unavailable for D3D12")!=std::string::npos);
+    };
+
+    if (std::getenv("GFXRECON_GUI_D3D12_CITY_CAPTURE")) {
+        t=IM_REGISTER_TEST(engine,"integration","D3D12 city inspection");t->UserData=app;
+        t->TestFunc=[](ImGuiTestContext* ctx){
+            auto& w=static_cast<App*>(ctx->Test->UserData)->Workspace();
+            w.Open(std::getenv("GFXRECON_GUI_D3D12_CITY_CAPTURE"));
+            IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&w.CurrentCapture()&&w.CurrentCapture()->IsD3D12()&&w.ThumbnailCount()>0;},60));
+            IM_CHECK(w.BaselineImage().Width()>0);
+            ReviewScreenshot(ctx,"d3d12-city-frame");
+            w.SelectExecution(0,true);
+            IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&w.DisplayedExecution()==0&&!w.Resources().empty();},60));
+            IM_CHECK(w.Mesh().InputVertexCount()>0);
+            for(const auto* panel:{"Events","Image","Resources","Mesh","Pipeline"}){
+                ImGui::SetWindowFocus(panel);ctx->Yield(3);
+                if(std::string_view(panel)=="Mesh"){ctx->SetRef("//Mesh");ctx->ItemClick("**/Vertices");ctx->Yield(2);}
+                const auto suffix=std::string("d3d12-city-")+panel;ReviewScreenshot(ctx,suffix.c_str());
+            }
+            ctx->SetRef("//Pipeline");ctx->ItemClick("**/View VS bytecode");WaitForWorkspace(ctx,w);
+            ImGui::SetWindowFocus("Shader");ctx->Yield(3);ctx->SetRef("//Shader");
+            IM_CHECK(w.Editor().IsReadOnly()&&!ctx->ItemExists("Apply"));
+            ReviewScreenshot(ctx,"d3d12-city-Shader");
+            w.SelectExecution(1,true);ctx->Yield(15);w.SelectExecution(0,true);
+            IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&w.DisplayedExecution()==0&&w.SelectedExecution()==0;},60));
+        };
+    }
     if (std::getenv("GFXRECON_GUI_OPENGL_FIXTURE")) {
         t = IM_REGISTER_TEST(engine, "integration", "Windows OpenGL capture replay and shader edit");
         t->UserData = app;
@@ -3603,7 +3685,8 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         IM_CHECK(ctx->ItemExists("settings-tabs/Tools and devices"));
         ctx->ItemOpen(SettingsItem(ctx,"Tool configuration"));IM_CHECK(ctx->ItemExists(SettingsItem(ctx,"adb")));IM_CHECK(ctx->ItemExists(SettingsItem(ctx,"astcenc")));
         IM_CHECK(!ctx->ItemExists("##replay-device"));ReviewScreenshot(ctx,"settings-tools");ctx->ItemClick("Close");
-        w.ConfigureAdbFixture("");w.SetReplayDevicesForTests({{"phone-a","device","model:Fixture"},{"phone-b","unauthorized",""}});
+        w.ConfigureAdbFixture("");WaitForWorkspace(ctx,w);
+        w.SetReplayDevicesForTests({{"phone-a","device","model:Fixture"},{"phone-b","unauthorized",""}});
         ctx->SetRef("//Events");
         const auto perf=ctx->ItemInfo("##event-perf"),phone=ctx->ItemInfo("##event-replay-device");
         IM_CHECK_EQ(perf.RectFull.GetWidth(),phone.RectFull.GetWidth());IM_CHECK(phone.RectFull.Min.x>=perf.RectFull.Max.x);

@@ -98,7 +98,7 @@ void main(){vec3 n=cross(dFdx(viewPosition),dFdy(viewPosition));float l=length(n
     ~Impl(){gl.DeleteProgram(program);gl.DeleteVertexArrays(1,&vao);gl.DeleteBuffers(1,&vbo);gl.DeleteFramebuffers(1,&fbo);gl.DeleteRenderbuffers(1,&depth);RetireTexture(color);}
     void Evaluate(){
         if(!data->postPositions.empty()){screen=data->postPositions;diagnostic.clear();return;}
-        if(data->vertexSource.empty()){diagnostic=data->postDiagnostic;return;}
+        if(data->vertexSource.empty()){diagnostic=data->attributes.empty()&&!data->diagnostic.empty()?data->diagnostic:data->postDiagnostic;return;}
         State state(gl,data->uniforms.size());GLuint vertexProgram=0,vertexArray=0,feedbackBuffer=0,query=0;std::vector<GLuint> buffers;
         try {
             vertexProgram=Program(gl,data->vertexSource,"",true);gl.GenVertexArrays(1,&vertexArray);gl.BindVertexArray(vertexArray);gl.UseProgram(vertexProgram);
@@ -218,7 +218,10 @@ void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProbl
     const auto& positions=m.space?m.screen:m.data->attributes[m.attribute].values;
     for (const auto& point : positions) for (int c=0;c<3;++c) if(!std::isfinite(point[c])) { if(reportProblem)reportProblem("The selected position attribute contains non-finite values."); return; }
     if(!ImGui::BeginTabBar("mesh-views",ImGuiTabBarFlags_AutoSelectNewTabs))return;
+    if (!m.space && m.data->inputPositionUnavailable) ImGui::TextWrapped("%s",m.data->diagnostic.c_str());
     if(ImGui::BeginTabItem("Preview")){
+    if(!m.space&&m.data->inputPositionUnavailable){ImGui::TextDisabled("No readable captured position");ImGui::EndTabItem();}
+    else {
     const auto size=ImGui::GetContentRegionAvail();const int w=std::clamp(static_cast<int>(size.x),32,2048),h=std::clamp(static_cast<int>(size.y-ImGui::GetTextLineHeightWithSpacing()),32,2048);
     if(m.dirty||m.width!=w||m.height!=h)m.Render(w,h);
     ImGui::Image(static_cast<ImTextureID>(m.color),ImVec2(static_cast<float>(w),static_cast<float>(h)),ImVec2(0,1),ImVec2(1,0));
@@ -233,7 +236,7 @@ void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProbl
         ImGui::SetItemTooltip("%s | middle drag: pan | wheel: zoom\nTarget: %s | block %llu | submit %llu",m.space?"Screen-space projection":"Left drag: orbit",m.data->target.c_str(),m.data->block,m.data->submit);}
     ImGui::TextDisabled("%zu vertices | %zu primitives | %s",m.data->vertexIds.size(),m.data->primitiveIndices.size()/m.data->primitiveSize,m.space?"Post-VS":"Input");
     if(ImGui::IsItemHovered())ImGui::SetTooltip("%s\n%s",m.diagnostic.c_str(),m.data->diagnostic.c_str());
-    ImGui::EndTabItem();}
+    ImGui::EndTabItem();}}
     if(ImGui::BeginTabItem("Vertices")){
         if(ImGui::BeginTable("mesh-vertices",6,ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY|ImGuiTableFlags_Resizable)){
             ImGui::TableSetupColumn("Row");ImGui::TableSetupColumn("Vertex ID");ImGui::TableSetupColumn("X");ImGui::TableSetupColumn("Y");ImGui::TableSetupColumn("Z");ImGui::TableSetupColumn("W");ImGui::TableHeadersRow();

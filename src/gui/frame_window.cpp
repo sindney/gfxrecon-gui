@@ -53,7 +53,7 @@ void Workspace::ScheduleFrameReplay() {
     }
     if (capture_->source.extension() != ".gfxr") return;
     const bool android = replayMode_ == ReplayMode::Android || (replayMode_ == ReplayMode::Automatic && capture_->android);
-    if (!ToolAvailable(android ? "adb" : "replay")) { pendingFrame_ = 0; return; }
+    if (!ToolAvailable(capture_->IsD3D12() ? "d3d12_tools" : android ? "adb" : "replay")) { pendingFrame_ = 0; return; }
     uint32_t frame = pendingFrame_;
     pendingFrame_ = 0;
     if (!frame) return;
@@ -73,10 +73,14 @@ void Workspace::DrawFrameActions(uint32_t frame) {
         return;
     }
     const bool android = replayMode_ == ReplayMode::Android || (replayMode_ == ReplayMode::Automatic && capture_->android);
-    ImGui::BeginDisabled((Busy() && !autoReplayRunning_) || capture_->source.extension() != ".gfxr" || !ToolAvailable(android ? "adb" : "replay"));
+    const bool d3d12 = capture_->IsD3D12();
+    ImGui::BeginDisabled((Busy() && !autoReplayRunning_) || capture_->source.extension() != ".gfxr" || !ToolAvailable(d3d12 ? "d3d12_tools" : android ? "adb" : "replay"));
     if (ImGui::MenuItem("Render frame")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayFrame(false, false, frame); }
     if (ImGui::MenuItem("Dump selected resources")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayFrame(true, false, frame); }
+    ImGui::BeginDisabled(d3d12);
     if (ImGui::MenuItem("Revert and render baseline")) { SelectFrame(frame, false); pendingFrame_ = 0; ReplayFrame(false, true, frame); }
+    if (d3d12) ImGui::SetItemTooltip("Shader overrides are unavailable for D3D12 captures.");
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
     if (ImGui::MenuItem("Cancel current operation", nullptr, false, Busy())) CancelJob();
 }

@@ -324,9 +324,10 @@ incompatible numerical comparisons remain suppressed.
 `supported`, `available`, `code` and any `reason` under `result.apis`.
 `describe` exposes the same information under `result.desktop_capture` and
 lists `capture desktop` with `"output":"jsonl"`. OpenGL sessions support
-Windows WGL and macOS CGL. Vulkan sessions use the Windows GFXReconstruct
-layer. macOS Vulkan session requests fail with `unsupported_platform` and
-exit code 4. Availability checks verify the capture tools. The launched
+Windows WGL and macOS CGL. Vulkan and Direct3D 12 sessions use the pinned
+GFXReconstruct backend on Windows. D3D12 requires the `d3d12_tools` and
+`d3d12_capture` directories; unsupported host requests fail with
+`unsupported_platform` and exit code 4. Availability checks verify the capture tools. The launched
 application still needs a working graphics driver and must present frames.
 
 Launch Fury through the controller and keep its stdout open.
@@ -402,6 +403,31 @@ You can also invoke `gfxrecon-gui.app/Contents/MacOS/gfxrecon-gui` directly.
 Pass an absolute path when using Launch Services. The GUI opens `.gfxr` and
 `.trace` files after initialization and reads adjacent assets in place. A
 missing argument or unreadable capture opens a problem dialog.
+
+### Direct3D 12 inspection
+
+On Windows, select `--api d3d12` for `capture desktop`, and pass `--close-app`
+so the target releases the staged `d3d12.dll`, `dxgi.dll` and
+`d3d12_capture.dll` on End. The controller refuses existing proxy names and
+keeps a recovery journal. `doctor desktop` lists active claims separately
+from pending restorations; use `capture restore --session SESSION` for an
+interrupted session once the owned process has stopped. `capture_complete`
+means the layer finalized the capture and the published bytes were hashed;
+indexing is a separate operation.
+
+The same `info`, `frames`, `events`, `draw`, `pipeline` and `object` commands
+accept D3D12 captures. Run `replay frame --capture FILE --frame 1` for the
+presented image and `replay draw --capture FILE --execution 0 --full` for
+verified post-draw outputs, root resources and input buffers. Prefer an
+execution index when a recorded draw was submitted more than once. Use
+`--validate` to collect native Direct3D diagnostics for the work replayed;
+`incomplete` means messages were lost or truncated, not a clean pass.
+
+D3D12 replay is local Windows only. Shader overrides, visualization modes
+other than `original`, isolated indirect subdraws, Vulkan optimization and
+swapchain/memory options, structured dump and relation queries, performance
+measurement, and GPU counters are unavailable. Unsupported image formats
+are retained as raw bytes; post-vertex evaluation is unavailable.
 
 ### Desktop OpenGL
 

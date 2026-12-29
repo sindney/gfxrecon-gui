@@ -11,6 +11,31 @@ void Workspace::DrawMesh() {
         }
     }
     if (!ImGui::Begin("Mesh", nullptr, ImGuiWindowFlags_NoScrollWithMouse)) { ImGui::End(); return; }
+    if (capture_ && capture_->IsD3D12()) {
+        ImGui::TextDisabled("Post-vertex evaluation is unavailable for D3D12.");
+        if (selectedExecution_<0) ImGui::TextDisabled("Select a submitted D3D12 draw.");
+        else if (meshGeneration_!=selectionGeneration_) ImGui::TextDisabled("Select an addressable draw to read input geometry.");
+        else {
+            ImGui::BeginDisabled(Busy());
+            if(ImGui::InputScalar("Instance",ImGuiDataType_U32,&meshInstance_)){
+                const auto& event=capture_->events.at(selectedEvent_);
+                if(event.drawCounts&&event.drawCounts->instances)meshInstance_=std::min(meshInstance_,event.drawCounts->instances-1);
+                const auto capture=capture_;const auto resources=resources_;const auto execution=selectedExecution_;
+                const auto generation=selectionGeneration_;const auto instance=meshInstance_;
+                Start("Reading D3D12 input instance",[this,capture,resources,execution,generation,instance]{
+                    WorkspaceResult result;result.selectionGeneration=generation;
+                    result.mesh=std::make_shared<MeshData>(ReadD3D12MeshData(*capture,execution,resources,instance,&cancel_));
+                    result.message="D3D12 input geometry ready";return result;
+                },JobKind::Resource);
+            }
+            ImGui::EndDisabled();
+            if(const auto& event=capture_->events[selectedEvent_];event.drawCounts&&event.drawCounts->triangles)
+                ImGui::Text("Submitted triangles: %llu",static_cast<unsigned long long>(*event.drawCounts->triangles));
+            if (!mesh_.InputVertexCount()) ImGui::TextWrapped("%s", mesh_.Diagnostic().c_str());
+            else mesh_.Draw([](const std::string& detail){ImGui::TextWrapped("%s",detail.c_str());},false);
+        }
+        ImGui::End();return;
+    }
     if (capture_ && capture_->IsGlTrace()) {
         const bool device = capture_->IsGles();
         if(selectedExecution_<0){ImGui::TextWrapped("Select an OpenGL draw to inspect its input geometry.");ImGui::End();return;}

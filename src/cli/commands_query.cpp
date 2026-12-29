@@ -1,4 +1,5 @@
 #include "cli/cli.h"
+#include "core/artifacts.h"
 #include "analysis/export.h"
 #include "analysis/relations.h"
 
@@ -24,7 +25,10 @@ Json Info(Context& context, const Args& args) {
     ImportResult imported; auto result = Opened(context, args, imported);
     const auto& c = *imported.capture;
     size_t draws = 0, dispatches = 0;
-    for (const auto& x : c.executions) (c.events[x.event].name.rfind("vkCmdDispatch", 0) == 0 ? dispatches : draws)++;
+    for (const auto& x : c.executions) {
+        const auto& name = c.events[x.event].name;
+        (name.rfind("vkCmdDispatch", 0) == 0 || (c.IsD3D12() && name.rfind("Dispatch", 0) == 0) ? dispatches : draws)++;
+    }
     result.update({{"frame_count", c.frames}, {"event_count", c.events.size()}, {"execution_count", c.executions.size()}, {"draw_executions", draws}, {"dispatch_executions", dispatches},
         {"object_count", c.objects.size()}, {"pipeline_count", c.pipelines.size()}, {"android", c.android}, {"limitations", c.limitations},
         {"fingerprint", c.fingerprint}, {"cache_directory", imported.directory.u8string()}, {"header", c.header}});
@@ -33,8 +37,9 @@ Json Info(Context& context, const Args& args) {
 Json Frames(Context& context, const Args& args) {
     ImportResult imported; auto result = Opened(context, args, imported);
     const auto capture = ExportCapture(*imported.capture, imported.capture->source, imported.capture->fingerprint);
-    const auto index = DumpIndex::Build(*imported.capture);
     result["frames"] = capture["frames"];
+    if (imported.capture->IsD3D12()) return result;
+    const auto index = DumpIndex::Build(*imported.capture);
     for (size_t i = 0; i < result["frames"].size(); ++i) if (i < index.frames.size()) result["frames"][i]["passes"] = index.frames[i].passes.size();
     return result;
 }
@@ -96,7 +101,7 @@ Json DrawQuery(Context& context, const Args& args) {
     if (args.Has("execution") && selector >= c.executions.size()) throw CliError(kFailed, "draw_not_found", "Submitted execution index is out of range", {{"execution", selector}});
     const auto execution = args.Has("execution") ? static_cast<size_t>(selector) : FindExecution(c, selector, static_cast<size_t>(occurrence));
     // The result IS the draw.json document (links are dump-root relative), so queries equal dumped files.
-    return ExportDraw(c, DumpIndex::Build(c), execution);
+    return ExportDraw(c, c.IsD3D12() ? DumpIndex{} : DumpIndex::Build(c), execution);
 }
 Json PipelineQuery(Context& context, const Args& args) {
     const auto id = Id(args, "pipeline");
@@ -117,6 +122,24 @@ Json PipelineQuery(Context& context, const Args& args) {
         return QueryRelations(index, query, context.cancel).ToJson();
     }
     ImportResult imported; Opened(context, args, imported);
+    if (imported.capture->IsD3D12()) {
+        const auto& capture = *imported.capture;
+        const auto pipeline = capture.pipelineInfo.find(id);
+        if (pipeline == capture.pipelineInfo.end()) throw CliError(kFailed, "pipeline_not_found", "No D3D12 pipeline " + std::to_string(id));
+        Json result{{"api", "d3d12"}, {"id", id}, {"create_info", pipeline->second}, {"stages", Json::array()}, {"editable", false}};
+        if (const auto stages = capture.pipelines.find(id); stages != capture.pipelines.end()) for (const auto& stage : stages->second) {
+            const auto extension = D3D12ShaderExtension(stage.stage);
+            const auto binary = imported.directory / "shaders" / ("sh" + std::to_string(id) + extension);
+            Json entry{{"stage", stage.stage}, {"pipeline_state", id}};
+            if (!extension.empty() && std::filesystem::is_regular_file(binary)) {
+                entry["binary"] = binary.u8string();
+                entry["bytes"] = std::filesystem::file_size(binary);
+                entry["sha256"] = Sha256File(binary, context.cancel);
+            } else entry["unavailable"] = "No bytecode was extracted for this stage.";
+            result["stages"].push_back(std::move(entry));
+        }
+        return result;
+    }
     try { return ExportPipeline(*imported.capture, id); }
     catch (const std::out_of_range& e) { throw CliError(kFailed, "pipeline_not_found", e.what(), {{"id", id}}); }
 }
