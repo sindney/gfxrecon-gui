@@ -16,6 +16,23 @@ an unlocked Vulkan device. Capture targets must be debuggable Vulkan apps.
 NDK, JDK and the remaining SDK build tools are only needed when building the APKs; the test sample APK and
 validation layers are optional. See [Android setup](BUILD.md#android-device-capture-and-replay).
 
+### Direct3D 12 on Windows
+
+In **Capture application**, choose **Local Windows** and **Direct3D 12
+(GFXReconstruct)**. Choose an executable and working directory, then a bounded
+burst, manual recording, or a scheduled frame range. **Probe** shows why a
+configured tool set is unavailable. End closes the launched application to
+release the staged capture DLLs. Use **Open** next to a finalized capture.
+
+Opening a D3D12 `.gfxr` uses the D3D12 converter and replays locally without
+changing stored Vulkan or Android preferences. **Frames** shows presented
+images; an executed draw in **Events** loads its own post-draw resources.
+**Pipeline** shows the recorded PSO and bindings, **Shader** shows read-only
+bytecode identity, and **Mesh** shows decoded input geometry where `POSITION0`
+and the required buffers are readable. Post-vertex evaluation, shader editing,
+visualization modes, performance and GPU counters are unavailable. Use
+**Direct3D debug validation** in replay settings for a fresh diagnostic run.
+
 For Android OpenGL ES, configure `gles_agent`, pinned `apitrace`, and the owned
 `gles_retrace` runner instead of the Vulkan replay APK. In **Capture application**,
 choose **OpenGL ES (apitrace)** and **N frames (on-demand)**. Replayable capture

@@ -26,11 +26,15 @@ struct MeshData {
     std::vector<MeshAttribute> attributes;
     std::vector<MeshPosition> postPositions;
     bool glesClipSpace = false;
+    bool inputPositionUnavailable = false;
     std::vector<MeshUniform> uniforms;
     std::vector<uint32_t> shaderInputs;
     uint32_t primitiveSize = 3, idLocation = 15;
     std::string vertexSource;
 };
+struct ResourceArtifact;
+MeshData ReadD3D12MeshData(const Capture& capture, size_t execution, const std::vector<ResourceArtifact>& resources,
+                           uint32_t instance = 0, const std::atomic_bool* cancel = nullptr);
 bool SupportsMeshDraw(const std::string& command);
 MeshData ReadMeshData(const Capture& capture, size_t execution, const std::filesystem::path& directory,
                       const std::filesystem::path& vertexBinary, uint32_t instance = 0, const std::atomic_bool* cancel = nullptr);

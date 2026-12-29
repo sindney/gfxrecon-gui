@@ -87,6 +87,15 @@ def require_x64(path):
             raise ValueError(f"Expected a Windows x64 executable: {path}")
 
 
+D3D12_PROGRAMS = ('gfxrecon-convert.exe', 'gfxrecon-info.exe', 'gfxrecon-extract.exe', 'gfxrecon-replay.exe')
+D3D12_PROXIES = ('d3d12.dll', 'dxgi.dll', 'd3d12_capture.dll')
+D3D12_AGILITY = ('D3D12Core.dll', 'd3d12SDKLayers.dll')
+D3D12_FILES = {*(f'tools/d3d12/{name}' for name in D3D12_PROGRAMS),
+               *(f'tools/d3d12/capture/{name}' for name in D3D12_PROXIES),
+               *(f'tools/d3d12/D3D12/{name}' for name in D3D12_AGILITY),
+               'licenses/agility-sdk/LICENSE_ThirdParty.txt'}
+
+
 def release_files(stage):
     required = {"gfxrecon-gui.exe", CLI, "README.md", "LICENSE", "build-info.json",
                 "msvcp140.dll", "vcruntime140.dll", "licenses/MSVC-RUNTIME-NOTICE.txt", ASTCENC_LICENSE,
@@ -113,6 +122,12 @@ def release_files(stage):
     inventory = {p.relative_to(stage).as_posix() for p in files}
     if inventory.intersection(WGL_FILES):
         required.update(WGL_FILES, ("licenses/apitrace-wgl/" + name for name in WGL_LICENSES))
+    if any(name.startswith('tools/d3d12/') for name in inventory):
+        required.update(D3D12_FILES)
+        if 'tools/d3d12/dxcompiler.dll' in inventory:
+            required.add('licenses/dxc/LICENSE-LLVM.txt')
+        if any(f'tools/d3d12/{name}' in inventory for name in D3D12_PROXIES):
+            raise ValueError('D3D12 capture proxies must be kept away from the replay executable')
     missing = required - inventory
     if missing:
         raise ValueError(f"Missing release files: {', '.join(sorted(missing))}")
@@ -140,6 +155,33 @@ def bundle_desktop_gl(stage, apitrace, retrace, wrapper=None):
     notices.mkdir()
     for name in WGL_LICENSES:
         shutil.copy2(apitrace_root / "doc" / name, notices / name)
+
+
+def bundle_d3d12(stage, config, runtimes):
+    tools, capture = config.get('d3d12_tools'), config.get('d3d12_capture')
+    if not tools and not capture:
+        return
+    if not tools or not capture:
+        raise ValueError('Configure both d3d12_tools and d3d12_capture for D3D12 packaging')
+    tools, capture = Path(tools).resolve(), Path(capture).resolve()
+    target = stage / 'tools/d3d12'
+    payload = [(tools / name, target / name) for name in D3D12_PROGRAMS]
+    payload += [(capture / name, target / 'capture' / name) for name in D3D12_PROXIES]
+    payload += [(tools / 'D3D12' / name, target / 'D3D12' / name) for name in D3D12_AGILITY]
+    payload += [(dll, target / dll.name) for dll in runtimes]
+    notices = [(ROOT / 'thirdparty/gfxreconstruct/LICENSES/LICENSE_ThirdParty.txt',
+                stage / 'licenses/agility-sdk/LICENSE_ThirdParty.txt')]
+    if (tools / 'dxcompiler.dll').is_file():
+        payload.append((tools / 'dxcompiler.dll', target / 'dxcompiler.dll'))
+        notice = tools.parent / 'external/DXC/LICENSE-LLVM.txt'
+        notices.append((notice, stage / 'licenses/dxc/LICENSE-LLVM.txt'))
+    for source, dest in payload:
+        require_x64(source)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+    for source, dest in notices:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
 
 
 def bundle_tools(stage, config, runtimes):
@@ -313,6 +355,16 @@ def verify_cli(package, settings_dir):
     package, settings_dir = Path(package).resolve(), Path(settings_dir).resolve()
     environment = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     cwd = settings_dir  # not the package directory: nothing may depend on the working directory
+    if (package / 'tools/d3d12').is_dir():
+        code, document = run_cli(package, ['doctor', 'desktop', '--settings-dir', str(settings_dir)], cwd, environment)
+        api = document.get('result', {}).get('apis', {}).get('d3d12', {})
+        if code or api.get('available') is not True or api.get('code') != 'available':
+            raise ValueError(f'Bundled D3D12 capture tool set is unavailable: {document}')
+        for key, path in {'tools': 'tools/d3d12', 'capture': 'tools/d3d12/capture',
+                          'replay': 'tools/d3d12/gfxrecon-replay.exe',
+                          'agility_runtime': 'tools/d3d12/D3D12/D3D12Core.dll'}.items():
+            if Path(api.get(key, '')).resolve() != (package / path).resolve():
+                raise ValueError(f'D3D12 {key} did not resolve from the extracted package: {api}')
     verify_scrcpy(package / "tools/scrcpy" / (SCRCPY_TOOL + ".exe"), cwd, environment)
     help_result = subprocess.run([str(package / CLI), "--help"], cwd=cwd, env=environment,
                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -457,6 +509,7 @@ def package_runtime(args):
             shutil.copy2(source, stage / source.name)
         tool_config = json.loads(args.tools_config.read_text(encoding="utf-8"))
         bundle_tools(stage, tool_config, sources)
+        bundle_d3d12(stage, tool_config, sources)
         bundle_cli(stage, build)
         (stage / "licenses/MSVC-RUNTIME-NOTICE.txt").write_text(
             "Microsoft Visual C++ runtime redistributables from the selected Visual Studio toolchain.\n"

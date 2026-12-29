@@ -96,6 +96,21 @@ python scripts/setup_backend.py host --shader-bin "PATH_TO_SHADER_TOOLS"
 python scripts/setup_validation.py
 ```
 
+### Direct3D 12 capture and replay (Windows x64)
+
+Build the separate pinned tool set with MSVC and Windows SDK 10.0.26100.0:
+
+```powershell
+python scripts/setup_backend.py host-d3d12 --parallel 16
+```
+
+The setup command writes `d3d12_tools` and `d3d12_capture` to `local-tools.json`.
+The former contains the converter, extractor, info and replay tools with the
+Agility SDK in `D3D12/`; the latter contains only the three capture proxies.
+Do not place the proxies beside `gfxrecon-replay.exe`. The Vulkan tool set is
+unchanged. For offline Windows packaging, pass both directories in the release
+`--tools-config`; the packager verifies bundled discovery from a clean extraction.
+
 ### Desktop OpenGL capture and replay
 
 On macOS, build the native CGL wrapper and glretrace from the pinned apitrace

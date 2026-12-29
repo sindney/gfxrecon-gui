@@ -127,6 +127,16 @@ struct InspectionTiming {
             {"scope", "Command processing including import, preparation and PNG conversion; excludes process startup and final result serialization. Replay calls include auxiliary passes and cache restores."}};
     }
 };
+void RejectD3D12(const Capture& capture, const std::string& operation) {
+    if (capture.IsD3D12()) throw CliError(kMissingTool, "unsupported_capability", operation + " is unavailable for D3D12 captures.", {{"api", "d3d12"}});
+}
+void CheckD3D12ReplayOptions(const Capture& capture, const Args& args) {
+    if (!capture.IsD3D12()) return;
+    if (args.Get("visualize", "original") != "original")
+        throw CliError(kMissingTool, "visualization_unsupported", "D3D12 supports only original draw readback.");
+    for (const char* option : {"override", "baseline", "swapchain", "memory-translation", "subdraw", "screen-off", "draw"})
+        if (args.Specified(option)) RejectD3D12(capture, std::string("--") + option);
+}
 Opened OpenReplayable(const Context& context, const fs::path& file) {
     Opened opened{OpenCapture(context, file), file};
     if (opened.import.capture->source.extension() != ".gfxr")
@@ -148,6 +158,7 @@ std::string ReplayMemoryTranslation(const Args& args) {
 ReplayRequest BaseRequest(const Context& context, const Capture& capture, const ReplayTarget& target, const Args& args, bool validate) {
     ReplayRequest request;
     request.capture = capture.source;
+    request.d3d12 = capture.IsD3D12();
     request.expectedCaptureHash = capture.fingerprint;
     request.cacheDirectory = context.ReplayCache();
     request.optimize = !args.Has("no-optimize");
@@ -188,6 +199,11 @@ ReplayResult RunReplay(const Context& context, const ReplayRequest& request, con
 Json ValidationSummary(const ReplayResult& result, const fs::path& dir) {
     const auto& report = result.validationReport;
     if (report.is_null()) return nullptr;
+    if(report.value("api","")=="d3d12"){
+        auto summary=report;
+        summary.erase("messages");summary["report"]=U8(dir/"validation.json");
+        return summary;
+    }
     std::map<std::string, std::pair<int, std::string>> byVuid;
     for (const auto& message : report.value("messages", Json::array())) {
         auto& entry = byVuid[message.value("vuid", "").empty() ? "(no VUID)" : message.value("vuid", "")];
@@ -218,10 +234,17 @@ Json RunJson(const ReplayRequest& request, const ReplayResult& result, const Rep
     Json run{{"run", request.prefix}, {"output_dir", U8(request.output)}, {"target", result.target}, {"serial", target.serial},
         {"replay_log", U8(request.output / "replay.log")}, {"manifest", U8(request.output / "manifest.json")}, {"timings", result.timings},
         {"cache_hit", result.timings.value("artifact_cache_hit", false)}, {"optimized_replay", result.timings.value("optimized_replay", false)}};
-    run["swapchain"] = result.timings.value("swapchain", Json{{"requested", request.swapchainMode}, {"effective", nullptr}, {"source", "unavailable"}});
-    run["memory_translation"] = result.timings.value("memory_translation", ReplayMemoryTranslationPolicy(request.memoryTranslation, target.android));
+    if (!request.d3d12) {
+        run["swapchain"] = result.timings.value("swapchain", Json{{"requested", request.swapchainMode}, {"effective", nullptr}, {"source", "unavailable"}});
+        run["memory_translation"] = result.timings.value("memory_translation", ReplayMemoryTranslationPolicy(request.memoryTranslation, target.android));
+    }
     if (!result.image.empty()) {
-        std::string png; auto entry = WithPng(result.image, &png);
+        std::string png;
+        Json entry;
+        auto derived=result.image;derived.replace_extension(".png");
+        if(request.d3d12&&result.image.extension()==".bmp"&&fs::is_regular_file(derived)){
+            png=U8(derived);entry={{"file",U8(result.image)},{"png",png}};
+        }else entry=WithPng(result.image,&png);
         run["image"] = U8(result.image); run["image_png"] = png; run["image_info"] = entry;
         for (const auto& resource : result.resources) if (resource.file == result.image && Category(resource) == "output") {
             run["selected_output"] = resource.metadata; break;
@@ -347,6 +370,7 @@ Json ReplayFrame(Context& context, const Args& args) {
     (void)ReplaySwapchainMode(args); // Validate before importing or launching replay.
     const auto opened = OpenReplayable(context, RequireCapture(args));
     const auto& capture = *opened.import.capture;
+    CheckD3D12ReplayOptions(capture, args);
     const auto frame = args.Number("frame", 0);
     if (frame < 1 || frame > capture.frames) throw CliError(kUsage, "frame_out_of_range", "--frame must be 1.." + std::to_string(capture.frames), {{"frames", capture.frames}});
     const auto target = ResolveTarget(context, capture);
@@ -441,6 +465,18 @@ Json InspectDraw(Context& context, const Args& args, const Opened& opened, size_
     Json dump;
     try { dump = capture.DumpRequest(index); }
     catch (const std::exception& error) { throw CliError(kFailed, "draw_not_selectable", error.what(), {{"block", event.block}, {"execution", index}}); }
+    if(capture.IsD3D12()){
+        auto request=BaseRequest(context,capture,target,args,false);
+        request.frame=execution.frame;request.dump=dump;
+        auto result=ExecuteReplay(context,args,opened,target,overrides,root,request,
+            {{"scope","draw"},{"frame",execution.frame},{"draw",{{"block",event.block},{"execution",index},{"call",event.name}}},{"visualization","original"}},
+            [](ReplayRequest&,bool){},&timing,&selection);
+        if(!full){result.erase("inputs");result.erase("mesh");for(auto& item:result["runs"]){item.erase("inputs");item.erase("mesh");}}
+        result["notes"].push_back("D3D12 resource bytes are post-draw. No frame screenshot is substituted for unavailable targets.");
+        result["operation_timings"]=timing.Report(inspectionStarted);
+        AtomicJson(root/"result.json",result);
+        return result;
+    }
     const auto pipeline = event.pipeline;
     const auto stages = capture.pipelines.count(pipeline) ? capture.pipelines.at(pipeline) : std::vector<ShaderStage>{};
     if (visualization != "original") for (const auto& stage : stages)
@@ -527,6 +563,13 @@ Json ReplayDraw(Context& context, const Args& args) {
     else throw Usage("--capture FILE is required (the dump manifest does not name one)");
     const auto opened = OpenReplayable(context, capturePath);
     const auto& capture = *opened.import.capture;
+    CheckD3D12ReplayOptions(capture, args);
+    if(capture.IsD3D12() && selector.block && !args.Specified("occurrence")){
+        size_t matches=0;
+        for(const auto& execution:capture.executions)
+            if(capture.events.at(execution.event).block==*selector.block && ++matches>1)
+                throw CliError(kFailed,"draw_not_selectable","This D3D12 block has multiple executions; select --execution or specify --occurrence.");
+    }
     if (!selector.sha256.empty() && selector.sha256 != capture.fingerprint)
         throw CliError(kFailed, "capture_mismatch", "The capture differs from the one the dump was made from", {{"dump_sha256", selector.sha256}, {"capture_sha256", capture.fingerprint}});
     size_t index;
@@ -565,6 +608,7 @@ Json ReplayDraws(Context& context, const Args& args) {
     const auto limit = args.Number("batch-draws", 32);
     if (!limit || limit > 256) throw Usage("--batch-draws must be 1..256");
     const auto opened = OpenReplayable(context, RequireCapture(args)); const auto& capture = *opened.import.capture;
+    RejectD3D12(capture, "Batch draw replay");
     const auto executions = ExecutionList(args.Get("executions"), capture.executions.size());
     // Validate every selector before launching any replay, including repeated secondary invocations.
     Json rejected; BuildBatchDumpRequest(capture, executions, rejected);
@@ -693,6 +737,7 @@ Json ShaderShow(Context& context, const Args& args) {
     const auto format = args.Get("format", "glsl");
     if (format != "glsl" && format != "spvasm" && format != "reflection" && format != "all") throw Usage("--format must be glsl, spvasm, reflection or all");
     const auto import = OpenCapture(context, RequireCapture(args));
+    RejectD3D12(*import.capture, "SPIR-V shader commands");
     const auto info = FindModule(import, module);
     const auto decoded = DecodeShader(info.binary, info.stage, context.tools, context.cancel);
     Json result{{"module", module}, {"stage", decoded.stage.stage}, {"entry", decoded.stage.entry}, {"binary", U8(info.binary)}, {"format", format},
@@ -709,6 +754,7 @@ Json ShaderShow(Context& context, const Args& args) {
 Json ShaderExport(Context& context, const Args& args) {
     const auto module = ParseModule(args.positional.at(0));
     const auto import = OpenCapture(context, RequireCapture(args));
+    RejectD3D12(*import.capture, "SPIR-V shader commands");
     const auto info = FindModule(import, module);
     const auto directory = Path(args.Get("out"));
     fs::create_directories(directory);
@@ -748,6 +794,7 @@ Json ShaderCheck(Context& context, const Args& args) {
     const auto module = ParseModule(args.positional.at(0));
     const auto candidate = Path(args.positional.at(1));
     const auto import = OpenCapture(context, RequireCapture(args));
+    RejectD3D12(*import.capture, "SPIR-V shader commands");
     const auto info = FindModule(import, module);
     auto compiled = candidate;
     if (candidate.extension() != ".spv") {
@@ -877,6 +924,7 @@ Json Perf(Context& context, const Args& args) {
     if (runsWanted < 1 || runsWanted > 50) throw Usage("--runs must be 1..50");
     const auto opened = OpenReplayable(context, RequireCapture(args));
     const auto& capture = *opened.import.capture;
+    RejectD3D12(capture, "Performance and GPU counter measurement");
     std::string upstream;
     const auto range = ParseRange(args.Get("frames"), capture.frames, upstream);
     const auto target = ResolveTarget(context, capture);

@@ -88,6 +88,12 @@ void Workspace::CompleteOperation(PanelState state, const std::string& detail) {
 }
 void Workspace::CancelJob() {
     if (!Busy()) {
+        if (d3d12Capture_) {
+            const auto state = D3D12LiveState();
+            if (state.phase == LivePhase::Recording && captureStyle_ == 1) StopCaptureRecording();
+            else if (CaptureSessionActive()) EndCaptureSession(true);
+            return;
+        }
         if (liveCapture_) {
             const auto phase=liveCapture_->State().phase;
             if(phase==LivePhase::Armed||phase==LivePhase::Starting)liveCapture_->End(false);else liveCapture_->StopCapture();

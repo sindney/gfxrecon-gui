@@ -87,6 +87,7 @@ void Workspace::SelectImageMip(uint32_t mip){
     if(capture_->IsDesktopGl()||mip==source.metadata.value("mipLevel",0u))return;
     if(!source.metadata.contains("mipLevels")||mip>=source.metadata["mipLevels"].get<uint32_t>())return;
     for(const auto& asset:resources_)if(ImageBindingKey(asset.metadata)==key&&asset.metadata.value("mipLevel",0u)==mip){OpenResource(asset,0,false);return;}
+    if(capture_->IsD3D12()){status_="The selected D3D12 dump did not return that mip.";return;}
     if(source.metadata.value("category","")!="input"){status_="Only the bound output mip is available for this attachment.";return;}
     const auto capture=capture_;const auto execution=selectedExecution_,subdraw=selectedSubdraw_;const auto generation=selectionGeneration_;
     const auto mode=replayMode_;const auto serial=androidSerial_;const auto tools=tools_;const auto memory=memoryTranslation_;const auto overrides=activeOverrides_;
@@ -200,21 +201,22 @@ void Workspace::DrawResources() {
             DrawBoundImages("resource-images");ImGui::EndTabItem();
         }
         if(ImGui::BeginTabItem("Validation",nullptr,resourceTabRequest_&&resourceTab_==2?ImGuiTabItemFlags_SetSelected:0)){
-            if(validationReport_.is_null())ImGui::TextWrapped("Enable Vulkan validation in Settings > General > Replay to run a fresh validation replay.");
+            const bool d3d12=capture_&&capture_->IsD3D12();
+            if(validationReport_.is_null())ImGui::TextWrapped("Enable %s in replay settings to run a fresh validation replay.",d3d12?"Direct3D debug validation":"Vulkan validation");
             else {
                 ImGui::TextWrapped("Replay-wide validation: %s",validationReport_.value("status",std::string("unknown")).c_str());
-                if(validationReport_.contains("enabled"))ImGui::TextDisabled("Khronos layer: %s",validationReport_.value("enabled",false)?"enabled":"not enabled");
+                if(validationReport_.contains("enabled"))ImGui::TextDisabled("%s: %s",d3d12?"Direct3D debug layer and info queue":"Khronos layer",validationReport_.value("enabled",false)?"enabled":"not enabled");
                 if(validationReport_.contains("frame"))ImGui::TextDisabled("Frame %u | %s",validationReport_.value("frame",0u),validationReport_.value("target",std::string{}).c_str());
                 ImGui::Text("%d errors | %d warnings",validationReport_.value("errors",0),validationReport_.value("warnings",0));
                 if(validationReport_.contains("message"))ImGui::TextWrapped("%s",validationReport_["message"].get<std::string>().c_str());
                 if(validationReport_.value("truncated",false))ImGui::TextWrapped("Displayed diagnostics are bounded; the replay session retains the full log.");
                 if(ImGui::BeginTable("validation-messages",3,ImGuiTableFlags_RowBg|ImGuiTableFlags_Resizable|ImGuiTableFlags_ScrollY)){
-                    ImGui::TableSetupColumn("Severity");ImGui::TableSetupColumn("VUID");ImGui::TableSetupColumn("Message");ImGui::TableHeadersRow();
+                    ImGui::TableSetupColumn("Severity");ImGui::TableSetupColumn(d3d12?"Message ID":"VUID");ImGui::TableSetupColumn("Message");ImGui::TableHeadersRow();
                     const auto messages=validationReport_.value("messages",Json::array());
                     ImGuiListClipper clip;clip.Begin(static_cast<int>(messages.size()));
                     while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i){const auto& message=messages[i];
                         ImGui::TableNextRow();ImGui::TableNextColumn();ImGui::TextUnformatted(message.value("severity",std::string{}).c_str());
-                        ImGui::TableNextColumn();ImGui::TextUnformatted(message.value("vuid",std::string{}).c_str());
+                        ImGui::TableNextColumn();ImGui::TextUnformatted((d3d12?message.value("id",Json{}).dump():message.value("vuid",std::string{})).c_str());
                         ImGui::TableNextColumn();ImGui::TextUnformatted(message.value("message",std::string{}).c_str());ImGui::SetItemTooltip("%s",message.value("message",std::string{}).c_str());
                     }ImGui::EndTable();
                 }

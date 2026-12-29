@@ -4,12 +4,22 @@
 #include <fstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <algorithm>
 #include <charconv>
 #include <limits>
 
 namespace gfx {
+std::string D3D12ShaderExtension(std::string_view stage) {
+    if (stage == "VS") return ".vso";
+    if (stage == "PS") return ".pso";
+    if (stage == "DS") return ".dso";
+    if (stage == "HS") return ".hso";
+    if (stage == "GS") return ".gso";
+    if (stage == "CS") return ".cso";
+    return {};
+}
 bool IsGlFrameBoundary(std::string_view name) {
     return name == "eglSwapBuffers" || name == "eglSwapBuffersWithDamageEXT" || name == "eglSwapBuffersWithDamageKHR" ||
         name == "CGLFlushDrawable" || name == "SwapBuffers" || name == "wglSwapBuffers" ||
@@ -119,6 +129,234 @@ std::string Stage(const Json& s) {
     }
     return s.dump();
 }
+class D3D12Tracker {
+public:
+    explicit D3D12Tracker(Capture& capture, const std::atomic_bool* cancel) : capture_(capture), cancel_(cancel) {}
+    void Call(Event& event, const Json& call) {
+        const auto object = call.value("object", Json::object());
+        event.receiver = Id(object, "handle");
+        event.receiverType = Str(object, "type");
+        if (event.receiver) event.objects.push_back(event.receiver);
+        const auto args = call.value("args", Json::object());
+        const auto& name = event.name;
+        const bool ok = !call.contains("return") || Str(call, "return") == "S_OK";
+        const auto list = event.receiver;
+        const bool listCall = event.receiverType.rfind("ID3D12GraphicsCommandList", 0) == 0;
+        event.draw = listCall && (DumpDraw(name) || name == "DispatchMesh" || name == "DispatchRays");
+        if (listCall) event.commandBuffer = list;
+        Create(event, args, ok);
+        if (name == "SetName" && ok && event.receiver && args.contains("Name") && args["Name"].is_string()) {
+            auto& entry = capture_.objects[event.receiver];
+            if (entry.type.empty()) entry.type = event.receiverType;
+            entry.name = args["Name"].get<std::string>();
+        }
+        if (name == "CreateRenderTargetView" || name == "CreateDepthStencilView" || name == "CreateShaderResourceView" || name == "CreateUnorderedAccessView") {
+            const auto descriptor = args.value("DestDescriptor", Json{});
+            const auto heap = Id(descriptor, "heap_id");
+            const auto resource = Id(args, "pResource");
+            if (heap) views_[{heap, Id(descriptor, "index")}] = {{"resource", resource}, {"description", args.value("pDesc", Json{})}};
+            if (resource) event.objects.push_back(resource);
+        }
+        if (name == "CreateCommandList" && ok) Start(Id(args, "ppCommandList"), event.block, Id(args, "pInitialState"));
+        if (listCall && name == "Reset") {
+            if (ok) Start(list, event.block, Id(args, "pInitialState"));
+            else unreliable_.insert(list);
+        } else if (listCall && name == "Close") {
+            if (ok && recordings_.count(list)) recordings_.at(list).closed = true;
+        } else if (listCall && (event.draw || name == "ExecuteBundle" || IsBinding(name))) {
+            const auto found = recordings_.find(list);
+            if (found != recordings_.end() && !found->second.closed)
+                found->second.commands.push_back({capture_.events.size(), event.block, name, args});
+        } else if (name == "ExecuteCommandLists" && event.receiverType == "ID3D12CommandQueue") {
+            const auto submit = submit_++;
+            const auto lists = args.value("ppCommandLists", Json::array());
+            if (!lists.is_array() || lists.size() != Id(args, "NumCommandLists")) return;
+            for (size_t slot = 0; slot < lists.size(); ++slot) {
+                const auto id = Id(Json{{"id", lists[slot]}}, "id");
+                const auto found = recordings_.find(id);
+                if (found == recordings_.end() || !found->second.closed) continue;
+                if (id) event.objects.push_back(id);
+                const auto& recording = found->second;
+                Binding state;
+                state.data["pipeline"] = recording.pipeline;
+                uint64_t ordinal = 0;
+                const Invocation parent{id, recording.block, recording.generation, 0, uint32_t(slot)};
+                Walk(recording, state, event, submit, slot, ordinal, parent, {}, 0, unreliable_.count(id) == 0);
+            }
+        }
+    }
+private:
+    static bool DumpDraw(std::string_view name) {
+        return name == "DrawInstanced" || name == "DrawIndexedInstanced" || name == "Dispatch" || name == "ExecuteIndirect";
+    }
+    static bool IsBinding(std::string_view name) {
+        return name == "SetPipelineState" || name == "SetDescriptorHeaps" || name == "ClearState" ||
+            name.rfind("SetGraphicsRoot", 0) == 0 || name.rfind("SetComputeRoot", 0) == 0 ||
+            name == "OMSetRenderTargets" || name == "BeginRenderPass" || name == "EndRenderPass" ||
+            name == "RSSetViewports" || name == "RSSetScissorRects" || name == "IASetPrimitiveTopology" ||
+            name == "IASetVertexBuffers" || name == "IASetIndexBuffer";
+    }
+    struct Command { size_t event; uint64_t block; std::string name; Json args; };
+    struct Recording { uint64_t block, generation, pipeline; bool closed = false; std::vector<Command> commands; };
+    struct Binding { Json data = Json::object(); std::shared_ptr<const Json> snapshot; };
+    void Start(uint64_t list, uint64_t block, uint64_t pipeline) {
+        if (!list) return;
+        recordings_.insert_or_assign(list, Recording{block, ++generations_[list], pipeline});
+        unreliable_.erase(list);
+    }
+    void Create(Event& event, const Json& args, bool ok) {
+        if (!ok || (event.name.rfind("Create", 0) != 0 && event.name != "D3D12CreateDevice" && event.name != "GetBuffer")) return;
+        static const std::pair<const char*, const char*> outputs[] = {
+            {"ppDevice", "ID3D12Device"}, {"ppCommandList", "ID3D12GraphicsCommandList"},
+            {"ppCommandAllocator", "ID3D12CommandAllocator"}, {"ppCommandQueue", "ID3D12CommandQueue"},
+            {"ppPipelineState", "ID3D12PipelineState"}, {"ppvRootSignature", "ID3D12RootSignature"},
+            {"ppvHeap", "ID3D12DescriptorHeap"}, {"ppvResource", "ID3D12Resource"}, {"ppResource", "ID3D12Resource"},
+            {"ppSwapChain", "IDXGISwapChain"}, {"ppSurface", "ID3D12Resource"}};
+        for (const auto& [field, type] : outputs) {
+            const auto id = Id(args, field);
+            if (!id) continue;
+            auto& entry = capture_.objects[id];
+            entry.type = type; entry.created = event.block; entry.createInfo = args;
+            event.objects.push_back(id);
+            if (std::string_view(field) != "ppPipelineState") continue;
+            const auto desc = args.value("pDesc", Json::object());
+            capture_.pipelineInfo[id] = desc;
+            static const char* stages[] = {"VS", "PS", "DS", "HS", "GS", "CS"};
+            for (const auto* stage : stages) {
+                const auto code = desc.is_object() ? desc.value(stage, Json{}) : Json{};
+                if (Id(code, "BytecodeLength")) capture_.pipelines[id].push_back({id, stage, "", {{"byte_length", Id(code, "BytecodeLength")}}});
+            }
+        }
+    }
+    Json Target(const Json& descriptor, uint64_t offset = 0) const {
+        if (!descriptor.is_object()) return nullptr;
+        const auto heap = Id(descriptor, "heap_id"), index = Id(descriptor, "index") + offset;
+        const auto found = views_.find({heap, index});
+        return {{"heap_id", heap}, {"index", index}, {"view", found == views_.end() ? Json{} : found->second}};
+    }
+    void Bind(Binding& state, const Command& cmd) {
+        auto& data = state.data;
+        const auto& name = cmd.name;
+        const auto& args = cmd.args;
+        const auto get = [&](const char* key) { return args.value(key, Json{}); };
+        state.snapshot.reset();
+        if (name == "ClearState") data = {{"pipeline", Id(args, "pPipelineState")}};
+        else if (name == "SetPipelineState") data["pipeline"] = Id(args, "pPipelineState");
+        else if (name == "SetDescriptorHeaps") {
+            if (!data.contains("descriptor_heaps") || data["descriptor_heaps"] != get("ppDescriptorHeaps")) {
+                for (const auto* stage : {"graphics", "compute"}) {
+                    const auto bindings = data.find(std::string(stage) + "_root_parameters");
+                    if (bindings != data.end()) for (auto it = bindings->begin(); it != bindings->end();) {
+                        if (it->contains("BaseDescriptor")) it = bindings->erase(it); else ++it;
+                    }
+                }
+            }
+            data["descriptor_heaps"] = get("ppDescriptorHeaps");
+        } else if (name.rfind("SetGraphicsRoot", 0) == 0 || name.rfind("SetComputeRoot", 0) == 0) {
+            const std::string stage = name.rfind("SetGraphics", 0) == 0 ? "graphics" : "compute";
+            const auto signature = stage + "_root_signature", params = stage + "_root_parameters";
+            if (name.find("RootSignature") != std::string::npos) {
+                if (!data.contains(signature) || data[signature] != get("pRootSignature")) data.erase(params);
+                data[signature] = get("pRootSignature");
+            } else {
+                const auto slot = std::to_string(Id(args, "RootParameterIndex"));
+                if (name.find("32BitConstant") != std::string::npos) {
+                    auto& parameter = data[params][slot];
+                    if (!parameter.is_object() || !parameter.contains("constants")) parameter = {{"constants", Json::object()}};
+                    auto& constants = parameter["constants"];
+                    const auto start = Id(args, "DestOffsetIn32BitValues");
+                    const auto values = get("pSrcData");
+                    if (values.is_array()) for (size_t i = 0; i < values.size(); ++i) constants[std::to_string(start + i)] = values[i];
+                    else if (args.contains("SrcData")) constants[std::to_string(start)] = args["SrcData"];
+                    else parameter["unresolved_write"] = args;
+                } else data[params][slot] = args;
+            }
+        } else if (name == "IASetPrimitiveTopology") data["topology"] = get("PrimitiveTopology");
+        else if (name == "IASetIndexBuffer") data["index_buffer"] = get("pView");
+        else if (name == "IASetVertexBuffers") {
+            const auto base = Id(args, "StartSlot");
+            const auto views = get("pViews");
+            if (views.is_array()) for (size_t i = 0; i < views.size(); ++i) data["vertex_buffers"][std::to_string(base + i)] = views[i];
+            else if (Id(args, "NumViews")) data.erase("vertex_buffers");
+        } else if (name == "RSSetViewports") data["viewports"] = get("pViewports");
+        else if (name == "RSSetScissorRects") data["scissors"] = get("pRects");
+        else if (name == "OMSetRenderTargets" || name == "BeginRenderPass") {
+            auto colors = Json::array();
+            if (name == "BeginRenderPass") {
+                const auto views = get("pRenderTargets");
+                if (views.is_array()) for (const auto& view : views) colors.push_back(Target(view.value("cpuDescriptor", Json{})));
+                const auto depth = get("pDepthStencil");
+                data["depth_target"] = Target(depth.is_object() ? depth.value("cpuDescriptor", Json{}) : Json{});
+                data["render_pass"] = cmd.block;
+            } else {
+                const auto views = get("pRenderTargetDescriptors");
+                if (views.is_array()) {
+                    if (get("RTsSingleHandleToDescriptorRange") == true && !views.empty()) {
+                        for (uint64_t i = 0; i < std::min<uint64_t>(Id(args, "NumRenderTargetDescriptors"), 8); ++i) colors.push_back(Target(views[0], i));
+                    } else for (const auto& view : views) colors.push_back(Target(view));
+                }
+                data["depth_target"] = Target(get("pDepthStencilDescriptor"));
+            }
+            data["render_targets"] = std::move(colors);
+        } else if (name == "EndRenderPass") data.erase("render_pass");
+    }
+    static std::optional<DrawCounts> Count(const Command& cmd, const Json& state) {
+        const bool indexed = cmd.name == "DrawIndexedInstanced";
+        if (!indexed && cmd.name != "DrawInstanced") return {};
+        const auto key = indexed ? "IndexCountPerInstance" : "VertexCountPerInstance";
+        if (!cmd.args.contains(key) || !cmd.args.contains("InstanceCount")) return {};
+        DrawCounts count{Id(cmd.args, key), {}, uint32_t(Id(cmd.args, "InstanceCount")), indexed};
+        const auto topology = Str(state, "topology");
+        if (topology == "D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST") count.triangles = (count.elements / 3) * count.instances;
+        if (!indexed && topology == "D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP") count.triangles = (count.elements - std::min<uint64_t>(2, count.elements)) * count.instances;
+        return count;
+    }
+    void Walk(const Recording& recording, Binding& state, const Event& submitEvent, uint64_t submit, size_t slot,
+              uint64_t& ordinal, const Invocation& parent, const std::optional<Invocation>& child, uint64_t bundleBlock, bool exact) {
+        if (child && recording.pipeline) { state.data["pipeline"] = recording.pipeline; state.snapshot.reset(); }
+        for (const auto& cmd : recording.commands) {
+            if (cancel_ && cancel_->load()) throw std::runtime_error("Import cancelled");
+            if (IsBinding(cmd.name)) { Bind(state, cmd); continue; }
+            if (cmd.name == "ExecuteBundle") {
+                const auto bundle = Id(cmd.args, "pCommandList");
+                const auto found = recordings_.find(bundle);
+                if (child || found == recordings_.end() || !found->second.closed) {
+                    exact = false; state.data = Json::object(); state.snapshot.reset(); continue;
+                }
+                const auto& rec = found->second;
+                const bool bundleExact = unreliable_.count(bundle) == 0;
+                Walk(rec, state, submitEvent, submit, slot, ordinal, parent,
+                     Invocation{bundle, rec.block, rec.generation, cmd.block, 0}, cmd.block, exact && bundleExact);
+                exact = exact && bundleExact;
+                continue;
+            }
+            auto& event = capture_.events.at(cmd.event);
+            if (!state.snapshot) state.snapshot = std::make_shared<const Json>(state.data);
+            if (!event.state) { event.state = state.snapshot; event.pipeline = Id(state.data, "pipeline"); event.drawCounts = Count(cmd, state.data); }
+            Execution execution;
+            execution.event = cmd.event; execution.frame = submitEvent.frame; execution.submit = submitEvent.block;
+            execution.begin = recording.block; execution.generation = recording.generation; execution.primary = !child;
+            execution.invocations = {parent}; execution.invocationPath = {parent.commandBuffer};
+            if (child) { execution.invocations.push_back(*child); execution.invocationPath.push_back(child->commandBuffer); }
+            execution.d3d12State = state.snapshot;
+            const bool counted = DumpDraw(cmd.name);
+            const auto limit = uint64_t(std::numeric_limits<int32_t>::max());
+            if (counted && exact && submit <= limit && slot <= limit && ordinal <= limit)
+                execution.d3d12Dump = D3D12DumpSelector{uint32_t(submit), uint32_t(slot), uint32_t(ordinal), bundleBlock ? bundleBlock : cmd.block};
+            else execution.unavailable = counted ? "The D3D12 recording cannot be matched exactly to the backend selector" :
+                                                   "The pinned D3D12 backend does not count this command for resource readback";
+            if (counted) ++ordinal;
+            capture_.executions.push_back(std::move(execution));
+        }
+    }
+    Capture& capture_;
+    const std::atomic_bool* cancel_;
+    uint64_t submit_ = 0;
+    std::unordered_map<uint64_t, Recording> recordings_;
+    std::unordered_map<uint64_t, uint64_t> generations_;
+    std::unordered_set<uint64_t> unreliable_;
+    std::map<std::pair<uint64_t, uint64_t>, Json> views_;
+};
 } // namespace
 Json Execution::DumpRequest() const {
     if (!valid) throw std::runtime_error(unavailable);
@@ -159,6 +397,7 @@ void ReadIndexedGlesDrawCounts(Capture& capture, const std::atomic_bool* cancel)
 std::string Capture::SearchText(size_t index) const {
     const auto& event = events.at(index);
     std::string text = std::to_string(event.block) + " " + event.name + " " + event.label;
+    if (!event.receiverType.empty()) text += " " + event.receiverType + "::" + event.name;
     const auto pipeline = objects.find(event.pipeline);
     if (pipeline != objects.end()) text += " " + pipeline->second.name;
     for (const auto id : event.objects) {
@@ -169,6 +408,7 @@ std::string Capture::SearchText(size_t index) const {
     return text;
 }
 std::string Capture::ModuleEditLimitation(uint64_t module) const {
+    if (IsD3D12()) return "Shader editing and replacement are unavailable for D3D12 captures.";
     if (!module) return "Inline and shader-object replacement identities are not validated; an ordinary captured shader module is required.";
     for (const auto& event : events) if (event.name.find("PipelineBinar") != std::string::npos)
         return "Captured pipeline binaries may bypass shader replacement. Editing is disabled for this capture until binary invalidation is validated.";
@@ -186,6 +426,13 @@ std::string Capture::ModuleEditLimitation(uint64_t module) const {
 }
 Json Capture::DumpRequest(size_t index) const {
     const auto& execution = executions.at(index);
+    if (IsD3D12()) {
+        if (!execution.d3d12Dump) throw std::runtime_error(execution.unavailable.empty() ? "D3D12 execution has no verified readback selector" : execution.unavailable);
+        const auto& selector = *execution.d3d12Dump;
+        return {{"api", "d3d12"}, {"submit", selector.submit}, {"command", selector.list}, {"draw_call", selector.draw},
+                {"block_index", selector.backendDrawBlock}, {"execute_block_index", execution.submit},
+                {"recorded_block_index", events.at(execution.event).block}};
+    }
     auto request = execution.DumpRequest();
     const auto& event = events.at(execution.event);
     // Upstream selectors identify calls and submissions, but not two identical
@@ -220,13 +467,15 @@ Json Capture::DumpRequest(size_t index) const {
     return request;
 }
 
-std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const std::atomic_bool* cancel) {
+std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const std::atomic_bool* cancel, bool d3d12) {
     std::ifstream input(file, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open converted capture: " + file.u8string());
     auto capture = std::make_shared<Capture>();
     capture->jsonl = file;
     capture->source = file;
+    if (d3d12) capture->header["api"] = "d3d12";
     StateTracker state(*capture);
+    D3D12Tracker dx(*capture, cancel);
     std::unordered_map<uint64_t, uint64_t> boundGraphics, boundCompute;
     struct Recording {
         uint64_t begin = 0, generation = 0;
@@ -263,6 +512,7 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
         }
         if (record.contains("header")) {
             capture->header = record["header"];
+            if (d3d12) capture->header["api"] = "d3d12";
             if (capture->IsGles()) {
                 capture->android = true;
                 const auto replay = capture->header.value("replay", Json::object());
@@ -287,11 +537,21 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
             continue;
         }
         if (!record.contains("index")) throw std::runtime_error("Missing block index at line " + std::to_string(lineNumber));
-        const char* kind = record.contains("function") ? "function" : record.contains("meta") ? "meta" : nullptr;
+        const char* kind = record.contains("function") ? "function" : record.contains("method") ? "method" : record.contains("meta") ? "meta" : nullptr;
         Event event;
         event.block = Id(record, "index");
         event.offset = static_cast<uint64_t>(offset);
+        if (!capture->events.empty() && event.block <= capture->events.back().block)
+            throw std::runtime_error("Non-increasing block index at line " + std::to_string(lineNumber));
         event.frame = capture->IsGles() ? (uint64_t(frame) <= warmupFrames ? 0u : static_cast<uint32_t>(uint64_t(frame) - warmupFrames)) : frame;
+        if (kind && capture->IsD3D12()) {
+            const auto& call = record[kind];
+            event.name = Str(call, "name", kind);
+            event.thread = Id(call, "thread");
+            dx.Call(event, call);
+            capture->events.push_back(std::move(event));
+            continue;
+        }
         if (kind) {
             const auto& call = record[kind];
             event.name = call.value("name", std::string(kind));
@@ -524,13 +784,11 @@ std::shared_ptr<Capture> ReadCapture(const std::filesystem::path& file, const st
         } else {
             event.name = record.contains("annotation") ? "Annotation" : "Capture metadata";
         }
-        if (!capture->events.empty() && event.block <= capture->events.back().block)
-            throw std::runtime_error("Non-increasing block index at line " + std::to_string(lineNumber));
         capture->events.push_back(std::move(event));
     }
     if (input.bad()) throw std::runtime_error("I/O failure reading capture");
     if (capture->events.empty()) throw std::runtime_error("Capture has no indexed events");
-    capture->frames = capture->events.back().frame;
+    capture->frames = capture->IsD3D12() && markerFrame > 1 ? markerFrame - 1 : capture->events.back().frame;
     if (capture->IsDesktopGl()) {
         // Calls after the final swap are normally application teardown.
         const auto lastFrame = std::max(1u, frame - 1);

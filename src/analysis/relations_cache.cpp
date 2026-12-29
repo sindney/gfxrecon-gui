@@ -1,3 +1,4 @@
+#include "analysis/import.h"
 #include "analysis/relations.h"
 #include "analysis/index.h"
 #include "core/artifacts.h"
@@ -155,6 +156,12 @@ RelationIndexRef EnsureRelationIndex(const std::filesystem::path& captureFile, c
     if (!fs::is_regular_file(captureFile)) throw RelationError(RelationErrorKind::Data, "relation_source_missing", "Capture file does not exist: " + captureFile.u8string());
     const auto source = fs::absolute(captureFile).lexically_normal(); const auto extension = source.extension().u8string();
     if (extension != ".gfxr" && extension != ".jsonl") throw RelationError(RelationErrorKind::Usage, "relation_source_unsupported", "Relation indexing accepts .gfxr or decoded .jsonl");
+    bool d3d12 = false;
+    if (extension == ".gfxr") {
+        try { d3d12 = DetectD3D12Capture(source, cancel); }
+        catch (const std::exception&) { Cancel(cancel); } // Keep the existing fallback/error contract for non-D3D12 sources.
+    }
+    if (d3d12) throw RelationError(RelationErrorKind::MissingTool, "unsupported_capability", "Relation indexing is unavailable for D3D12 captures.");
     const auto sourceHash = Sha256File(source, cancel); const auto converter = extension == ".gfxr" ? Converter(tools) : std::string{};
     const auto converterHash = extension == ".jsonl" ? "jsonl" : converter.empty() ? std::string{} : Sha256File(fs::u8path(converter), cancel);
     const auto root = fs::absolute(cacheRoot) / ("relations-v" + std::to_string(kRelationStorageVersion)) / sourceHash;
@@ -200,6 +207,7 @@ RelationIndexRef EnsureRelationIndex(const std::filesystem::path& captureFile, c
             capture = ReadCapture(generation / "capture.jsonl", cancel);
         }
     }
+    if (capture->IsD3D12()) throw RelationError(RelationErrorKind::MissingTool, "unsupported_capability", "Relation indexing is unavailable for D3D12 captures.");
     capture->source = source; capture->fingerprint = sourceHash;
     auto result = BuildRelationSnapshot(*capture, generation / "relations.sqlite", cancel, options.progress);
     Cancel(cancel);

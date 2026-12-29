@@ -158,6 +158,7 @@ Json Dump(Context& context, const Args& args) {
     const bool overwrite = args.Has("overwrite");
     auto imported = OpenCapture(context, captureFile);
     const auto& capture = *imported.capture;
+    if (capture.IsD3D12()) throw CliError(kMissingTool, "unsupported_capability", "Structured dump is unavailable for D3D12 captures.");
     const auto sha = capture.fingerprint.empty() ? Sha256File(captureFile, context.cancel) : capture.fingerprint;
     const auto frames = ParseFrames(args.Get("frames", "all"), capture.frames);
 

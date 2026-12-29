@@ -1,7 +1,9 @@
 #include "cli/cli.h"
 
+#include "capture/d3d12_session.h"
 #include "capture/live_capture.h"
 #include "core/artifacts.h"
+#include "core/d3d12_capability.h"
 #include "platform/process.h"
 
 #include <algorithm>
@@ -22,6 +24,7 @@ constexpr uintmax_t kHistoryLimit = 4ull * 1024 * 1024 * 1024;
 
 struct DesktopTools {
     fs::path wrapper, injector, layer;
+    D3D12Capability d3d12;
     Json capabilities;
 };
 
@@ -33,21 +36,48 @@ DesktopTools InspectDesktop(const Context& context) {
     };
 #ifdef _WIN32
     constexpr auto host = "windows";
-    constexpr bool vk = true, gl = true;
+    constexpr bool vk = true, gl = true, d3d12 = true;
     constexpr auto wrapper = "opengl32.dll";
 #elif defined(__APPLE__)
     constexpr auto host = "macos";
-    constexpr bool vk = false, gl = true;
+    constexpr bool vk = false, gl = true, d3d12 = false;
     constexpr auto wrapper = "gfxrecon-cgltrace.dylib";
 #else
     constexpr auto host = "other";
-    constexpr bool vk = false, gl = false;
+    constexpr bool vk = false, gl = false, d3d12 = false;
     constexpr auto wrapper = "";
 #endif
     result.capabilities = {{"schema", kSessionSchema}, {"host", host}, {"apis", {
-        {"opengl", capability(gl)}, {"vulkan", capability(vk)}}}};
+        {"opengl", capability(gl)}, {"vulkan", capability(vk)}, {"d3d12", capability(d3d12)}}}};
     auto& opengl = result.capabilities["apis"]["opengl"];
     auto& vulkan = result.capabilities["apis"]["vulkan"];
+    auto& direct3d12 = result.capabilities["apis"]["d3d12"];
+    if (d3d12) {
+        direct3d12["backend"] = "gfxreconstruct";
+        try {
+            result.d3d12 = ProbeD3D12Capability(context.tools, context.cancel);
+        } catch (const std::exception& error) {
+            result.d3d12 = {};
+            result.d3d12.supported = true;
+            result.d3d12.code = "missing_tool";
+            result.d3d12.reason = error.what();
+        }
+        if (result.d3d12.available) {
+            direct3d12.update({{"available", true}, {"code", "available"}, {"tools", result.d3d12.tools.u8string()},
+                               {"capture", result.d3d12.capture.u8string()}, {"replay", result.d3d12.replay.u8string()},
+                               {"agility_runtime", result.d3d12.agilityRuntime.u8string()},
+                               {"startup_state", "gfxreconstruct_snapshot"}, {"frame_replay", true}, {"draw_replay", true}});
+        } else {
+            direct3d12["code"] = result.d3d12.code;
+            direct3d12["reason"] = result.d3d12.reason;
+        }
+    } else {
+        result.d3d12.supported = false;
+        result.d3d12.code = "unsupported_platform";
+        result.d3d12.reason = "Desktop Direct3D 12 sessions require Windows x64.";
+        direct3d12["backend"] = "gfxreconstruct";
+        direct3d12["reason"] = result.d3d12.reason;
+    }
     if (gl) {
         opengl["backend"] = "apitrace";
         try {
@@ -86,6 +116,12 @@ DesktopTools InspectDesktop(const Context& context) {
                            {"startup_state", "gfxreconstruct_snapshot"}, {"frame_replay", true}, {"draw_replay", true}});
         } catch (const std::exception& error) { vulkan["reason"] = error.what(); }
     } else vulkan["reason"] = "Desktop Vulkan sessions require Windows and the Inspector capture layer.";
+    Json pending = Json::array(), active = Json::array();
+    for (const auto& entry : FindD3D12PendingRestorations(context.SessionsDir()))
+        (entry.active ? active : pending).push_back({{"journal", entry.journal.u8string()}, {"directory", entry.directory.u8string()},
+                                                     {"files", entry.files}, {"owner_pid", entry.ownerPid}, {"owner_running", entry.ownerRunning}});
+    result.capabilities["d3d12_pending_restorations"] = std::move(pending);
+    result.capabilities["d3d12_active_claims"] = std::move(active);
     return result;
 }
 
@@ -223,12 +259,14 @@ bool ValidRequestId(const std::string& id) {
     return !id.empty() && id.size() <= 64 && id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") == std::string::npos;
 }
 
+} // namespace
 int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
     const auto api = args.Get("api");
     fs::path directory;
     const bool closeApp = args.Has("close-app");
     std::unique_ptr<OpenGlSession> gl;
     std::unique_ptr<LiveCaptureSession> vk;
+    std::unique_ptr<D3D12Session> dx;
     std::string requestId, reason = "stopped";
     uint64_t sequence = 0;
     int status = kOk;
@@ -238,7 +276,7 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         sink(fields);
     };
     const auto running = [&] {
-        return gl ? gl->Running() : vk && vk->State().gameRunning;
+        return dx ? dx->State().running : gl ? gl->Running() : vk && vk->State().gameRunning;
     };
     const auto cancelled = [&] { return context.cancel && *context.cancel; };
     const auto failed = [&](const std::string& id, const std::string& code, const std::string& detail) {
@@ -246,7 +284,7 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
                                 {"error", {{"code", code}, {"message", detail}}}});
     };
     try {
-        if (api != "opengl" && api != "vulkan") throw Usage("--api must be opengl or vulkan");
+        if (api != "opengl" && api != "vulkan" && api != "d3d12") throw Usage("--api must be opengl, vulkan or d3d12");
         const auto frames = args.Number("frames", 3);
         if (!frames || frames > 1000000) throw Usage("--frames must be between 1 and 1000000");
         const auto tools = InspectDesktop(context);
@@ -276,7 +314,18 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         fs::create_directory(received);
         process.stdoutFile = directory / "game.log";
         const auto timeout = context.timeout.count() ? context.timeout : 120s;
-        if (api == "opengl") {
+        if (api == "d3d12") {
+            D3D12SessionOptions options;
+            options.directory = directory;
+            options.libraryDirectory = tools.d3d12.capture;
+            options.sessionsRoot = context.SessionsDir();
+            options.process = process;
+            options.burstFrames = static_cast<uint32_t>(frames);
+            options.captureTimeout = timeout;
+            options.readyTimeout = timeout;
+            if (context.d3d12Launch) options.launch = context.d3d12Launch;
+            dx = std::make_unique<D3D12CaptureSession>(std::move(options));
+        } else if (api == "opengl") {
             gl = std::make_unique<OpenGlSession>(process, tools, directory);
         } else {
             LiveCaptureOptions options;
@@ -290,6 +339,10 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         }
 
         auto checkBackend = [&] {
+            if (dx) {
+                dx->Poll();
+                if (dx->State().phase == D3D12Phase::Failed) throw std::runtime_error(dx->State().detail);
+            }
             if (gl) gl->Poll();
             if (vk && vk->State().phase == LivePhase::Failed) throw std::runtime_error(vk->State().detail);
         };
@@ -299,9 +352,9 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         while (!cancelled() && !fs::exists(stop)) {
             checkBackend();
             const auto state = vk ? vk->State() : LiveCaptureState{};
-            ready = gl ? gl->Ready() : state.phase == LivePhase::Armed;
+            ready = dx ? dx->State().phase == D3D12Phase::Armed : gl ? gl->Ready() : state.phase == LivePhase::Armed;
             if (ready) break;
-            if ((gl && !gl->Running()) || state.phase == LivePhase::Ended)
+            if (dx ? dx->State().phase == D3D12Phase::Ended : (gl && !gl->Running()) || state.phase == LivePhase::Ended)
                 throw std::runtime_error("Application exited before the capture backend became ready. See game.log.");
             if (std::chrono::steady_clock::now() >= deadline)
                 throw std::runtime_error("Timed out waiting for frame presentation. See game.log and any layer.log.");
@@ -309,14 +362,81 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         }
         if (ready && running() && !cancelled() && !fs::exists(stop))
             emit("armed", {{"status", "ready"}, {"requests", inbox.u8string()}, {"stop_file", stop.u8string()},
-                           {"frames_per_capture", frames}, {"launcher_pid", gl ? gl->LauncherPid() : vk->State().launcherPid}});
+                           {"frames_per_capture", frames},
+                           {"launcher_pid", dx ? dx->State().pid : gl ? gl->LauncherPid() : vk->State().launcherPid}});
         size_t captureCount = 0;
         size_t receiptCount = 0;
+        uint64_t recordingsSeen = 0;
         bool recording = false;
         std::set<std::string> used;
         while (ready && !cancelled()) {
             checkBackend();
             auto state = vk ? vk->State() : LiveCaptureState{};
+            if (dx) {
+                // A D3D12 capture is published only after the capture library reports
+                // that recording finished; the session has already verified its frame range.
+                const auto& d3d12 = dx->State();
+                if (!requestId.empty() && !recording && d3d12.recordings > recordingsSeen) {
+                    recording = true;
+                    recordingsSeen = d3d12.recordings;
+                    emit("recording", {{"status", "recording"}, {"request_id", requestId}, {"frames", frames}});
+                }
+                if (!requestId.empty() && d3d12.captures.size() > captureCount) {
+                    const auto& capture = d3d12.captures.back();
+                    ++captureCount;
+                    emit("capture_complete", {{"status", "complete"}, {"request_id", requestId},
+                         {"capture_path", capture.path.u8string()},
+                         {"frame_range", {{"first", capture.firstFrame}, {"last", capture.lastFrame},
+                                          {"count", capture.lastFrame - capture.firstFrame + 1}}},
+                         {"sha256", capture.sha256}});
+                    requestId.clear();
+                } else if (!requestId.empty() && std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("Timed out waiting for the requested frames.");
+                }
+                if (!d3d12.running && d3d12.phase == D3D12Phase::Ended) {
+                    reason = "application_exited";
+                    if (!requestId.empty()) throw std::runtime_error("Application exited during capture.");
+                    break;
+                }
+                if (requestId.empty()) {
+                    if (fs::exists(stop)) break;
+                    if (d3d12.phase != D3D12Phase::Armed) { tick(); continue; }
+                    std::vector<fs::path> queued;
+                    for (const auto& entry : fs::directory_iterator(inbox))
+                        if (entry.path().extension() == ".json") queued.push_back(entry.path());
+                    if (!queued.empty()) {
+                        std::sort(queued.begin(), queued.end());
+                        const auto& file = queued.front();
+                        const auto id = file.stem().u8string();
+                        const auto claimed = received / ("request-" + std::to_string(++receiptCount) + ".json");
+                        fs::rename(file, claimed);
+                        try {
+                            if (!ValidRequestId(id)) throw Usage("Request IDs must use 1 to 64 lowercase ASCII letters, digits, hyphens or underscores.");
+                            if (!used.insert(id).second) throw CliError(kUsage, "duplicate_request_id", "Request ID was already used.");
+                            if (fs::symlink_status(claimed).type() != fs::file_type::regular || fs::file_size(claimed) > 4096)
+                                throw Usage("Request must be a regular JSON file up to 4096 bytes.");
+                            std::ifstream input(claimed);
+                            const auto body = Json::parse(input);
+                            if (!body.is_object() || !body.empty()) throw Usage("Request body must be an empty JSON object.");
+                            requestId = id;
+                        } catch (...) {
+                            const auto error = ErrorJson(std::current_exception()).second;
+                            failed(id, error.at("code"), error.at("message"));
+                        }
+                        if (!requestId.empty()) {
+                            ++sequence;
+                            recording = false;
+                            deadline = std::chrono::steady_clock::now() + timeout;
+                            if (!dx->Capture()) {
+                                failed(requestId, "capture_not_accepted", "The capture session cannot accept a request right now.");
+                                requestId.clear();
+                            }
+                        }
+                    }
+                }
+                tick();
+                continue;
+            }
             if (!requestId.empty()) {
                 const bool completed = vk && state.captures.size() > captureCount;
                 if (!recording && ((gl && gl->Recording(sequence)) || completed ||
@@ -385,6 +505,10 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
             tick();
         }
         if (cancelled()) throw CliError(kCancelled, "cancelled", "Desktop capture controller cancelled.");
+    } catch (const D3D12StageError& refusal) {
+        status = kFailed;
+        reason = "failed";
+        failed(requestId, refusal.code(), refusal.what());
     } catch (...) {
         auto error = ErrorJson(std::current_exception());
         status = error.first;
@@ -392,6 +516,13 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
         failed(requestId, error.second.at("code"), error.second.at("message"));
     }
     try {
+        if (dx) {
+            const auto restore = dx->End(closeApp);
+            if (!restore.restored) {
+                failed({}, "session_cleanup_failed", restore.reason);
+                if (status == kOk) status = kFailed;
+            }
+        }
         if (gl) gl->End(closeApp);
         if (vk) {
             vk->End(closeApp);
@@ -407,7 +538,6 @@ int DesktopSession(Context& context, const Args& args, const EventSink& sink) {
                            {"game_running", running()}, {"close_app", closeApp}});
     return status;
 }
-} // namespace
 
 Json DesktopCapabilities(const Context& context) { return InspectDesktop(context).capabilities; }
 
@@ -415,10 +545,10 @@ void RegisterDesktopCommands() {
     Register({"doctor", "desktop", "Check whether this host and its tools support desktop capture sessions", {}, {},
         [](Context& context, const Args&) { return DesktopCapabilities(context); }});
     Register({"capture", "desktop", "Launch a desktop capture session and stream JSON lines until stopped", {},
-        {{"api", "API", "opengl or vulkan", false, true},
+        {{"api", "API", "opengl, vulkan or d3d12", false, true},
          {"exe", "FILE", "Application executable or macOS .app bundle", false, true},
          {"cwd", "DIR", "Working directory (defaults to the executable directory)"},
-         {"arg", "ARG", "Pass one literal application argument", true},
+         {"arg", "ARG", "Pass one literal application argument (use --arg=VALUE when VALUE starts with --)", true},
          {"args", "TEXT", "Application arguments, split using command-line quoting"},
          {"out", "DIR", "New directory for the session, requests and captures"},
          {"frames", "N", "Frames per request", false, false, "3"},

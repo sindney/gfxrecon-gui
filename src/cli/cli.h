@@ -2,10 +2,13 @@
 // gfxrecon-cli command framework: table-driven parsing, JSON envelope and exit codes.
 #include "analysis/capture.h"
 #include "analysis/import.h"
+#include "capture/d3d12_session.h"
 #include "replay/replay.h"
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <map>
+#include <set>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -37,7 +40,9 @@ struct Option {
 struct Args {
     std::vector<std::string> positional;
     std::map<std::string, std::vector<std::string>> values; // flags store "true"
+    std::set<std::string> defaulted;
     bool Has(const std::string& name) const { return values.count(name) != 0; }
+    bool Specified(const std::string& name) const { return Has(name) && !defaulted.count(name); }
     std::string Get(const std::string& name, const std::string& fallback = {}) const {
         const auto found = values.find(name); return found == values.end() || found->second.empty() ? fallback : found->second.back();
     }
@@ -66,12 +71,19 @@ struct Context {
     std::chrono::seconds waitDevice{0};
     bool quiet = false;
     std::atomic_bool* cancel = nullptr;
+    // Test seam for `capture desktop --api d3d12`: launches the application in place
+    // of the real process so the controller loop can run without a device.
+    std::function<std::unique_ptr<D3D12Target>(const ProcessRequest&)> d3d12Launch;
     void Progress(const std::string& text) const;
     std::filesystem::path SessionsDir() const { return settingsDir / "sessions"; }
     std::filesystem::path CaptureCache() const { return SessionsDir() / "cache"; }
     std::filesystem::path ReplayCache() const { return settingsDir / "replay-cache"; }
     std::filesystem::path NewSession(const std::string& label) const;
 };
+
+// `capture desktop` controller: streams one JSON line per event through `sink` and
+// returns the exit code. Exposed so the controller loop can be exercised without a device.
+int DesktopSession(Context& context, const Args& args, const EventSink& sink);
 
 // Shared helpers for command groups.
 // Imports/indexes through the capture cache shared with the GUI (<settings>/sessions/cache).

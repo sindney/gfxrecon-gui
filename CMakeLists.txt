@@ -211,6 +211,7 @@ set(CORE_SOURCES
     src/analysis/export.cpp
     src/analysis/dump_dynamic.cpp
     src/analysis/resources.cpp
+    src/analysis/d3d12_resources.cpp
     src/analysis/geometry_summary.cpp
     src/analysis/performance_series.cpp
     src/analysis/relations_cache.cpp
@@ -225,6 +226,8 @@ set(CORE_SOURCES
     src/replay/perf_session.cpp
     src/replay/gpu_counters.cpp
     src/capture/capture.cpp
+    src/capture/d3d12_capture.cpp
+    src/capture/d3d12_session.cpp
     src/capture/live_capture.cpp
     src/capture/gles_capture.cpp
     src/capture/gles_device_screen.cpp
@@ -241,6 +244,7 @@ set(CORE_SOURCES
     src/core/artifacts.cpp
     src/core/settings.cpp
     src/core/gles_capability.cpp
+    src/core/d3d12_capability.cpp
     src/core/tools.cpp
     src/core/rdc_decoder.cpp
     src/core/image_io.cpp
@@ -460,7 +464,7 @@ if(MSVC)
     target_compile_options(gfxrecon_cli PRIVATE /utf-8 /Zc:__cplusplus /Zi)
     target_link_options(gfxrecon_cli PRIVATE /SUBSYSTEM:CONSOLE /DEBUG /OPT:REF /OPT:ICF)
 endif()
-add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_tests.cpp src/tests/cache_tests.cpp src/tests/pipeline_cache_tests.cpp src/tests/optimizer_tests.cpp src/tests/device_tests.cpp src/tests/mesh_tests.cpp src/tests/live_capture_tests.cpp src/tests/replay_performance_tests.cpp src/tests/dump_feasibility.cpp
+add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_tests.cpp src/tests/cache_tests.cpp src/tests/pipeline_cache_tests.cpp src/tests/optimizer_tests.cpp src/tests/device_tests.cpp src/tests/mesh_tests.cpp src/tests/live_capture_tests.cpp src/tests/d3d12_capture_tests.cpp src/tests/d3d12_session_tests.cpp src/tests/d3d12_desktop_cli_tests.cpp src/tests/replay_performance_tests.cpp src/tests/dump_feasibility.cpp
     src/tests/capture_save_tests.cpp src/shaders/syntax.cpp
     src/tests/export_tests.cpp src/tests/image_decode_tests.cpp src/tests/cli_tests.cpp src/tests/gles_cli_tests.cpp src/tests/gles_fake_device_tests.cpp src/tests/gles_live_diagnostics_tests.cpp src/tests/replay_cli_tests.cpp
     src/tests/gles_live_session_tests.cpp
@@ -469,6 +473,7 @@ add_executable(gfxrecon_core_tests src/tests/core_tests.cpp src/tests/analysis_t
     src/tests/image_display_tests.cpp src/tests/image_display_outline_tests.cpp
     src/tests/relation_storage_tests.cpp src/tests/relation_cache_tests.cpp src/tests/relation_query_tests.cpp src/tests/relation_cli_tests.cpp src/tests/relation_benchmark.cpp)
 target_include_directories(gfxrecon_core_tests PRIVATE src thirdparty/ImGuiColorTextEdit thirdparty/json/include)
+target_sources(gfxrecon_core_tests PRIVATE src/tests/d3d12_validation_tests.cpp src/tests/d3d12_resources_tests.cpp src/tests/d3d12_mesh_tests.cpp)
 target_link_libraries(gfxrecon_core_tests PRIVATE gfxrecon_cli_lib gfxrecon_core imgui Threads::Threads spirv-cross-glsl)
 target_link_libraries(gfxrecon_core_tests PRIVATE gfxrecon_sqlite)
 if(TARGET gfxrecon_rdc_writer)

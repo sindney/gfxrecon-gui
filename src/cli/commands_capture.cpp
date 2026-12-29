@@ -1,4 +1,5 @@
 #include "cli/cli.h"
+#include "capture/d3d12_capture.h"
 #include "capture/live_capture.h"
 #include "core/artifacts.h"
 #include "platform/adb.h"
@@ -127,6 +128,14 @@ Json End(Context& context, const Args& args) {
 }
 Json Restore(Context& context, const Args& args) {
     auto path = std::filesystem::absolute(std::filesystem::u8path(args.Get("session")));
+    const auto desktop = std::filesystem::is_directory(path) ? path / kD3D12StageJournalName : path;
+    if (desktop.filename() == kD3D12StageJournalName && std::filesystem::is_regular_file(desktop)) {
+        D3D12RestoreResult result;
+        try { result = RestoreD3D12Journal(desktop); }
+        catch (const D3D12StageError& error) { throw CliError(kFailed, error.code(), error.what()); }
+        if (!result.restored) throw CliError(kFailed, "session_cleanup_failed", result.reason, {{"journal", desktop.u8string()}});
+        return {{"journal", desktop.u8string()}, {"api", "d3d12"}, {"restored", true}, {"removed", result.removed}};
+    }
     if (std::filesystem::is_directory(path)) path /= "device-journal.json";
     if (!std::filesystem::is_regular_file(path)) throw CliError(kFailed, "session_not_found", "No device-journal.json at " + path.u8string(), {{"session", args.Get("session")}});
     Json journal; { std::ifstream in(path); journal = Json::parse(in); }
@@ -253,7 +262,7 @@ void RegisterCaptureCommands() {
     Register({"capture","stop","Android: finish and retrieve manual recording, keeping the game and capture session running",{}, {session},StopManual});
     Register({"capture", "end", "Android: restore every journaled setting and mark the session ended (exit 3 on restore conflicts)", {},
         {session, {"close-game", "", "Force-stop the game before restoring"}}, End});
-    Register({"capture", "restore", "Android: restore settings from a session directory or device-journal.json (also for sessions interrupted before 'end', and GUI sessions)", {},
+    Register({"capture", "restore", "Restore an interrupted Android or desktop D3D12 capture from its session directory or journal", {},
         {session}, Restore});
     Register({"capture", "android", "Android: scheduled frame-range capture (launch, record, retrieve, restore settings, verify)", {},
         {{"package", "PKG", "Debuggable Android package", false, true}, {"frames", "RANGE", "Frame range such as 100-102 or 1-3,10", false, true}, {"args", "TEXT", "Launch arguments"}, out}, AndroidScheduled});

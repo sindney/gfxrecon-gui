@@ -9,6 +9,7 @@ inline std::string ImageBindingKey(const Json& metadata) {
     const auto api=metadata.value("api",std::string{});
     if(api=="gles"||api=="opengl")for(const auto* name:{"textureTarget","cubeFace"})key.push_back(metadata.value(name,Json{}));
     if(api=="opengl")key.push_back(metadata.value("uniform",Json{}));
+    if(api=="d3d12")for(const auto* name:{"root_parameter","descriptor_range","descriptor_index"})key.push_back(metadata.value(name,Json{}));
     return key.dump();
 }
 inline void EnrichImageMetadata(const Capture& capture,Json& metadata) {

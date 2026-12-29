@@ -1,5 +1,6 @@
 #include "replay/android_replay_failure.h"
 #include "replay/replay.h"
+#include "analysis/d3d12_resources.h"
 #include "replay/gpu_measurement.h"
 #include "replay/measurement_telemetry.h"
 #include "platform/android_display.h"
@@ -178,6 +179,104 @@ Json DumpOptions(const ReplayRequest& r, const std::string& output) {
         {"DumpAllDescriptors", !r.outputsOnly || r.descriptorImages || r.drawInspection}, {"DumpVertexIndexBuffer", !r.outputsOnly || r.drawInspection},
         {"DumpDepth", true}, {"DumpBeforeCommand", false}, {"DumpAllImageSubresources", r.allImageSubresources}};
 }
+ReplayResult RunD3D12(const ReplayRequest& r, const ReplayTarget& target,
+                      const std::map<std::string, std::string>& tools, const std::atomic_bool* cancel) {
+#ifndef _WIN32
+    throw std::runtime_error("unsupported_capability: D3D12 replay requires Windows");
+#endif
+    if (target.android || !r.overrides.empty() || r.visualization != "original" || r.indirectSubdraw >= 0 ||
+        r.measurement.enabled || r.measurement.gpu || r.screenOff || r.swapchainMode != "virtual" || r.memoryTranslation != "default")
+        throw std::runtime_error("unsupported_capability: These replay options are unavailable for D3D12 captures");
+    if (r.output.empty()) throw std::runtime_error("A D3D12 replay output directory is required");
+    if (!r.frame || !std::filesystem::is_regular_file(r.capture)) throw std::runtime_error("D3D12 replay requires a capture and a positive frame number");
+    if (r.prefix != "baseline" && r.prefix != "modified") throw std::runtime_error("Invalid replay output prefix");
+    const auto configured = tools.find("d3d12_tools");
+    if (configured == tools.end() || configured->second.empty()) throw std::runtime_error("missing_tool: Configure d3d12_tools for local replay");
+    const auto path = std::filesystem::absolute(std::filesystem::u8path(configured->second));
+    const auto executable = path / "gfxrecon-replay.exe";
+    if (!std::filesystem::is_regular_file(executable)) throw std::runtime_error("missing_tool: D3D12 replay executable is missing: " + executable.u8string());
+    const auto runtime = path / "D3D12" / "D3D12Core.dll";
+    if (!std::filesystem::is_regular_file(runtime)) throw std::runtime_error("missing_tool: Agility SDK runtime is missing: " + runtime.u8string());
+    const auto captureHash = CachedSha256File(r.capture, cancel);
+    if (!r.expectedCaptureHash.empty() && r.expectedCaptureHash != captureHash) throw std::runtime_error("Capture changed after import; reopen it before replaying");
+    const auto backendHash = CachedSha256File(executable, cancel);
+    if (std::filesystem::exists(r.output) && !std::filesystem::is_empty(r.output)) throw std::runtime_error("Replay output must be a new, empty session directory");
+    std::filesystem::create_directories(r.output);
+    const auto directory = std::filesystem::absolute(r.output);
+    const auto capturePath = std::filesystem::absolute(r.capture);
+    const auto frame = std::to_string(r.frame);
+    std::vector<std::string> args{"--no-debug-popup", "--sync", "--quit-after-frame", frame,
+        "--screenshots", frame, "--screenshot-format", "bmp", "--screenshot-dir", directory.u8string(), "--screenshot-prefix", r.prefix};
+    const bool draw=!r.dump.is_null();
+    if(draw){
+        if(r.dump.value("api","")!="d3d12")throw std::runtime_error("Expected a D3D12 readback selector");
+        auto index=[&](const char* key){
+            const auto& n=r.dump.at(key);
+            if(!n.is_number_integer()||n.get<uint64_t>()>uint64_t(INT32_MAX))throw std::runtime_error("D3D12 readback selector out of range");
+            return std::to_string(n.get<uint32_t>());
+        };
+        args.resize(4);
+        args.insert(args.end(),{"--dump-resources",index("submit")+","+index("command")+","+index("draw_call"),"--dump-resources-dir",directory.u8string()});
+    }
+    if(r.validation)args.insert(args.end(),{"--validate","--log-file",(directory/"validation-full.log").u8string()});
+    args.push_back(capturePath.u8string());
+    Json manifest{{"api", "d3d12"}, {"capture_sha256", captureHash}, {"backend_sha256", backendHash}, {"target", target.Label()},
+                  {"frame", r.frame}, {"draw", r.dump}, {"executable", executable.u8string()}, {"arguments", args},
+                  {"agility_runtime_present", true}, {"validation_requested", r.validation}, {"artifact_cache_hit", false}};
+    const auto started = std::chrono::steady_clock::now();
+    try {
+        ProcessRequest process{executable.u8string(), args};
+        process.timeout = r.timeout;
+        const auto run = RunProcess(process, cancel);
+        Write(directory / "replay.log", run.output);
+        ReplayResult result;
+        if (run.cancelled) throw std::runtime_error("D3D12 replay cancelled.");
+        if(r.validation && !run.timedOut){
+            std::ifstream in(directory/"validation-full.log",std::ios::binary);
+            std::string log;
+            if(in){ log.resize(8*1024*1024);in.read(log.data(),log.size());log.resize(size_t(in.gcount())); }
+            result.validationReport=ParseD3D12ValidationLog(in || !log.empty()?log:run.output,
+                !log.empty()?in.peek()!=std::char_traits<char>::eof():run.outputTruncated);
+            if(!run.Success()&&result.validationReport.value("enabled",false))result.validationReport["status"]="failed";
+            AtomicJson(directory/"validation.json",result.validationReport);
+            if(run.Success()&&!result.validationReport.value("enabled",false))
+                throw std::runtime_error("D3D12 validation was not enabled or the info queue was unavailable. See validation.json.");
+        }
+        if (run.timedOut) throw std::runtime_error("D3D12 replay timed out. See replay.log.\n" + run.output);
+        if (!run.Success()) throw std::runtime_error("D3D12 replay exited " + std::to_string(run.exitCode) + ":\n" + run.output);
+        result.log = run.output;
+        result.target = target.Label();
+        if(draw){
+            result.resources=ReadD3D12Resources(directory/std::filesystem::u8path(capturePath.stem().u8string()+"_dr.json"),r.dump,cancel);
+            result.image=PrimaryOutputImage(result.resources);
+            if(result.resources.empty())throw std::runtime_error("D3D12 replay returned no readable resources for the selected execution");
+        }else{
+            result.image=directory/(r.prefix+"_frame_"+frame+".bmp");
+            if(!std::filesystem::is_regular_file(result.image)||!std::filesystem::file_size(result.image))
+                throw std::runtime_error("D3D12 replay produced no screenshot for frame "+frame+". See replay.log.");
+            (void)ConvertToPng(result.image,directory/(r.prefix+"_frame_"+frame+".png"));
+        }
+        if(!result.validationReport.is_null())manifest["validation"]=result.validationReport;
+        if (CachedSha256File(r.capture, cancel) != captureHash || CachedSha256File(executable, cancel) != backendHash)
+            throw std::runtime_error("D3D12 capture or replay backend changed during execution");
+        result.timings = {{"artifact_cache_hit", false}, {"optimized_replay", false},
+                          {"elapsed_seconds", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()}};
+        manifest["artifacts"] = Json::array();
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) if (entry.is_regular_file())
+            manifest["artifacts"].push_back({{"file", entry.path().filename().u8string()}, {"bytes", entry.file_size()},
+                                              {"sha256", CachedSha256File(entry.path(), cancel)}});
+        manifest["image"] = result.image.filename().u8string();
+        manifest["complete"] = true;
+        AtomicJson(directory / "manifest.json", manifest);
+        return result;
+    } catch (const std::exception& error) {
+        manifest["complete"] = false;
+        manifest["error"] = error.what();
+        AtomicJson(directory / "failure.json", manifest);
+        throw;
+    }
+}
+
 ReplayResult RunLocal(const ReplayRequest& r, const std::map<std::string, std::string>& tools, const std::string& identity,
                        const std::atomic_bool* cancel) {
     std::vector<std::string> args{"--screenshots", std::to_string(r.frame), "--screenshot-format", "bmp",
@@ -571,6 +670,7 @@ ReplayTarget ResolveReplayTarget(ReplayMode mode, bool androidCapture, const std
 }
 ReplayResult ReplayCapture(const ReplayRequest& request, const ReplayTarget& target,
                             const std::map<std::string, std::string>& tools, const std::atomic_bool* cancel) {
+    if (request.d3d12) return RunD3D12(request, target, tools, cancel);
     auto replay=request;
     if(replay.validation){replay.optimize=false;replay.reuseArtifacts=false;}
     if(replay.measurement.enabled){
@@ -860,6 +960,28 @@ ReplayResult ReplayCapture(const ReplayRequest& request, const ReplayTarget& tar
         AtomicJson(r.output / "failure.json", manifest);
         throw;
     }
+}
+Json ParseD3D12ValidationLog(const std::string& log, bool truncated){
+    const bool enabled=log.find("D3D12 validation: info queue ready")!=std::string::npos &&
+        log.find("Failed to enable D3D12 debug layer")==std::string::npos && log.find("Failed to retrieve IDXGIInfoQueue")==std::string::npos;
+    truncated=truncated || log.find("D3D12 validation: info queue dropped messages")!=std::string::npos;
+    Json report{{"api","d3d12"},{"enabled",enabled},{"status",!enabled?"unavailable":truncated?"incomplete":"complete"},
+        {"truncated",truncated},{"errors",0},{"warnings",0},{"messages",Json::array()},
+        {"scope","Validation covers all work actually replayed, including state load, not only the selected frame or draw."}};
+    if(!enabled){ report["reason"]="Direct3D debug layer or DXGI info queue was unavailable"; return report; }
+    static const std::regex message(R"(D3D12 (ERROR|WARNING|CORRUPTION): \[ID ([0-9]+)\] (.*))");
+    std::istringstream input(log);std::string line;int errors=0,warnings=0;
+    while(std::getline(input,line)){
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        std::smatch match;
+        if(!std::regex_search(line,match,message))continue;
+        auto severity=match[1].str();
+        if(severity=="WARNING")++warnings;else ++errors;
+        for(auto& c:severity)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        report["messages"].push_back({{"id",std::stoull(match[2].str())},{"severity",severity},{"message",match[3].str()}});
+    }
+    report["errors"]=errors;report["warnings"]=warnings;
+    return report;
 }
 Json ParseValidationLog(const std::string& log){
     Json report{{"enabled",false},{"status","complete"},{"errors",0},{"warnings",0},{"messages",Json::array()},{"truncated",log.find("log preview truncated")!=std::string::npos}};

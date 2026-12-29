@@ -24,6 +24,42 @@ void Workspace::DrawPipeline() {
     if(focusPipeline_){ImGui::SetNextWindowFocus();focusPipeline_=false;}
     if(!ImGui::Begin("Pipeline")){ImGui::End();return;}
     if(!capture_){ImGui::TextDisabled("Select an event to inspect its pipeline.");ImGui::End();return;}
+    if (capture_->IsD3D12()) {
+        const auto* execution = selectedExecution_ >= 0 ? &capture_->executions.at(selectedExecution_) : nullptr;
+        const auto* state = execution && execution->d3d12State ? execution->d3d12State.get() : nullptr;
+        const auto pipeline = inspectedPipeline_ ? inspectedPipeline_ : state ? state->value("pipeline", uint64_t{0}) : 0;
+        if (ImGui::BeginCombo("##pipeline", ("Pipeline state " + std::to_string(pipeline)).c_str())) {
+            for (const auto& entry : capture_->pipelineInfo)
+                if (ImGui::Selectable(std::to_string(entry.first).c_str(), entry.first == pipeline)) JumpToPipeline(entry.first);
+            if (ImGui::Selectable("Selected execution", !inspectedPipeline_)) inspectedPipeline_ = 0;
+            ImGui::EndCombo();
+        }
+        const auto stages = capture_->pipelines.find(pipeline);
+        if (stages != capture_->pipelines.end()) for (const auto& stage : stages->second) {
+            ImGui::PushID(stage.stage.c_str());
+            if (ImGui::Button(("View " + stage.stage + " bytecode").c_str())) LoadShader(stage);
+            ImGui::PopID();
+        }
+        const auto info = capture_->pipelineInfo.find(pipeline);
+        if (info != capture_->pipelineInfo.end() && info->second.is_object() && ImGui::CollapsingHeader("Pipeline state", ImGuiTreeNodeFlags_DefaultOpen))
+            Records("D3D12 pipeline", info->second);
+        if (state && ImGui::CollapsingHeader("Selected execution bindings", ImGuiTreeNodeFlags_DefaultOpen)) Records("D3D12 bindings", *state);
+        if (execution && dumpExecution_==selectedExecution_ && ImGui::CollapsingHeader("D3D12 resources", ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (size_t n=0;n<resources_.size();++n) {
+                const auto& resource=resources_[n];const auto& m=resource.metadata;
+                std::string label=resource.role+" "+std::to_string(m.value("resource_id",uint64_t{0}));
+                if(m.contains("root_parameter"))label+=" | "+m.value("stage","")+" root "+m.at("root_parameter").dump();
+                if(m.contains("descriptor_range"))label+=" range "+m.at("descriptor_range").dump();
+                if(m.contains("descriptor_index"))label+=" ["+m.at("descriptor_index").dump()+"]";
+                ImGui::PushID(static_cast<int>(n));
+                if(ImGui::Selectable(label.c_str()))OpenResource(resource);
+                ImGui::PopID();
+            }
+        }
+        if (!state) ImGui::TextDisabled("Select an executed D3D12 draw or dispatch to inspect its bindings.");
+        ImGui::End();
+        return;
+    }
     const bool gles=capture_->IsGlTrace();
     if(gles&&(selectedExecution_<0||dumpExecution_!=selectedExecution_||glesState_.empty())){
         const char* message = "Select a draw to inspect its replayed pipeline.";

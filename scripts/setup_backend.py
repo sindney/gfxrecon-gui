@@ -3,18 +3,61 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The D3D12 tool set is staged into two directories so one key names one directory:
+# the four executables (plus the Agility SDK runtime beside the replay binary) and
+# the three capture libraries that a session places beside the target executable.
+# They must stay separate: gfxrecon-replay.exe imports d3d12.dll and dxgi.dll, so
+# capture proxies sharing its directory would be loaded instead of the real runtime.
+D3D12_EXECUTABLES = ['info', 'convert', 'extract', 'replay']
+D3D12_CAPTURE_LIBRARIES = ['d3d12', 'dxgi', 'd3d12_capture']
 
 
 def run(args, **kwargs):
     subprocess.run([str(arg) for arg in args], check=True, **kwargs)
 
 
+def stage_d3d12(build, config):
+    """Copy the built D3D12 tools and capture libraries into their own directories and verify them."""
+    tools = build / 'd3d12-tools'
+    capture = build / 'd3d12-capture'
+    tools.mkdir(parents=True, exist_ok=True)
+    capture.mkdir(parents=True, exist_ok=True)
+    for name in D3D12_EXECUTABLES:
+        executable = build / 'tools' / name / config / ('gfxrecon-' + name + '.exe')
+        shutil.copy2(executable, tools / executable.name)
+    # AgilitySDK.cmake and InstallDXC.cmake stage these beside the replay binary.
+    shutil.copytree(build / 'tools' / 'replay' / config / 'D3D12', tools / 'D3D12', dirs_exist_ok=True)
+    # DXC is optional; a rebuild without it must not leave the previous copy behind.
+    dxc = build / 'tools' / 'replay' / config / 'dxcompiler.dll'
+    if dxc.is_file():
+        shutil.copy2(dxc, tools / 'dxcompiler.dll')
+    elif (tools / 'dxcompiler.dll').is_file():
+        (tools / 'dxcompiler.dll').unlink()
+    for name in D3D12_CAPTURE_LIBRARIES:
+        library = build / 'layer' / name / config / (name + '.dll')
+        shutil.copy2(library, capture / library.name)
+
+    expected = [tools / ('gfxrecon-' + name + '.exe') for name in D3D12_EXECUTABLES]
+    expected += [capture / (name + '.dll') for name in D3D12_CAPTURE_LIBRARIES]
+    expected.append(tools / 'D3D12' / 'D3D12Core.dll')
+    missing = [str(path) for path in expected if not path.is_file()]
+    if missing:
+        raise SystemExit('D3D12 backend build did not produce: ' + ', '.join(missing))
+    version = subprocess.run([str(tools / 'gfxrecon-replay.exe'), '--version'], check=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    if 'D3D12' not in version:
+        raise SystemExit('The D3D12 replay binary does not list D3D12 among its compiled features:\n' + version)
+    return tools, capture
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['host', 'android'])
+    parser.add_argument('target', choices=['host', 'host-d3d12', 'android'])
     parser.add_argument('--config', default='Release', choices=['Release', 'Debug'])
     parser.add_argument('--sdk-root', type=Path)
     parser.add_argument('--java-home', type=Path)
@@ -55,6 +98,28 @@ def main():
         config['layer'] = str(build / 'layer' / args.config if os.name == 'nt' else build / 'layer')
         from write_replay_capability import write_capability
         write_capability(config['replay'])
+    elif args.target == 'host-d3d12':
+        if os.name != 'nt':
+            parser.error('host-d3d12 requires Windows x64 with the MSVC toolchain and Windows SDK 10.0.26100.0')
+        build = ROOT / 'build-tools-d3d12'
+        # The capture-control bridge is shared with the Vulkan layer, so the three capture
+        # libraries and the four tools come from one build. The Vulkan replay patches are
+        # not applied: this tool set is used only for D3D12 captures.
+        run(['cmake', '-S', source, '-B', build, '-A', 'x64', '-DCMAKE_CXX_FLAGS=/utf-8',
+             '-DCMAKE_SYSTEM_VERSION=10.0.26100.0', '-DD3D12_SUPPORT=ON', '-DGFXRECON_AGS_SUPPORT=OFF',
+             '-DGFXRECON_ENABLE_OPENXR=OFF', '-DGFXRECON_TOCPP_SUPPORT=OFF',
+             '-DGFXRECON_INCLUDE_TEST_APPS=OFF', '-DBUILD_WERROR=OFF',
+             '-DCMAKE_PROJECT_GFXReconstruct_INCLUDE=' + str(ROOT / 'cmake' / 'backend_gui_d3d12.cmake')])
+        run(['cmake', '--build', build, '--config', args.config, '--parallel', args.parallel,
+             '--target', 'gfxrecon-info', 'gfxrecon-convert', 'gfxrecon-extract', 'gfxrecon-replay',
+             'd3d12', 'dxgi', 'd3d12_capture'])
+        tools, capture = stage_d3d12(build, args.config)
+        config['d3d12_tools'] = str(tools)
+        config['d3d12_capture'] = str(capture)
+        # Written only after a verified build, so a failed run leaves the previous keys intact.
+        local_path.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+        print('Configured D3D12 tool paths:', config['d3d12_tools'], config['d3d12_capture'])
+        return
     else:
         if not args.sdk_root or not args.java_home:
             parser.error('android requires --sdk-root and --java-home (JDK 17 or compatible)')

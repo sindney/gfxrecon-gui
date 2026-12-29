@@ -121,7 +121,6 @@ void Workspace::DrawCapture(){
     PollCaptureSetup();
     const float fieldX=ImGui::GetCursorPosX()+ImGui::CalcTextSize(captureMode_==1?"Executable":"Arguments").x+ImGui::GetStyle().ItemSpacing.x;
     ImGui::TextUnformatted("Device");ImGui::SameLine(fieldX);DrawCaptureDevice();
-    const bool desktopGl = DesktopOpenGlCapture();
     ImGui::BeginDisabled(Busy()||CaptureTargetLocked());
     if(captureMode_==0){
         ImGui::TextUnformatted("API");ImGui::SameLine(fieldX);
@@ -144,10 +143,9 @@ void Workspace::DrawCapture(){
     }else{
         ImGui::TextUnformatted("API");ImGui::SameLine(fieldX);
 #ifdef _WIN32
-        int api = desktopGl ? 1 : 0;
-        ImGui::SetNextItemWidth(ImGui::GetFontSize()*15);
-        if(ImGui::Combo("##desktop-capture-api",&api,"Vulkan (GFXReconstruct)\0OpenGL (apitrace)\0")){
-            captureDesktopGl_=api==1;captureSetupReady_=false;captureError_.clear();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize()*19);
+        if(ImGui::Combo("##desktop-capture-api", &captureDesktopApi_, "Vulkan (GFXReconstruct)\0OpenGL (apitrace)\0Direct3D 12 (GFXReconstruct)\0")){
+            captureSetupReady_=false;captureError_.clear();
         }
 #else
         ImGui::TextUnformatted("OpenGL (apitrace)");
@@ -164,6 +162,7 @@ void Workspace::DrawCapture(){
             if(path)captureExecutable_=*path;
         }
     }
+    const bool desktopGl = DesktopOpenGlCapture();
     ImGui::TextUnformatted("Timing");ImGui::SameLine(fieldX);
     ImGui::SetNextItemWidth(ImGui::GetFontSize()*10);
     if(desktopGl) ImGui::TextUnformatted("From launch until app exits");
@@ -330,15 +329,25 @@ void Workspace::DrawLiveCapture(){
     Tip(desktopGl ? "Launch through apitrace. Close the app to finish the recording." :
         recordsGlesHistory ? "Check setup and launch the app. Startup history starts recording immediately. Use Capture after reaching the scene."
                           : "Check setup and launch with tracking armed. Recording starts at Capture or at launch in Scheduled mode.");
-    if(desktopGl){
+    if(desktopGl || (DesktopD3D12Capture() && captureStyle_ == 2)){
         if(captureInProgress_){ImGui::SameLine();if(ImGui::Button("Cancel capture"))CancelJob();}
     }else{
     ImGui::SameLine();ImGui::BeginDisabled(Busy()||pending||!state||state->phase!=LivePhase::Armed||
         (glesSession_&&(glesHistoryConsumed_||inspectionWorker_.Pending(GlesLiveLane::User))));
-    if(ImGui::Button("Capture")){if(glesSession_)TriggerGlesCaptureGui();else if(liveCapture_)liveCapture_->Capture();}
+    if(ImGui::Button("Capture")){
+        if(glesSession_) TriggerGlesCaptureGui();
+        else if(d3d12Capture_) d3d12Action_ = D3D12Action::Capture;
+        else if(liveCapture_) liveCapture_->Capture();
+    }
     ImGui::EndDisabled();Tip("Record the chosen frame count, or start manual recording. Available once the app is armed; it becomes available again after retrieval.");
+    if (d3d12Capture_ && captureStyle_ == 1 && state && state->phase == LivePhase::Recording) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(pending);
+        if (ImGui::Button("Stop recording")) StopCaptureRecording();
+        ImGui::EndDisabled();
+    }
     if(glesSession_&&glesHistoryConsumed_)ImGui::TextWrapped("Replayable capture saved. End this session and launch again for the next capture.");
-    ImGui::SameLine();ImGui::BeginDisabled((state&&state->endingSession)||(!active&&(!state||!state->gameRunning)));
+    ImGui::SameLine();ImGui::BeginDisabled((d3d12Capture_&&Busy())||(state&&state->endingSession)||(!active&&(!state||!state->gameRunning)));
     if(ImGui::Button("End session"))ImGui::OpenPopup("End session");
     ImGui::EndDisabled();Tip("Finish any recording, end capture monitoring and restore settings. Choose whether to close the app or leave it running.");
     }
@@ -376,7 +385,13 @@ void Workspace::DrawLiveCapture(){
         ImGui::SetNextWindowSize(ImVec2(std::min(ImGui::GetFontSize()*28,ImGui::GetMainViewport()->WorkSize.x*.9f),0),ImGuiCond_Appearing);
         bool open=true;
         if(ImGui::BeginPopupModal("End session",&open,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoDocking)){
-            if (glesSession_) {
+            if (d3d12Capture_) {
+                ImGui::TextWrapped("Close the app to release its capture libraries and restore its directory.");
+                ImGui::BeginDisabled(Busy());
+                if (ImGui::Button("End session and close app")) { EndCaptureSession(true); ImGui::CloseCurrentPopup(); }
+                ImGui::EndDisabled(); ImGui::SameLine();
+                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            } else if (glesSession_) {
                 ImGui::TextWrapped("Ending a GLES session closes the app to release the injected agent and its files.");
                 ImGui::BeginDisabled(Busy());
                 if (ImGui::Button("End session and close app")) { EndGlesCaptureGui(true); ImGui::CloseCurrentPopup(); }

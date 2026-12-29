@@ -41,6 +41,7 @@ struct ReplayMeasurement {
 };
 struct ReplayRequest {
     std::filesystem::path capture, output;
+    bool d3d12 = false;
     std::filesystem::path cacheDirectory;
     uint32_t frame = 1;
     std::string prefix = "baseline";
@@ -92,5 +93,6 @@ ReplayResult ReplayCapture(const ReplayRequest& request, const ReplayTarget& tar
                             const std::map<std::string, std::string>& tools,
                             const std::atomic_bool* cancel = nullptr);
 Json ParseValidationLog(const std::string& log);
+Json ParseD3D12ValidationLog(const std::string& log, bool truncated = false);
 std::string DescribeAndroidReplayExit(const std::string& info);
 } // namespace gfx

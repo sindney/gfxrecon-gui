@@ -353,6 +353,11 @@ void Workspace::DrawPerformance() {
     ImGui::SetNextWindowSize(ImVec2(std::min(viewport->WorkSize.x * 0.94f, ImGui::GetFontSize() * 66), viewport->WorkSize.y * 0.90f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSizeConstraints(ImVec2(680, 360), ImVec2(viewport->WorkSize.x * 0.97f, viewport->WorkSize.y * 0.94f));
     if (!ImGui::Begin("Perf", &perfPanelOpen_)) { ImGui::End(); return; }
+    if (capture_ && capture_->IsD3D12()) {
+        ImGui::TextWrapped("Performance measurement and GPU counters are unavailable for D3D12 captures.");
+        ImGui::End();
+        return;
+    }
     if (!capture_ && !perfResult_.is_object()) ImGui::TextDisabled("Open a capture or a saved report.");
     bool settingsChanged = false, capabilitiesChanged = false;
     if (perfSettingsRequest_) { ImGui::SetNextItemOpen(perfSettingsRequest_ > 0, ImGuiCond_Always); perfSettingsRequest_ = 0; }
