@@ -65,8 +65,8 @@ inline void Records(const char* id, const Json& value) {
         ImGui::EndTable();
     }
 }
-inline bool StageFlow(int& pipelineView_,const std::array<bool,9>& activeStages){
-    const char* labels[]={"VTX","VS","TCS","TES","GS","Rasterizer","FS","FB","CS"};
+inline bool StageFlow(int& pipelineView_,const std::array<bool,9>& activeStages,bool d3d12){
+    const char* labels[]={"VTX","VS",d3d12?"HS":"TCS",d3d12?"DS":"TES","GS","Rasterizer",d3d12?"PS":"FS","FB","CS"};
     ImGui::BeginChild("stage-flow",ImVec2(0,ImGui::GetFrameHeight()+20),ImGuiChildFlags_None,ImGuiWindowFlags_HorizontalScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
     const float width=std::max(58.0f,(ImGui::GetContentRegionAvail().x-8*(ImGui::GetFontSize()+14))/9);
     bool changedStage=false;

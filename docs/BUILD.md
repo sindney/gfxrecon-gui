@@ -163,7 +163,10 @@ and `fragment` fields. Use an app that exits after a fixed number of frames, a
 zero-based draw execution greater than zero, and replacement fragment GLSL that
 changes the center pixel. Configure `apitrace` in the test settings and run
 `gfxrecon_gui_tests.exe --test` with `GFXRECON_GUI_TEST_FILTER` set to
-`Windows OpenGL capture replay and shader edit`.
+`Windows OpenGL capture replay and shader edit`. To exercise Pipeline without
+recording again, set `GFXRECON_GUI_OPENGL_TRACE` to an existing `.trace`,
+`GFXRECON_GUI_OPENGL_CALL` to a draw call with a fragment shader, and use the
+`Windows OpenGL shared pipeline` filter instead.
 
 ## Android device capture and replay
 

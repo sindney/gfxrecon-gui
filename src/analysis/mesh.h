@@ -10,6 +10,7 @@ struct MeshAttribute {
     bool integer = false, signedInteger = false;
     std::vector<MeshPosition> values;
     std::vector<std::array<uint32_t, 4>> integers;
+    std::string semantic; // Optional display name for an API input without a shader location.
 };
 struct MeshUniform { std::string block; std::vector<uint8_t> bytes; };
 struct MeshData {

@@ -83,6 +83,10 @@ The application SHALL translate a D3D12 resource dump into the shared resource m
 - **WHEN** a root parameter binds a constant buffer or a shader resource buffer
 - **THEN** the Pipeline stage view lists it with its root parameter index, range and byte range, and the buffer inspector shows its bytes
 
+#### Scenario: Inspect D3D12 pipeline stages
+- **WHEN** a D3D12 capture is open in the Pipeline panel
+- **THEN** it uses the shared stage navigation and resource tables with D3D12 stage labels and native state, links recorded shader bytecode, buffers and attachments to their inspectors, and does not imply per-shader visibility for bindings that are only known at graphics or compute scope
+
 #### Scenario: Nothing readable was returned
 - **WHEN** the backend returns a dump with no readable resources for the selected draw
 - **THEN** the panels state that no readable resources were returned and keep the last valid view out of the current selection
@@ -94,6 +98,10 @@ The application SHALL show input-space geometry for supported direct graphics dr
 #### Scenario: Inspect indexed input geometry
 - **WHEN** a selected D3D12 indexed draw is read back with its vertex and index buffers
 - **THEN** the Mesh panel shows the input geometry with a vertex table and reports the submitted triangle count from the draw arguments
+
+#### Scenario: Explicitly preview another vertex input
+- **WHEN** no readable `POSITION0` is available and the user chooses a decoded input by its recorded semantic in Mesh
+- **THEN** the shared input preview uses that attribute's recorded values as coordinates, without automatically substituting an attribute or presenting it as post-vertex geometry
 
 #### Scenario: Indirect draw
 - **WHEN** the selected draw is an `ExecuteIndirect` call

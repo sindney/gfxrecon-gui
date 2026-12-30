@@ -4,6 +4,9 @@
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
 #include <imgui.h>
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+#include <imgui_internal.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -79,7 +82,7 @@ struct MeshViewer::Impl {
     Gl gl; std::shared_ptr<MeshData> data,all; std::vector<MeshPosition> screen;
     int record=-1;
     GLuint program=0,vao=0,vbo=0,fbo=0,color=0,depth=0; int width=0,height=0,space=0,mode=0,attribute=0;
-    int uploadedSpace=-1,uploadedAttribute=-1; GLsizei count=0; bool dirty=true; float yaw=.5f,pitch=.25f,distance=3,panX=0,panY=0,screenZoom=1,screenPanX=0,screenPanY=0;
+    int uploadedSpace=-1,uploadedAttribute=-1; GLsizei count=0; bool dirty=true, positionChosen=false; float yaw=.5f,pitch=.25f,distance=3,panX=0,panY=0,screenZoom=1,screenPanX=0,screenPanY=0;
     std::string diagnostic;
     std::array<uint8_t,4> centerPixel{};
     Impl(){
@@ -198,7 +201,7 @@ void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProbl
         }
         if(selected!=m.record){
             const auto location=m.data&&!m.data->attributes.empty()?m.data->attributes[m.attribute].location:0u;
-            m.record=selected;m.data=selected<0?m.all:m.all->records[selected];m.screen.clear();m.attribute=0;m.uploadedSpace=m.uploadedAttribute=-1;m.dirty=true;
+            m.record=selected;m.data=selected<0?m.all:m.all->records[selected];m.screen.clear();m.attribute=0;m.positionChosen=false;m.uploadedSpace=m.uploadedAttribute=-1;m.dirty=true;
             if(m.data){for(size_t i=0;i<m.data->attributes.size();++i)if(m.data->attributes[i].location==location){m.attribute=static_cast<int>(i);break;}m.Evaluate();}
         }
         if(!m.data){if(reportProblem)reportProblem(m.all->recordDiagnostics[m.record]);return;}
@@ -212,15 +215,43 @@ void MeshViewer::Draw(const std::function<void(const std::string&)>& reportProbl
     ImGui::SetNextItemWidth(std::max(75.0f,std::min(100.0f,ImGui::GetContentRegionAvail().x)));m.dirty|=ImGui::Combo("##mesh-mode",&m.mode,"Solid\0Wireframe\0Points\0");
     if(available>350)ImGui::SameLine();
     if(ImGui::Button("Fit")){m.yaw=.5f;m.pitch=.25f;m.distance=3;m.panX=m.panY=m.screenPanX=m.screenPanY=0;m.screenZoom=1;m.dirty=true;}
-    if(!m.space&&!m.data->attributes.empty()){std::string label="Location "+std::to_string(m.data->attributes[m.attribute].location);ImGui::SetNextItemWidth(180);
-        if(ImGui::BeginCombo("Position",label.c_str())){for(size_t i=0;i<m.data->attributes.size();++i)if(ImGui::Selectable(("Location "+std::to_string(m.data->attributes[i].location)).c_str(),m.attribute==i)){m.attribute=static_cast<int>(i);m.dirty=true;}ImGui::EndCombo();}}
+    const auto attributeLabel=[](const MeshAttribute& attribute){
+        return attribute.semantic.empty()?"Location "+std::to_string(attribute.location):
+            attribute.semantic+" (slot "+std::to_string(attribute.binding)+")";
+    };
+    if(!m.space&&!m.data->attributes.empty()){
+        const bool needsChoice=m.data->inputPositionUnavailable&&!m.positionChosen;
+        const auto label=needsChoice?std::string("Choose an input"):attributeLabel(m.data->attributes[m.attribute]);
+        ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("Position").x-ImGui::GetStyle().ItemInnerSpacing.x,1.0f,220.0f));
+        const bool open=ImGui::BeginCombo("Position",label.c_str());
+#ifdef IMGUI_ENABLE_TEST_ENGINE
+        if(!open)ImGuiTestEngineHook_ItemInfo(GImGui,ImGui::GetItemID(),"Position",ImGuiItemStatusFlags_None);
+#endif
+        if(open){
+            for(size_t i=0;i<m.data->attributes.size();++i){
+                ImGui::PushID(static_cast<int>(i));
+                if(ImGui::Selectable(attributeLabel(m.data->attributes[i]).c_str(),!needsChoice&&m.attribute==i)){
+                    m.attribute=static_cast<int>(i);m.positionChosen=true;m.dirty=true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+    }
     if((m.space&&m.screen.empty())||(!m.space&&m.data->attributes.empty())){if(reportProblem)reportProblem(m.space?m.diagnostic:m.data->diagnostic);if(m.space&&!m.data->attributes.empty()&&ImGui::Button("Show input geometry")){m.space=0;m.dirty=true;}return;}
+    const bool needsPosition=!m.space&&m.data->inputPositionUnavailable&&!m.positionChosen;
     const auto& positions=m.space?m.screen:m.data->attributes[m.attribute].values;
-    for (const auto& point : positions) for (int c=0;c<3;++c) if(!std::isfinite(point[c])) { if(reportProblem)reportProblem("The selected position attribute contains non-finite values."); return; }
     if(!ImGui::BeginTabBar("mesh-views",ImGuiTabBarFlags_AutoSelectNewTabs))return;
-    if (!m.space && m.data->inputPositionUnavailable) ImGui::TextWrapped("%s",m.data->diagnostic.c_str());
     if(ImGui::BeginTabItem("Preview")){
-    if(!m.space&&m.data->inputPositionUnavailable){ImGui::TextDisabled("No readable captured position");ImGui::EndTabItem();}
+    if(needsPosition){
+        ImGui::TextWrapped("No readable POSITION0. Choose a captured input in Position to preview it as coordinates.");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",m.data->diagnostic.c_str());
+        ImGui::EndTabItem();
+    }
+    else if((m.dirty||m.width==0)&&std::any_of(positions.begin(),positions.end(),[](const auto& p){return !std::isfinite(p[0])||!std::isfinite(p[1])||!std::isfinite(p[2]);})){
+        if(reportProblem)reportProblem("The selected position attribute contains non-finite values.");
+        ImGui::EndTabItem();
+    }
     else {
     const auto size=ImGui::GetContentRegionAvail();const int w=std::clamp(static_cast<int>(size.x),32,2048),h=std::clamp(static_cast<int>(size.y-ImGui::GetTextLineHeightWithSpacing()),32,2048);
     if(m.dirty||m.width!=w||m.height!=h)m.Render(w,h);

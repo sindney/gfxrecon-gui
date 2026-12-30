@@ -71,21 +71,33 @@ void Workspace::InvalidateDrawResources(){
     diagnosticResources_.clear();diagnosticErrors_.clear();diagnosticExecution_=-1;uvDetail_.clear();pendingImageSelection_.reset();
 }
 void Workspace::DrawStageImages(const std::string& stage,bool outputs){
+    const bool d3d12=capture_->IsD3D12();
     std::vector<const ResourceArtifact*> images;
-    for(const auto* asset:ImageBindingRepresentatives(resources_))if(IsViewableImage(*asset)&&asset->metadata.value("category","")== (outputs?"output":"input")&&(outputs||inspection::ReferencedBy(asset->metadata,stage)))images.push_back(asset);
-    std::stable_sort(images.begin(),images.end(),[](const auto* a,const auto* b){return std::make_tuple(Number(a->metadata,"set"),Number(a->metadata,"binding"),Number(a->metadata,"arrayIndex"),Number(a->metadata,"location"))<std::make_tuple(Number(b->metadata,"set"),Number(b->metadata,"binding"),Number(b->metadata,"arrayIndex"),Number(b->metadata,"location"));});
+    for(const auto* asset:ImageBindingRepresentatives(resources_))if((d3d12||IsViewableImage(*asset))&&asset->metadata.value("category","")== (outputs?"output":"input")&&(outputs||inspection::ReferencedBy(asset->metadata,stage)))images.push_back(asset);
+    std::stable_sort(images.begin(),images.end(),[&](const auto* a,const auto* b){
+        auto key=[&](const Json& m){return d3d12?
+            std::make_tuple(Number(m,"root_parameter"),Number(m,"descriptor_range"),Number(m,"descriptor_index"),Number(m,"location")):
+            std::make_tuple(Number(m,"set"),Number(m,"binding"),Number(m,"arrayIndex"),Number(m,"location"));};
+        return key(a->metadata)<key(b->metadata);
+    });
     if(images.empty()){ImGui::TextDisabled("None bound / no readable images");return;}
     if(ImGui::BeginTable("stage-images",5,ImGuiTableFlags_RowBg|ImGuiTableFlags_Resizable|ImGuiTableFlags_BordersInnerV)){
         for(const auto* name:{"Binding","Type","Resource","Contents","Format"})ImGui::TableSetupColumn(name);ImGui::TableHeadersRow();
         int row=0;for(const auto* asset:images){const auto& m=asset->metadata;ImGui::PushID(row++);ImGui::TableNextRow();ImGui::TableNextColumn();
             if(ImGui::Selectable(ImageBinding(*asset).c_str()))OpenResource(*asset);
-            ImGui::TableNextColumn();ImGui::TextUnformatted(outputs?"Attachment":"Texture");ImGui::TableNextColumn();
+            ImGui::TableNextColumn();const auto type=d3d12&&!outputs?m.value("type",std::string{}):std::string{};
+            ImGui::TextUnformatted(type.find("UAV")!=std::string::npos?"Read/write image":outputs?"Attachment":"Texture");
+            ImGui::TableNextColumn();
             const auto id=Number(m,"imageId");const auto found=capture_->IsGlTrace()?capture_->objects.end():capture_->objects.find(id);const auto name=found!=capture_->objects.end()&&!found->second.name.empty()?found->second.name:"Image "+std::to_string(id);
             if(ImGui::Selectable(name.c_str()))OpenResource(*asset);
             ImGui::SetItemTooltip("%s",ImageDetails(m).c_str());ImGui::TableNextColumn();
             const auto dimensions=m.value("dimensions",m.value("extent",Json::array()));
             if(dimensions.is_array()&&dimensions.size()>=2)ImGui::Text("%s x %s",dimensions[0].dump().c_str(),dimensions[1].dump().c_str());
-            ImGui::TableNextColumn();const auto format=m.value("format",std::string{});ImGui::TextUnformatted(format.c_str());ImGui::SetItemTooltip("%s",format.c_str());ImGui::PopID();
+            ImGui::TableNextColumn();const auto format=m.value("format",std::string{});ImGui::TextUnformatted(format.c_str());
+            const auto reason=m.value("display_reason",std::string{});
+            if(reason.empty())ImGui::SetItemTooltip("%s",format.c_str());
+            else ImGui::SetItemTooltip("%s\n%s (opens raw bytes)",format.c_str(),reason.c_str());
+            ImGui::PopID();
         }ImGui::EndTable();
     }
 }

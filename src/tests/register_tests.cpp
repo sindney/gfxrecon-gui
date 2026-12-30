@@ -2772,11 +2772,13 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         const auto file=fs::temp_directory_path()/ ("d3d12-gui-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".jsonl");
         struct Cleanup{fs::path file;~Cleanup(){std::error_code e;fs::remove(file,e);}} cleanup{file};
         {std::ofstream out(file);out<<R"({"header":{"api":"d3d12"}}
-{"index":1,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateGraphicsPipelineState","args":{"ppPipelineState":77,"pDesc":{"VS":{"BytecodeLength":32}}}}}
+{"index":1,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateGraphicsPipelineState","args":{"ppPipelineState":77,"pDesc":{"VS":{"BytecodeLength":32},"PS":{"BytecodeLength":16},"InputLayout":{"pInputElementDescs":[{"SemanticName":"POSITION","InputSlot":0}]}}}}}
 {"index":2,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateCommandList","args":{"ppCommandList":2,"pInitialState":77}}}
-{"index":3,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"DrawInstanced","args":{"VertexCountPerInstance":3,"InstanceCount":1}}}
-{"index":4,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"Close"}}
-{"index":5,"method":{"object":{"type":"ID3D12CommandQueue","handle":5},"name":"ExecuteCommandLists","args":{"NumCommandLists":1,"ppCommandLists":[2]}}}
+{"index":3,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"IASetPrimitiveTopology","args":{"PrimitiveTopology":"D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST"}}}
+{"index":4,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"DrawInstanced","args":{"VertexCountPerInstance":3,"InstanceCount":1}}}
+{"index":5,"method":{"object":{"type":"ID3D12GraphicsCommandList","handle":2},"name":"Close"}}
+{"index":6,"method":{"object":{"type":"ID3D12CommandQueue","handle":5},"name":"ExecuteCommandLists","args":{"NumCommandLists":1,"ppCommandLists":[2]}}}
+{"index":7,"method":{"object":{"type":"ID3D12Device","handle":1},"name":"CreateComputePipelineState","args":{"ppPipelineState":88,"pDesc":{"CS":{"BytecodeLength":16}}}}}
 {"frame":{"marker_type":"EndMarker","frame_number":1}}
 )";}
         gfx::LiveCaptureState finished;finished.phase=gfx::LivePhase::Ended;finished.captures={file};
@@ -2787,8 +2789,24 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
         IM_CHECK_EQ(w.CurrentCapture()->executions.size(),1u);
         IM_CHECK(w.ReplayDeviceLabel().find("Direct3D 12")!=std::string::npos);
         ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
-        IM_CHECK(ctx->ItemExists("**/View VS bytecode"));
-        ctx->ItemClick("**/View VS bytecode");WaitForWorkspace(ctx,w);
+        IM_CHECK(ctx->ItemExists("**/HS")&&ctx->ItemExists("**/DS")&&ctx->ItemExists("**/PS"));
+        ctx->ItemClick("**/VTX");
+        IM_CHECK_EQ(w.PipelineStage(),0);
+        IM_CHECK(ctx->ItemExists("**/Mesh")&&ctx->ItemExists("**/Attributes"));
+        IM_CHECK(VisibleUiText(ctx).find("POSITION")!=std::string::npos);
+        ctx->ItemClick("**/Rasterizer");
+        IM_CHECK_EQ(w.PipelineStage(),5);
+        IM_CHECK(ctx->ItemExists("**/Viewports"));
+        ctx->ItemClick("**/FB");
+        IM_CHECK_EQ(w.PipelineStage(),7);
+        IM_CHECK(ctx->ItemExists("**/Blend"));
+        IM_CHECK(ComboDiscovered(ctx,"##pipeline","88"));
+        IM_CHECK_EQ(w.PipelineStage(),8);
+        IM_CHECK(VisibleUiText(ctx).find("PSO 88 | CS")!=std::string::npos);
+        IM_CHECK(ComboDiscovered(ctx,"##pipeline","Selected execution"));
+        ctx->ItemClick("**/VS");
+        IM_CHECK_EQ(w.PipelineStage(),1);
+        ctx->ItemClick("**/View shader");WaitForWorkspace(ctx,w);
         ImGui::SetWindowFocus("Shader");ctx->Yield(3);ctx->SetRef("//Shader");
         IM_CHECK(w.Editor().IsReadOnly()&&!ctx->ItemExists("Edit")&&!ctx->ItemExists("Apply"));
         IM_CHECK(VisibleUiText(ctx).find("Shader editing and replacement are unavailable for D3D12")!=std::string::npos);
@@ -2810,12 +2828,69 @@ void RegisterAppTests(ImGuiTestEngine* engine, App* app) {
                 if(std::string_view(panel)=="Mesh"){ctx->SetRef("//Mesh");ctx->ItemClick("**/Vertices");ctx->Yield(2);}
                 const auto suffix=std::string("d3d12-city-")+panel;ReviewScreenshot(ctx,suffix.c_str());
             }
-            ctx->SetRef("//Pipeline");ctx->ItemClick("**/View VS bytecode");WaitForWorkspace(ctx,w);
+            ctx->SetRef("//Pipeline");ctx->ItemClick("**/PS");
+            IM_CHECK_EQ(w.PipelineStage(),6);
+            IM_CHECK(ctx->ItemExists("**/Constant buffers"));
+            IM_CHECK(VisibleUiText(ctx).find("Root 0")!=std::string::npos);
+            ctx->ItemClick("**/View"); WaitForWorkspace(ctx,w);
+            ImGui::SetWindowFocus("Resources");ctx->Yield(3);
+            IM_CHECK(VisibleUiText(ctx).find("captured offset")!=std::string::npos);
+            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/FB");
+            IM_CHECK_EQ(w.PipelineStage(),7);
+            ctx->ItemClick("**/COLOR 0");ctx->Yield(3);
+            IM_CHECK(w.SelectedImage().Width()>0);
+            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/VTX");ctx->ItemClick("**/Mesh");ctx->Yield(3);
+            const auto* meshWindow=ctx->WindowInfo("//Mesh").Window;
+            IM_CHECK(meshWindow&&meshWindow->DockTabIsVisible);
+            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/VS");ctx->ItemClick("**/View shader");WaitForWorkspace(ctx,w);
             ImGui::SetWindowFocus("Shader");ctx->Yield(3);ctx->SetRef("//Shader");
             IM_CHECK(w.Editor().IsReadOnly()&&!ctx->ItemExists("Apply"));
             ReviewScreenshot(ctx,"d3d12-city-Shader");
+            const auto& capture=*w.CurrentCapture();
+            const auto draw=std::find_if(capture.executions.begin(),capture.executions.end(),[&](const auto& occurrence){return capture.events[occurrence.event].block==141337;});
+            IM_CHECK(draw!=capture.executions.end());
+            const auto execution=static_cast<int>(draw-capture.executions.begin());
+            w.SelectExecution(execution,true);
+            WaitForWorkspace(ctx,w);
+            IM_CHECK_EQ(w.DisplayedExecution(),execution);
+            IM_CHECK_EQ(w.Mesh().InputVertexCount(),1920u);
+            ImGui::SetWindowFocus("Mesh");ctx->Yield(3);ctx->SetRef("//Mesh");
+            IM_CHECK(ctx->ItemExists("**/Reload mesh")&&ctx->ItemExists("**/Instance"));
+            ctx->ItemClick("**/Preview");
+            IM_CHECK(VisibleUiText(ctx).find("Choose a captured input")!=std::string::npos);
+            IM_CHECK_EQ(w.Mesh().PreviewCenter()[3],0u);
+            IM_CHECK(ComboDiscovered(ctx,"**/Position","TEXCOORD0 (slot 16)"));
+            IM_CHECK_EQ(w.Mesh().PreviewCenter()[3],255u);
+            IM_CHECK(VisibleUiText(ctx).find("640 primitives | Input")!=std::string::npos);
+            IM_CHECK_EQ(w.Mesh().ScreenVertexCount(),0u);
+            ReviewScreenshot(ctx,"d3d12-city-mesh-input-preview");
             w.SelectExecution(1,true);ctx->Yield(15);w.SelectExecution(0,true);
-            IM_CHECK(WaitForCondition(ctx,[&]{return !w.Busy()&&w.DisplayedExecution()==0&&w.SelectedExecution()==0;},60));
+            WaitForWorkspace(ctx,w);
+            IM_CHECK_EQ(w.DisplayedExecution(),0);
+            IM_CHECK_EQ(w.SelectedExecution(),0);
+        };
+    }
+    if (std::getenv("GFXRECON_GUI_OPENGL_TRACE") && std::getenv("GFXRECON_GUI_OPENGL_CALL")) {
+        t = IM_REGISTER_TEST(engine, "integration", "Windows OpenGL shared pipeline");
+        t->UserData = app;
+        t->TestFunc = [](ImGuiTestContext* ctx) {
+            auto& w = static_cast<App*>(ctx->Test->UserData)->Workspace();
+            w.Open(std::getenv("GFXRECON_GUI_OPENGL_TRACE")); WaitForWorkspace(ctx,w);
+            IM_CHECK(w.CurrentCapture()&&w.CurrentCapture()->IsDesktopGl());
+            const auto& capture=*w.CurrentCapture();
+            const auto block=std::strtoull(std::getenv("GFXRECON_GUI_OPENGL_CALL"),nullptr,10);
+            const auto draw=std::find_if(capture.executions.begin(),capture.executions.end(),[&](const auto& occurrence){return capture.events[occurrence.event].block==block;});
+            IM_CHECK(draw!=capture.executions.end());
+            const auto execution=static_cast<int>(draw-capture.executions.begin());
+            w.SelectExecution(execution,true);WaitForWorkspace(ctx,w);
+            IM_CHECK_EQ(w.DisplayedExecution(),execution);
+            ImGui::SetWindowFocus("Pipeline");ctx->Yield(3);ctx->SetRef("//Pipeline");
+            ctx->ItemClick("**/FS");
+            IM_CHECK_EQ(w.PipelineStage(),6);
+            IM_CHECK(ctx->ItemExists("**/View shader"));
         };
     }
     if (std::getenv("GFXRECON_GUI_OPENGL_FIXTURE")) {
