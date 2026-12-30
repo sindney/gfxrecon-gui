@@ -348,6 +348,7 @@ void UnsupportedPosition(const fs::path& base) {
         REQUIRE(Contains(mesh.diagnostic, "no substitute position is used"));
         // The other element is still decoded, and nothing claims location 0.
         REQUIRE(mesh.attributes.size() == 1 && mesh.attributes[0].location == 1);
+        REQUIRE(mesh.attributes[0].semantic == "TEXCOORD0");
         REQUIRE(!HasLocation(mesh, 0));
         REQUIRE(mesh.vertexIds == kExpectedVertices);
     }

@@ -27,9 +27,15 @@ release the staged capture DLLs. Use **Open** next to a finalized capture.
 Opening a D3D12 `.gfxr` uses the D3D12 converter and replays locally without
 changing stored Vulkan or Android preferences. **Frames** shows presented
 images; an executed draw in **Events** loads its own post-draw resources.
-**Pipeline** shows the recorded PSO and bindings, **Shader** shows read-only
-bytecode identity, and **Mesh** shows decoded input geometry where `POSITION0`
-and the required buffers are readable. Post-vertex evaluation, shader editing,
+**Pipeline** uses the same stage strip and resource tables as Vulkan and OpenGL.
+Select **VTX**, **Rasterizer**, or **FB** to inspect input assembly, raster state,
+or attachments; select a shader stage to see root bindings and open its read-only
+bytecode in **Shader**. Graphics root bindings are shown together rather than
+attributed to individual shader stages. Raw PSO and execution state remain under
+**Capture details**. **Mesh** reuses the input preview and vertex table. If no
+readable `POSITION0` is available, choose a captured vertex input by semantic and
+slot in **Position** to preview it as coordinates. This is an input-space
+preview, not shader output. Post-vertex evaluation, shader editing,
 visualization modes, performance and GPU counters are unavailable. Use
 **Direct3D debug validation** in replay settings for a fresh diagnostic run.
 

@@ -2,6 +2,16 @@
 #include "gui/refresh_overlay.h"
 #include <algorithm>
 namespace gfx {
+namespace {
+bool MeshInstanceInput(uint32_t& instance, bool enabled) {
+    if(ImGui::GetContentRegionAvail().x>240.0f)ImGui::SameLine();
+    ImGui::SetNextItemWidth(80);
+    ImGui::BeginDisabled(!enabled);
+    const bool changed=ImGui::InputScalar("Instance",ImGuiDataType_U32,&instance);
+    ImGui::EndDisabled();
+    return changed;
+}
+}
 void Workspace::DrawMesh() {
     if (focusMesh_) {
         ImGui::SetNextWindowFocus(); focusMesh_ = false;
@@ -12,27 +22,49 @@ void Workspace::DrawMesh() {
     }
     if (!ImGui::Begin("Mesh", nullptr, ImGuiWindowFlags_NoScrollWithMouse)) { ImGui::End(); return; }
     if (capture_ && capture_->IsD3D12()) {
-        ImGui::TextDisabled("Post-vertex evaluation is unavailable for D3D12.");
-        if (selectedExecution_<0) ImGui::TextDisabled("Select a submitted D3D12 draw.");
-        else if (meshGeneration_!=selectionGeneration_) ImGui::TextDisabled("Select an addressable draw to read input geometry.");
-        else {
-            ImGui::BeginDisabled(Busy());
-            if(ImGui::InputScalar("Instance",ImGuiDataType_U32,&meshInstance_)){
-                const auto& event=capture_->events.at(selectedEvent_);
-                if(event.drawCounts&&event.drawCounts->instances)meshInstance_=std::min(meshInstance_,event.drawCounts->instances-1);
-                const auto capture=capture_;const auto resources=resources_;const auto execution=selectedExecution_;
-                const auto generation=selectionGeneration_;const auto instance=meshInstance_;
-                Start("Reading D3D12 input instance",[this,capture,resources,execution,generation,instance]{
+        const auto* execution=selectedExecution_>=0?&capture_->executions.at(selectedExecution_):nullptr;
+        const auto* event=execution?&capture_->events.at(execution->event):nullptr;
+        const bool direct=event&&(event->name=="DrawInstanced"||event->name=="DrawIndexedInstanced");
+        const bool current=event&&dumpExecution_==selectedExecution_&&dumpBlock_==event->block;
+        const bool canReplay=direct&&execution->d3d12Dump&&capture_->source.extension()==".gfxr"&&
+            !CaptureSessionActive()&&ToolAvailable("d3d12_tools")&&!blockedReplay_;
+        {
+            RefreshOverlay refresh(Refreshing("Mesh"));
+            ImGui::BeginDisabled(Busy()||pendingDraw_||!canReplay);
+            if(ImGui::Button("Reload mesh")){
+                previewPaused_=false;
+                ReplayFrame(true);
+            }
+            ImGui::EndDisabled();
+            const auto instances=event&&event->drawCounts?event->drawCounts->instances:0;
+            if(MeshInstanceInput(meshInstance_,!Busy()&&!pendingDraw_&&current&&direct&&instances>=2)){
+                meshInstance_=std::min(meshInstance_,instances-1);
+                const auto capture=capture_;const auto resources=resources_;const auto occurrence=selectedExecution_;
+                const auto generation=selectionGeneration_;const auto instance=meshInstance_;const auto target=lastReplayTarget_;
+                meshGeneration_=0;
+                Start("Reading D3D12 input instance",[this,capture,resources,occurrence,generation,instance,target]{
                     WorkspaceResult result;result.selectionGeneration=generation;
-                    result.mesh=std::make_shared<MeshData>(ReadD3D12MeshData(*capture,execution,resources,instance,&cancel_));
+                    result.mesh=std::make_shared<MeshData>(ReadD3D12MeshData(*capture,occurrence,resources,instance,&cancel_));
+                    result.mesh->target=target;
                     result.message="D3D12 input geometry ready";return result;
                 },JobKind::Resource);
             }
-            ImGui::EndDisabled();
-            if(const auto& event=capture_->events[selectedEvent_];event.drawCounts&&event.drawCounts->triangles)
-                ImGui::Text("Submitted triangles: %llu",static_cast<unsigned long long>(*event.drawCounts->triangles));
-            if (!mesh_.InputVertexCount()) ImGui::TextWrapped("%s", mesh_.Diagnostic().c_str());
-            else mesh_.Draw([](const std::string& detail){ImGui::TextWrapped("%s",detail.c_str());},false);
+            ImGui::TextDisabled("Local (input)");
+            ImGui::SetItemTooltip("Post-VS evaluation is unavailable for D3D12.");
+            if(event&&event->drawCounts&&event->drawCounts->triangles)
+                ImGui::Text("Submitted triangles: %llu",static_cast<unsigned long long>(*event->drawCounts->triangles));
+            if(meshGeneration_==selectionGeneration_&&mesh_.InputVertexCount())
+                mesh_.Draw([](const std::string& detail){ImGui::TextWrapped("%s",detail.c_str());},false);
+            else if(meshGeneration_==selectionGeneration_&&!mesh_.Diagnostic().empty())
+                ImGui::TextWrapped("%s",mesh_.Diagnostic().c_str());
+            else if(!event)ImGui::TextWrapped("Select a submitted draw to inspect its geometry.");
+            else if(event->name=="ExecuteIndirect")ImGui::TextWrapped("Indirect geometry and counts require command argument readback.");
+            else if(!direct)ImGui::TextWrapped("This execution has no supported direct vertex input.");
+            else if(CaptureSessionActive())ImGui::TextWrapped("End the live capture session before replaying mesh inputs.");
+            else if(blockedReplay_)ImGui::TextWrapped("Resolve the replay problem before reloading the mesh.");
+            else if(Busy()||pendingDraw_)ImGui::TextDisabled("Reading selected draw geometry...");
+            else if(canReplay)ImGui::TextWrapped("Select Reload mesh to read this draw's input geometry.");
+            else ImGui::TextWrapped("%s",execution->unavailable.empty()?"Mesh readback requires the original capture and an available local D3D12 replay backend.":execution->unavailable.c_str());
         }
         ImGui::End();return;
     }
@@ -44,10 +76,9 @@ void Workspace::DrawMesh() {
         if(info.empty()||!reason.empty()){ImGui::TextWrapped("%s",reason.empty()?"This replay did not include input geometry metadata.":reason.c_str());ImGui::End();return;}
         ImGui::BeginDisabled(Busy());
         if(ImGui::Button("Reload mesh"))meshRequestGeneration_=meshGeneration_=0;
-        ImGui::SameLine();ImGui::SetNextItemWidth(100);
-        if(ImGui::InputScalar("Instance",ImGuiDataType_U32,&meshInstance_))meshRequestGeneration_=meshGeneration_=0;
-        const auto instances=info.value("instance_count",uint64_t{1});if(instances)meshInstance_=uint32_t(std::min<uint64_t>(meshInstance_,instances-1));
         ImGui::EndDisabled();
+        if(MeshInstanceInput(meshInstance_,!Busy()))meshRequestGeneration_=meshGeneration_=0;
+        const auto instances=info.value("instance_count",uint64_t{1});if(instances)meshInstance_=uint32_t(std::min<uint64_t>(meshInstance_,instances-1));
         const auto post=info.value("post_vs",Json::object());
         const auto request = std::make_pair(selectionGeneration_, meshInstance_);
         const auto fetchPostVs = [&] {
@@ -95,9 +126,8 @@ void Workspace::DrawMesh() {
     { RefreshOverlay refresh(Refreshing("Mesh"));
     ImGui::BeginDisabled(Busy());
     if (ImGui::Button("Reload mesh")) { meshRequestGeneration_ = meshGeneration_ = 0; previewPaused_ = false; }
-    ImGui::SameLine(); ImGui::SetNextItemWidth(80);
-    if (ImGui::InputScalar("Instance", ImGuiDataType_U32, &meshInstance_)) meshRequestGeneration_ = meshGeneration_ = 0;
     ImGui::EndDisabled();
+    if (MeshInstanceInput(meshInstance_,!Busy())) meshRequestGeneration_ = meshGeneration_ = 0;
     if (!blockedReplay_ && !Busy() && !pendingDraw_ && !deferredJob_ && !previewPaused_ && meshRequestGeneration_ != selectionGeneration_ && ExecutionState(static_cast<size_t>(selectedExecution_))!=PanelState::Running) {
         meshRequestGeneration_ = selectionGeneration_; meshDiagnostic_.clear(); ReplayFrame(true, false, 0, false, true);
         autoReplayRunning_ = Busy(); currentReplayFrame_ = 0;

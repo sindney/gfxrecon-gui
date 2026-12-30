@@ -328,7 +328,9 @@ MeshData ReadD3D12MeshData(const Capture& capture,size_t occurrence,const std::v
             for(auto& c:semantic)if(c>='a'&&c<='z')c=static_cast<char>(c-'a'+'A');
             const auto format=item.value("Format",std::string{});
             const auto slot=static_cast<uint32_t>(Number(item,"InputSlot"));
-            const bool isPosition=semantic=="POSITION"&&Number(item,"SemanticIndex")==0;
+            const auto semanticIndex=Number(item,"SemanticIndex");
+            const bool isPosition=semantic=="POSITION"&&semanticIndex==0;
+            const auto semanticLabel=semantic.empty()?std::string{}:semantic+std::to_string(semanticIndex);
             try {
                 const auto element=DescribeDxgiElement(format);
                 if(!element.bytes)throw std::runtime_error("Unsupported vertex format "+format);
@@ -346,6 +348,7 @@ MeshData ReadD3D12MeshData(const Capture& capture,size_t occurrence,const std::v
                 attribute.location=isPosition?0:nextAttribute++;
                 attribute.binding=slot;
                 attribute.format=format;
+                attribute.semantic=semanticLabel;
                 for(auto vertex:mesh.vertexIds){
                     if(cancel&&cancel->load())throw std::runtime_error("D3D12 mesh readback cancelled");
                     const auto id=perInstance?uint64_t(mesh.firstInstance)+(step?instance/step:0):vertex;

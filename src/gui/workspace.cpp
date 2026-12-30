@@ -688,10 +688,10 @@ void Workspace::SelectExecution(size_t index, bool preview) {
     revealExecution_ = true;
     revealPipeline_=true;
     if (capture_->IsD3D12()) {
+        mesh_.Release();meshGeneration_=0;meshInstance_=0;
         if (preview) {
             InvalidateDrawResources();
             image_.Release();
-            mesh_.Release();meshGeneration_=0;meshInstance_=0;
             imageView_ = 1;
             const auto& selected=capture_->executions[index];
             if(selected.d3d12Dump && capture_->source.extension()==".gfxr" && !CaptureSessionActive() && ToolAvailable("d3d12_tools")){
